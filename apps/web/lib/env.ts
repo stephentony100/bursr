@@ -83,8 +83,18 @@ const EnvSchema = z.object({
   STELLAR_FRIENDBOT_URL: optional,
   STELLAR_HORIZON_URL: optional,
   // Secret key of Bursr's fee account: it pays the network fees of passkey owners' transactions
-  // and starts each agent's account. Holds a little XLM only, never business money.
+  // and starts each agent's account. It also receives Bursr's naira fees (lib/bursr-fees.ts) and,
+  // briefly, naira-in USDC on its way to a vault (lib/ramp-orders.ts).
   STELLAR_FEE_SECRET: optional,
+  // Bursr's fee on each naira-in and cash-out, in basis points (50 = 0.5%), and its one-time
+  // setup fee per business in US cents, taken with that business's first naira-in or cash-out.
+  BURSR_RAMP_FEE_BPS: z.coerce.number().int().min(0).max(200).default(50),
+  BURSR_SETUP_FEE_CENTS: z.coerce.number().int().min(0).max(500).default(50),
+  // Who may open /admin: owner IDs as shown there (e.g. stellar:C… or stellar:G…), comma-separated.
+  BURSR_ADMIN_IDS: optional,
+  // Where "Send earnings to me" on /admin pays Bursr's earned USDC: a G… account with USDC added.
+  // Set here only, never on the page, so a stolen admin login can't send it anywhere else.
+  BURSR_EARNINGS_ADDRESS: optional,
 
   // Naira in and out (lib/ramp.ts). "practice": no real money, Stellar testnet only. "live": Linq's business API.
   LINQ_MODE: z.enum(["practice", "live"]).default("practice"),

@@ -321,6 +321,10 @@ model RampOrder {
   feeKobo        String?
   /// On-ramp: where the provider sends the USDC (the vault, or Bursr's fee account, which deposits it into the vault).
   deliverTo      String?
+  /// Bursr's own fee on this order in micro-dollars (lib/bursr-fees.ts), on top of usdMicros.
+  bursrFeeMicros String    @default("0")
+  /// Bursr's one-time setup fee, if this order is the business's first (micro-dollars), on top of usdMicros.
+  setupFeeMicros String    @default("0")
   /// The Stellar transaction that moved the USDC.
   txHash         String?
   expiresAt      DateTime
@@ -346,4 +350,20 @@ model RampCustomer {
   verifiedAt DateTime?
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
+}
+
+/// Bursr's earnings sent from its fee account to BURSR_EARNINGS_ADDRESS (lib/earnings.ts). Platform-wide, not per business.
+model EarningsWithdrawal {
+  id        String   @id @default(cuid())
+  /// Micro-dollars of USDC.
+  usdMicros String
+  /// The G… account it went to (BURSR_EARNINGS_ADDRESS at the time).
+  toAddress String
+  /// sending → done, or failed.
+  status    String
+  txHash    String?
+  /// The admin who pressed the button (owner ID).
+  by        String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }

@@ -6,13 +6,16 @@
 // prepareFeePaid / submitFeePaid) is the same for both. Fresh keys every run,
 // funded by friendbot. Run: npm run stellar:fee-e2e
 import { authorizeEntry, Keypair, xdr } from "@stellar/stellar-sdk";
-import { Contract, Operation } from "@stellar/stellar-sdk";
+import { Contract, Operation, TransactionBuilder } from "@stellar/stellar-sdk";
+import { feeTerms, rampFees } from "../lib/bursr-fees";
+import { formatUsd } from "../lib/money";
 
 process.env.STELLAR_NETWORK = "testnet";
 const fee = Keypair.random();
 process.env.STELLAR_FEE_SECRET = fee.secret();
 
-const { entriesFor, fundWithFriendbot, prepareCall, prepareDeployVault, prepareFeePaid, prepareGetTestUsdc, readContract, rpcServer, sc, sendFeePaid, startAccount, stellarConfig, submit, submitFeePaid, waitForTx } = await import("../lib/stellar");
+const { entriesFor, fundWithFriendbot, prepareCall, prepareDeployVault, prepareFeePaid, prepareGetTestUsdc, readContract, rpcServer, sc, sendFeePaid, startAccount, stellarConfig, submit, submitFeePaid, usdcBalance, USDC_ASSET, waitForTx } = await import("../lib/stellar");
+const { rampFeeKey, rampPaymentKey } = await import("../lib/ramp-orders");
 const { stellarExpertContract, stellarExpertTx } = await import("../lib/stellar-vault");
 
 const USDC = (dollars: number) => BigInt(Math.round(dollars * 1e7));
@@ -101,6 +104,30 @@ async function main() {
   check((await waitForTx(cashHash, 40)).state === "done", `owner_pay sent $4 to the cash-out address  ${stellarExpertTx(cashHash)}`);
   check((await readContract<boolean>(vault, "paid", [sc.bytes32(key)])) === true, "the cash-out's payment key is marked paid");
   check(await refused(prepareFeePaid(new Contract(vault).call("owner_pay", sc.payouts([{ key, to: sink, amount: USDC(4) }])))), "the same cash-out can't be paid twice");
+
+  // 7. A cash-out with Bursr's fees (lib/bursr-fees.ts): one approval pays the provider's address and Bursr's fee
+  // account, each under its own payment key (lib/ramp-orders.ts cashOutPayment). A fresh account stands in for Linq.
+  const provider = Keypair.random();
+  await fundWithFriendbot(provider.publicKey());
+  const trust = new TransactionBuilder(await rpcServer().getAccount(provider.publicKey()), { fee: "10000", networkPassphrase: stellarConfig().passphrase })
+    .addOperation(Operation.changeTrust({ asset: USDC_ASSET() }))
+    .setTimeout(120)
+    .build();
+  trust.sign(provider);
+  check((await waitForTx(await submit(trust), 40)).state === "done", "the stand-in provider can hold USDC");
+  const f = rampFees(3_000_000n, feeTerms({ BURSR_RAMP_FEE_BPS: 50, BURSR_SETUP_FEE_CENTS: 50 }), true); // $3: 1 cent + 50 cents setup
+  const orderId = `e2e-${Date.now()}`;
+  const items = [
+    { key: rampPaymentKey(orderId), to: provider.publicKey(), amount: USDC(3) },
+    { key: rampFeeKey(orderId), to: fee.publicKey(), amount: f.totalMicros * 10n },
+  ];
+  const feeBefore = await usdcBalance(fee.publicKey());
+  const withFee = await prepareFeePaid(new Contract(vault).call("owner_pay", sc.payouts(items)));
+  const withFeeHash = await submitFeePaid(withFee, owner.publicKey(), await sign(entriesFor(withFee, owner.publicKey()), owner));
+  check((await waitForTx(withFeeHash, 40)).state === "done", `one approval paid the $3 cash-out and Bursr's ${formatUsd(f.totalMicros)} fee  ${stellarExpertTx(withFeeHash)}`);
+  check((await usdcBalance(provider.publicKey())) === USDC(3), "the provider received exactly $3");
+  check((await usdcBalance(fee.publicKey())) - feeBefore === USDC(0.51), "Bursr's fee account received exactly $0.51");
+  check(await refused(prepareFeePaid(new Contract(vault).call("owner_pay", sc.payouts([items[1]])))), "Bursr's fee on that cash-out can't be taken twice");
 
   console.log("All fee-paid checks passed.");
 }

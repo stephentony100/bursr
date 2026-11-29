@@ -187,10 +187,10 @@ async function prepareOwnerTx(
       return await prepared(kind, tx, vault, address, { ownerId: owner.accountId, policy: { ...record.policy, frozen: kind === "agent_freeze" } });
     }
     if (kind === "cash_out") {
-      // One vault payment to the naira provider's one-time address, paid once (its key comes from the order).
+      // One approval: the vault pays the naira provider's one-time address and Bursr's fees, each paid once (keys from the order).
       const { cashOutPayment } = await import("./ramp-orders");
       const pay = await cashOutPayment(db, opts.orderId ?? "");
-      const tx = await ownerCall(address, vault, "owner_pay", [sc.payouts([pay])]);
+      const tx = await ownerCall(address, vault, "owner_pay", [sc.payouts(pay)]);
       const p = await prepared(kind, tx, vault, address, { ownerId: owner.accountId, orderId: opts.orderId });
       return p;
     }

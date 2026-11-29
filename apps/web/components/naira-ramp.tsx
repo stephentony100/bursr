@@ -42,6 +42,27 @@ function TxLink({ hash }: { hash: string | null }) {
   );
 }
 
+/** Bursr's own fees on an order, each on its own line, shown before the owner pays. */
+function FeeLines({ order }: { order: RampOrderView }) {
+  if (!order.bursrFee && !order.setupFee) return null;
+  return (
+    <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-muted">
+      {order.bursrFee && (
+        <>
+          <dt>Bursr&apos;s fee</dt>
+          <dd className="num">{order.bursrFee}</dd>
+        </>
+      )}
+      {order.setupFee && (
+        <>
+          <dt>One-time setup</dt>
+          <dd className="num">{order.setupFee}</dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
 /** The one-time details Linq needs before it takes naira from a business (real money only). */
 function VerifyForNaira({ onDone }: { onDone: () => void }) {
   const [f, setF] = useState({ firstName: "", lastName: "", email: "", phone: "", nin: "" });
@@ -155,8 +176,10 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
         <div className="mt-3 rounded-xl bg-paper p-4 text-sm">
           <p>
             Send <strong className="num">{order.ngn}</strong>
-            {order.fee ? <> (includes Linq&apos;s {order.fee} fee)</> : null} for <strong className="num">{order.usd}</strong> before {until(order.expiresAt)}:
+            {order.fee ? <> (includes Linq&apos;s {order.fee} fee)</> : null} before {until(order.expiresAt)}. <strong className="num">{order.usd}</strong> lands in your Bursr wallet.
           </p>
+          <FeeLines order={order} />
+          <p className="mt-3 font-medium">Send it to:</p>
           <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
             <dt className="text-muted">Bank</dt>
             <dd>{order.bankName}</dd>
@@ -267,8 +290,14 @@ export function NairaOut({ balance, practice, withPasskey }: { balance: string; 
             <strong className="num">{order.ngn}</strong> to <strong>{order.accountName}</strong>, {order.bankName} <span className="num">{order.accountNumber}</span>
           </p>
           <p className="mt-1 text-muted">
-            {order.usd} from your Bursr wallet, at {order.rate}. Confirm before {until(order.expiresAt)}.
+            {order.usd} at {order.rate}. Confirm before {until(order.expiresAt)}.
           </p>
+          <FeeLines order={order} />
+          {order.total !== order.usd && (
+            <p className="mt-1">
+              <strong className="num">{order.total}</strong> leaves your Bursr wallet.
+            </p>
+          )}
           <div className="mt-3 flex flex-wrap gap-2">
             <button className={button} disabled={busy !== null} onClick={confirm}>
               {busy === "confirm" ? (withPasskey ? "Check the passkey prompt…" : "Check your wallet…") : withPasskey ? "Confirm with my passkey" : "Confirm in my wallet"}

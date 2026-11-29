@@ -261,7 +261,8 @@ function formatStroops(v: bigint): string {
 // transaction envelopes, so a separate G-account must act as the transaction
 // source" (developers.stellar.org fee-sponsorship). Bursr's fee account is
 // that source: it pays the fee; the owner's passkey signs only their own
-// authorization entries. It holds a little XLM, never business money.
+// authorization entries. It holds XLM for fees, Bursr's own earned USDC
+// (lib/earnings.ts), and naira-in USDC only on its way into a vault.
 
 export function feeKeypair(): Keypair {
   const secret = readEnv().STELLAR_FEE_SECRET;
@@ -353,6 +354,28 @@ export async function ensureFeeUsdcTrustline(): Promise<string> {
   const r = await waitForTx(await signAndSend(tx, fee), 40);
   if (r.state !== "done") throw new Error("Bursr's fee account couldn't open its USDC trustline. Please try again in a minute.");
   return fee.publicKey();
+}
+
+/** XLM held by a G-account, in stroops (7 decimals), from Horizon. 0 if the account doesn't exist yet. */
+export async function xlmBalance(address: string): Promise<bigint> {
+  const Balances = z.object({ balances: z.array(z.object({ asset_type: z.string(), balance: z.string() })) });
+  try {
+    const a = await fetchJson(`${stellarConfig().horizonUrl}/accounts/${address}`, Balances);
+    const native = a.balances.find((b) => b.asset_type === "native")?.balance ?? "0";
+    const [whole, frac = ""] = native.split(".");
+    return BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, "0").slice(0, 7));
+  } catch {
+    return 0n;
+  }
+}
+
+/** Sends USDC (7-decimal units) from Bursr's fee account to a G-account with a USDC trustline, and follows it. Throws only if Stellar refuses it before it's sent. */
+export async function sendUsdcFromFeeAccount(to: string, amount: bigint): Promise<TxResult> {
+  if (amount <= 0n) throw new Error("Enter an amount more than zero.");
+  const fee = feeKeypair();
+  const decimal = `${amount / 10_000_000n}.${(amount % 10_000_000n).toString().padStart(7, "0")}`;
+  const tx = (await builder(fee.publicKey())).addOperation(Operation.payment({ destination: to, asset: USDC_ASSET(), amount: decimal })).build();
+  return waitForTx(await signAndSend(tx, fee), 40);
 }
 
 /** Starts a new account (the agent's) with a little XLM for its own fees: friendbot on testnet, 2 XLM from the fee account on mainnet (1 is the account's locked minimum). */

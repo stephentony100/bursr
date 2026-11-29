@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "./generated/prisma/client";
+import { feeTerms, NO_FEES, rampFees, type RampFees } from "./bursr-fees";
 import { readEnv } from "./env";
 import type { OwnerSession } from "./owner";
 import { linqFromEnv } from "./linq";
@@ -17,9 +18,12 @@ import { getAccountRecord, getBusiness } from "./store";
 //   their passkey (lib/stellar-owner.ts kind "cash_out"); the provider pays the bank.
 // In practice (testnet only) Bursr's test fee account plays the provider: it
 // buys test USDC with test XLM to deliver, and receives cash-out USDC.
-// With Linq (mainnet only, real money): cash-out only for now. Linq refunds a
-// failed payout to Bursr's fee account (a business's vault is a contract Linq
-// can't refund to), and Bursr puts it back into that business's vault.
+// With Linq (mainnet only, real money): Linq refunds a failed payout to Bursr's
+// fee account (a business's vault is a contract Linq can't refund to), and
+// Bursr puts it back into that business's vault, with Bursr's fees on it.
+// Bursr's own fees (lib/bursr-fees.ts) are shown before the owner pays: on naira
+// in they are added to the naira and kept by the fee account as it deposits; on
+// a cash-out the vault pays them to the fee account in the same approval.
 
 const USD_TO_STELLAR_UNITS = 10n; // micro-dollars (6) → Stellar USDC (7 decimals)
 
@@ -37,6 +41,11 @@ export interface RampOrderView {
   reference: string | null;
   /** Naira in: the provider's fee on top of `ngn`, if any. */
   fee: string | null;
+  /** Bursr's fee and one-time setup fee on this order, if any (on top of `usd`). */
+  bursrFee: string | null;
+  setupFee: string | null;
+  /** `usd` plus Bursr's fees: what the naira pays for (in), or what leaves the Bursr wallet (out). */
+  total: string;
   expiresAt: string;
   txHash: string | null;
 }
@@ -54,8 +63,15 @@ export function rampProvider(): RampProvider | null {
   return net === "testnet" ? makePracticeRamp(() => feeKeypair().publicKey()) : null;
 }
 
-function view(o: { id: string; kind: string; status: string; provider: string; usdMicros: string; ngnKobo: string; koboPerUsd: string; bankName: string | null; accountNumber: string | null; accountName: string | null; reference: string | null; feeKobo?: string | null; expiresAt: Date; txHash: string | null }): RampOrderView {
+function feesOf(o: { bursrFeeMicros: string; setupFeeMicros: string }): RampFees {
+  const feeMicros = BigInt(o.bursrFeeMicros);
+  const setupMicros = BigInt(o.setupFeeMicros);
+  return { feeMicros, setupMicros, totalMicros: feeMicros + setupMicros };
+}
+
+function view(o: { id: string; kind: string; status: string; provider: string; usdMicros: string; ngnKobo: string; koboPerUsd: string; bankName: string | null; accountNumber: string | null; accountName: string | null; reference: string | null; feeKobo?: string | null; bursrFeeMicros: string; setupFeeMicros: string; expiresAt: Date; txHash: string | null }): RampOrderView {
   const usd = BigInt(o.usdMicros);
+  const f = feesOf(o);
   return {
     id: o.id,
     kind: o.kind as RampKind,
@@ -69,6 +85,9 @@ function view(o: { id: string; kind: string; status: string; provider: string; u
     accountName: o.accountName,
     reference: o.reference,
     fee: o.feeKobo && o.feeKobo !== "0" ? formatNgn(BigInt(o.feeKobo)) : null,
+    bursrFee: f.feeMicros > 0n ? usdText(f.feeMicros) : null,
+    setupFee: f.setupMicros > 0n ? usdText(f.setupMicros) : null,
+    total: usdText(usd + f.totalMicros),
     expiresAt: o.expiresAt.toISOString(),
     txHash: o.txHash,
   };
@@ -78,6 +97,45 @@ async function vaultFor(db: PrismaClient): Promise<string> {
   const record = await getAccountRecord(db);
   if (!record || record.backend !== "stellar") throw new RampError("Set up your Bursr wallet first.");
   return record.agentId;
+}
+
+/** Order statuses in which Bursr has taken (or is taking) an order's fees. A failed or refunded order hasn't. */
+export const FEES_TAKEN = { on: ["done", "delivering"], off: ["paying", "done"] } as const;
+
+/** True when another order of this business has already taken its one-time setup fee. */
+async function setupTakenElsewhere(db: PrismaClient, businessId: string, exceptOrderId: string): Promise<boolean> {
+  const n = await db.rampOrder.count({
+    where: {
+      businessId,
+      id: { not: exceptOrderId },
+      setupFeeMicros: { not: "0" },
+      OR: [
+        { kind: "on", status: { in: [...FEES_TAKEN.on] } },
+        { kind: "off", status: { in: [...FEES_TAKEN.off] } },
+      ],
+    },
+  });
+  return n > 0;
+}
+
+/** Bursr's fees for a new order of this business. */
+async function feesFor(db: PrismaClient, businessId: string, usdMicros: bigint): Promise<RampFees> {
+  return rampFees(usdMicros, feeTerms(readEnv()), !(await setupTakenElsewhere(db, businessId, "")));
+}
+
+/**
+ * Naira in, as it's delivered: if another order took the setup fee meanwhile,
+ * this one's setup fee goes into the vault too, so it's only ever taken once.
+ */
+async function setupRefundOnDelivery(db: PrismaClient, order: { id: string; businessId: string; setupFeeMicros: string }): Promise<bigint> {
+  if (order.setupFeeMicros === "0") return 0n;
+  return (await setupTakenElsewhere(db, order.businessId, order.id)) ? BigInt(order.setupFeeMicros) : 0n;
+}
+
+function feeWords(f: RampFees): string {
+  if (f.totalMicros === 0n) return "";
+  const parts = [f.feeMicros > 0n ? `Bursr's fee ${usdText(f.feeMicros)}` : null, f.setupMicros > 0n ? `one-time setup ${usdText(f.setupMicros)}` : null].filter(Boolean);
+  return ` (${parts.join(", ")})`;
 }
 
 function need(): RampProvider {
@@ -100,15 +158,30 @@ export async function startNairaIn(db: PrismaClient, owner: OwnerSession, usdMic
     const room = VAULT_MAX_BALANCE - (await usdcBalance(vault));
     if (usdMicros * USD_TO_STELLAR_UNITS > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room > 0n ? room / USD_TO_STELLAR_UNITS : 0n)} more right now.`);
   }
-  const q = await provider.quote("on", usdMicros);
   // Linq sends USDC to a Stellar account (G…). Unless it can pay the vault (a contract) directly, it pays Bursr's
-  // fee account, and Bursr deposits the USDC into the vault as soon as it arrives (completeNairaIn).
+  // fee account, and Bursr deposits the USDC into the vault as soon as it arrives (deliverNairaIn).
   const deliverTo = provider.name === "linq" && readEnv().LINQ_ONRAMP_DELIVER_TO === "fee_account" ? await ensureFeeUsdcTrustline() : vault;
+  // Bursr's fees ride on top when Bursr's fee account does the depositing (practice, or Linq via the fee account):
+  // the owner pays for them in naira, and the vault gets exactly the amount asked for.
+  const f = provider.name === "practice" || deliverTo !== vault ? await feesFor(db, customerRef, usdMicros) : NO_FEES;
+  const payFor = usdMicros + f.totalMicros;
+  const q = await provider.quote("on", payFor);
   const order = await db.rampOrder.create({
-    data: { kind: "on", provider: provider.name, status: "awaiting_payment", usdMicros: usdMicros.toString(), ngnKobo: q.ngnKobo.toString(), koboPerUsd: q.koboPerUsd.toString(), expiresAt: q.expiresAt, deliverTo },
+    data: {
+      kind: "on",
+      provider: provider.name,
+      status: "awaiting_payment",
+      usdMicros: usdMicros.toString(),
+      bursrFeeMicros: f.feeMicros.toString(),
+      setupFeeMicros: f.setupMicros.toString(),
+      ngnKobo: q.ngnKobo.toString(),
+      koboPerUsd: q.koboPerUsd.toString(),
+      expiresAt: q.expiresAt,
+      deliverTo,
+    },
   });
   try {
-    const bank = await provider.startOnRamp({ orderId: order.id, usdMicros, ngnKobo: q.ngnKobo, deliverTo, customerRef });
+    const bank = await provider.startOnRamp({ orderId: order.id, usdMicros: payFor, ngnKobo: q.ngnKobo, deliverTo, customerRef });
     return view(
       await db.rampOrder.update({
         where: { id: order.id },
@@ -193,7 +266,8 @@ export async function finishPracticeNairaIn(db: PrismaClient, owner: OwnerSessio
   const claimed = await db.rampOrder.updateMany({ where: { id: order.id, status: "awaiting_payment" }, data: { status: "paying" } });
   if (claimed.count !== 1) throw new RampError("This order is already being delivered.");
   try {
-    const amount = BigInt(order.usdMicros) * USD_TO_STELLAR_UNITS;
+    const extra = await setupRefundOnDelivery(db, order);
+    const amount = (BigInt(order.usdMicros) + extra) * USD_TO_STELLAR_UNITS;
     await practiceFeeHasUsdc(amount);
     const fee = feeKeypair();
     let tx;
@@ -206,8 +280,8 @@ export async function finishPracticeNairaIn(db: PrismaClient, owner: OwnerSessio
     tx.sign(fee);
     const r = await waitForTx(await submit(tx), 40);
     if (r.state !== "done") throw new RampError("Stellar is slow to confirm. Check your wallet again in a minute.");
-    const done = await db.rampOrder.update({ where: { id: order.id }, data: { status: "done", txHash: r.hash } });
-    await db.auditEvent.create({ data: { kind: "ramp_on", actor: owner.accountId, message: `You added ${view(done).usd} from naira (practice)`, data: JSON.stringify({ orderId: order.id, txHash: r.hash }) } });
+    const done = await db.rampOrder.update({ where: { id: order.id }, data: { status: "done", txHash: r.hash, ...(extra > 0n ? { setupFeeMicros: "0" } : {}) } });
+    await db.auditEvent.create({ data: { kind: "ramp_on", actor: owner.accountId, message: `You added ${view(done).usd} from naira${feeWords(feesOf(done))} (practice)`, data: JSON.stringify({ orderId: order.id, txHash: r.hash }) } });
     return view(done);
   } catch (e) {
     await db.rampOrder.update({ where: { id: order.id }, data: { status: "awaiting_payment" } });
@@ -245,10 +319,20 @@ export async function startNairaOut(db: PrismaClient, owner: OwnerSession, usdMi
   });
   try {
     const placed = await provider.startOffRamp({ orderId: order.id, usdMicros, ngnKobo: q.ngnKobo, bank, customerRef: business?.id ?? "main", refundAddress });
+    // Bursr's fees, on the amount the provider locked; the vault pays them alongside the cash-out.
+    const f = await feesFor(db, business?.id ?? "main", placed.usdMicros);
     return view(
       await db.rampOrder.update({
         where: { id: order.id },
-        data: { depositAddress: placed.depositAddress, providerOrderId: placed.providerOrderId, usdMicros: placed.usdMicros.toString(), ngnKobo: placed.ngnKobo.toString(), koboPerUsd: placed.koboPerUsd.toString() },
+        data: {
+          depositAddress: placed.depositAddress,
+          providerOrderId: placed.providerOrderId,
+          usdMicros: placed.usdMicros.toString(),
+          ngnKobo: placed.ngnKobo.toString(),
+          koboPerUsd: placed.koboPerUsd.toString(),
+          bursrFeeMicros: f.feeMicros.toString(),
+          setupFeeMicros: f.setupMicros.toString(),
+        },
       }),
     );
   } catch (e) {
@@ -257,8 +341,12 @@ export async function startNairaOut(db: PrismaClient, owner: OwnerSession, usdMi
   }
 }
 
-/** The vault payment for a cash-out order: its payment key (so it's paid once), address and amount. */
-export async function cashOutPayment(db: PrismaClient, orderId: string): Promise<{ key: Buffer; to: string; amount: bigint }> {
+/**
+ * The vault payments for a cash-out order, confirmed together in one approval:
+ * the cash-out to the provider's address and, if any, Bursr's fees to its fee
+ * account. Each has its own payment key, so neither can be paid twice.
+ */
+export async function cashOutPayment(db: PrismaClient, orderId: string): Promise<{ key: Buffer; to: string; amount: bigint }[]> {
   const order = await db.rampOrder.findFirst({ where: { id: orderId, kind: "off" } });
   if (!order || !order.depositAddress) throw new RampError("That cash-out wasn't found. Start again.");
   if (order.status !== "quoted") throw new RampError(order.status === "done" ? "This cash-out is already paid." : "This cash-out is already on its way.");
@@ -266,7 +354,15 @@ export async function cashOutPayment(db: PrismaClient, orderId: string): Promise
     await db.rampOrder.update({ where: { id: order.id }, data: { status: "expired" } });
     throw new RampError("This quote ran out of time. Start again for a fresh one.");
   }
-  return { key: rampPaymentKey(order.id), to: order.depositAddress, amount: BigInt(order.usdMicros) * USD_TO_STELLAR_UNITS };
+  const items = [{ key: rampPaymentKey(order.id), to: order.depositAddress, amount: BigInt(order.usdMicros) * USD_TO_STELLAR_UNITS }];
+  let setup = BigInt(order.setupFeeMicros);
+  if (setup > 0n && (await setupTakenElsewhere(db, order.businessId, order.id))) {
+    setup = 0n;
+    await db.rampOrder.update({ where: { id: order.id }, data: { setupFeeMicros: "0" } });
+  }
+  const take = BigInt(order.bursrFeeMicros) + setup;
+  if (take > 0n) items.push({ key: rampFeeKey(order.id), to: feeKeypair().publicKey(), amount: take * USD_TO_STELLAR_UNITS });
+  return items;
 }
 
 /** After the owner's confirmed vault payment landed: practice is done at once; Linq confirms the bank payout by webhook. */
@@ -275,12 +371,17 @@ export async function cashOutSent(db: PrismaClient, owner: OwnerSession, orderId
   if (!order) return;
   const done = await db.rampOrder.update({ where: { id: order.id }, data: { status: order.provider === "practice" ? "done" : "paying", txHash } });
   await db.auditEvent.create({
-    data: { kind: "ramp_off", actor: owner.accountId, message: `You cashed out ${view(done).usd} (${view(done).ngn}) to ${order.accountName ?? "your bank"}${order.provider === "practice" ? " (practice)" : ""}`, data: JSON.stringify({ orderId, txHash }) },
+    data: { kind: "ramp_off", actor: owner.accountId, message: `You cashed out ${view(done).usd} (${view(done).ngn}) to ${order.accountName ?? "your bank"}${feeWords(feesOf(done))}${order.provider === "practice" ? " (practice)" : ""}`, data: JSON.stringify({ orderId, txHash }) },
   });
 }
 
 export function rampPaymentKey(orderId: string): Buffer {
   return createHash("sha256").update(`ramp:${orderId}`).digest();
+}
+
+/** The payment key of Bursr's fees on a cash-out: separate from the cash-out's own, so each is paid once. */
+export function rampFeeKey(orderId: string): Buffer {
+  return createHash("sha256").update(`ramp-fee:${orderId}`).digest();
 }
 
 export async function rampOrderView(db: PrismaClient, orderId: string): Promise<RampOrderView | null> {
@@ -355,23 +456,24 @@ export async function deliverNairaIn(db: PrismaClient, orderId: string): Promise
   if (!order || order.status === "done") return;
   const record = await db.agentAccount.findFirst({ where: { id: order.businessId, backend: "stellar" } });
   if (!record) return;
-  const finish = async (txHash: string | null) => {
-    await db.rampOrder.update({ where: { id: order.id }, data: { status: "done", ...(txHash ? { txHash } : {}) } });
-    await db.auditEvent.create({ data: { businessId: order.businessId, kind: "ramp_on", actor: "linq", message: `${view(order).usd} from naira is in your Bursr wallet`, data: JSON.stringify({ orderId: order.id, txHash }) } });
+  const finish = async (txHash: string | null, extra = 0n) => {
+    const done = await db.rampOrder.update({ where: { id: order.id }, data: { status: "done", ...(txHash ? { txHash } : {}), ...(extra > 0n ? { setupFeeMicros: "0" } : {}) } });
+    await db.auditEvent.create({ data: { businessId: order.businessId, kind: "ramp_on", actor: "linq", message: `${view(done).usd} from naira is in your Bursr wallet${feeWords(feesOf(done))}`, data: JSON.stringify({ orderId: order.id, txHash }) } });
   };
   if (order.deliverTo === record.agentId) return finish(null);
   // Claim first, so two updates can't deposit twice.
   const claimed = await db.rampOrder.updateMany({ where: { id: order.id, status: { in: ["awaiting_payment", "paying"] } }, data: { status: "delivering" } });
   if (claimed.count !== 1) return;
   const fee = feeKeypair();
-  const amount = BigInt(order.usdMicros) * USD_TO_STELLAR_UNITS;
   try {
+    const extra = await setupRefundOnDelivery(db, order);
+    const amount = (BigInt(order.usdMicros) + extra) * USD_TO_STELLAR_UNITS;
     if ((await usdcBalance(fee.publicKey())) < amount) throw new Error("not arrived yet");
     const tx = await prepareCall(fee.publicKey(), record.agentId, "deposit", [sc.address(fee.publicKey()), sc.i128(amount)]);
     tx.sign(fee);
     const r = await waitForTx(await submit(tx), 40);
     if (r.state !== "done") throw new Error(r.state);
-    await finish(r.hash);
+    await finish(r.hash, extra);
   } catch (e) {
     console.error("[bursar] delivering naira-in", e);
     await db.rampOrder.update({ where: { id: order.id }, data: { status: "paying" } }); // retried by the next status check
@@ -407,13 +509,14 @@ export async function refreshLinqOrders(db: PrismaClient): Promise<void> {
   await returnRefunds(db);
 }
 
-/** Puts refunded USDC (back in Bursr's fee account) into each waiting business's vault, oldest first, while the fee account holds enough. */
+/** Puts refunded USDC (back in Bursr's fee account) into each waiting business's vault, with Bursr's fees on it, oldest first, while the fee account holds enough. */
 export async function returnRefunds(db: PrismaClient): Promise<void> {
   const waiting = await db.rampOrder.findMany({ where: { status: "refund_pending" }, orderBy: { createdAt: "asc" } });
   if (waiting.length === 0) return;
   const fee = feeKeypair();
   for (const o of waiting) {
-    const amount = BigInt(o.usdMicros) * USD_TO_STELLAR_UNITS;
+    // Linq returns the cash-out; Bursr's fees on it are already in the fee account, and go back too.
+    const amount = (BigInt(o.usdMicros) + feesOf(o).totalMicros) * USD_TO_STELLAR_UNITS;
     if ((await usdcBalance(fee.publicKey())) < amount) return; // not arrived yet
     const record = await db.agentAccount.findFirst({ where: { id: o.businessId, backend: "stellar" } });
     if (!record) continue;
@@ -426,7 +529,7 @@ export async function returnRefunds(db: PrismaClient): Promise<void> {
       const r = await waitForTx(await submit(tx), 40);
       if (r.state !== "done") throw new Error(r.state);
       await db.rampOrder.update({ where: { id: o.id }, data: { status: "refunded" } });
-      await db.auditEvent.create({ data: { businessId: o.businessId, kind: "ramp_off_refunded", actor: "bursr", message: `${view(o).usd} from a failed cash-out is back in your Bursr wallet`, data: JSON.stringify({ orderId: o.id, txHash: r.hash }) } });
+      await db.auditEvent.create({ data: { businessId: o.businessId, kind: "ramp_off_refunded", actor: "bursr", message: `${view(o).total} from a failed cash-out is back in your Bursr wallet`, data: JSON.stringify({ orderId: o.id, txHash: r.hash }) } });
     } catch (e) {
       console.error("[bursar] returning a Linq refund", e);
       await db.rampOrder.update({ where: { id: o.id }, data: { status: "refund_pending" } });

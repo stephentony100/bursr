@@ -196,6 +196,14 @@ Record each decision with date, reason and the doc line relied on.
   - Delivery: `LINQ_ONRAMP_DELIVER_TO=fee_account` (default) sends the USDC to Bursr's fee account (a G… with a USDC trustline), and Bursr deposits it into the vault (`deliverNairaIn`: claim → deposit → `done`, retried on the next check). `vault` would pay the vault directly once Linq confirms it can send to a contract address (C…). Its docs reject C… for refund addresses, and this is not documented for onramp.
   - Practice (testnet) is unchanged.
 
+- 29 Nov 2026 (owner's choice): Bursr earns back what its fee account spends (about 2.1 XLM per new business: 2 XLM to start the agent's account, about 0.05–0.1 XLM for the passkey account and vault; testnet fee_charged 0.054 XLM for a fee-paid vault setup, 0.0008–0.019 XLM per owner action) with fees on naira, not with a vault change, so the tested vault wasm goes to mainnet as it is.
+  - 0.5% of each naira-in and cash-out (`BURSR_RAMP_FEE_BPS=50`) and a one-time $0.50 setup fee (`BURSR_SETUP_FEE_CENTS=50`) taken with a business's first naira-in or cash-out. Rounded down to whole cents (Linq orders are in cents). Shown on its own line before the owner pays; practice shows the same.
+  - Naira in: Bursr orders the amount plus its fees from Linq, so the vault gets exactly the amount asked for; the fee account keeps the fees when it deposits. Only when the fee account delivers (practice, or `LINQ_ONRAMP_DELIVER_TO=fee_account`); with `vault` there are no fees.
+  - Cash-out: one `owner_pay` with two items, the cash-out (key sha256("ramp:" + id)) and Bursr's fees to the fee account (key sha256("ramp-fee:" + id)), so each is paid once. Checked on testnet by `stellar:fee-e2e` step 7.
+  - A failed cash-out's refund returns the fees too. If two orders both carried the setup fee, the later one drops it (cash-out) or deposits it (naira in).
+  - Fees on agent payments wait for a vault change (fee address and rate fixed at setup, on chain) after the Stellar deadline (1 Dec 2026).
+- 29 Nov 2026 (owner's choice): `/admin` for owner IDs in `BURSR_ADMIN_IDS`, across all businesses (unscoped client): sign-ups, agent payments, naira in and out, fees by week, latest activity, fee account XLM, CSV exports. "Send earnings to me" pays only to `BURSR_EARNINGS_ADDRESS` (server setting, the owner's own G… wallet), never more than earned minus withdrawn, and never the USDC the fee account holds for businesses (Linq naira-in not yet deposited, refunds not yet returned). One withdrawal at a time (`EarningsWithdrawal`).
+
 ## Still open
 
 - [x] Human: Agent API demo key in `.env` (checked 5 Nov: quota 100 agents/day); OK to create one unfunded mainnet agent owned by `stephentony.near` (HOT Wallet) for the M1 rule-rejection test

@@ -24,22 +24,26 @@ Done: owner rules and payees, the agent account (live on NEAR mainnet, with real
 2. Press "Create my Bursr account" and confirm with your device (Face ID, fingerprint or PIN) → Bursr sets up your passkey account and you land on business setup. With a wallet instead: pick it and sign the sign-in text; a new wallet is given test XLM by friendbot for network fees.
 3. Name your business, keep the starter limits ($20 per payment, $50 a week) and add the people you pay (Stellar G-addresses).
 4. Press "Set up my Bursr wallet with these limits…", then confirm with your passkey (or wallet) → one transaction creates your vault with your limits and people written into it. The Wallet page links to it on stellar.expert.
-5. On Wallet, "Add money from naira" (marked PRACTICE): enter $20 → "Show me where to send it" shows a naira amount at the practice rate (₦1,600 per $1) and practice bank details → "I've sent it" → $20 of test USDC lands in your vault on the Stellar test network, with a stellar.expert link. Wallet owners can also press "Get $50 of test USDC" and "Add money" from their own wallet. "Add USDC to my Bursr wallet" shows the wallet's own address (C…) and a QR code, for sending USDC from any Stellar wallet.
+5. On Wallet, "Add money from naira" (marked PRACTICE): enter $20 → "Show me where to send it" shows "Send ₦32,960.00" (at the practice rate of ₦1,600 per $1, for $20 plus "Bursr's fee $0.10" and "One-time setup $0.50", each on its own line) and practice bank details → "I've sent it" → $20 of test USDC lands in your vault on the Stellar test network, with a stellar.expert link. Wallet owners can also press "Get $50 of test USDC" and "Add money" from their own wallet. "Add USDC to my Bursr wallet" shows the wallet's own address (C…) and a QR code, for sending USDC from any Stellar wallet.
 6. When a payment is due and approved (Payments), the agent pays it from the vault. Each payment on Records links to its transaction on stellar.expert. A person must have USDC added to their Stellar wallet (a trustline) before they can be paid; Bursr tells you if not.
 7. "Pause all payments…" on Limits → the vault refuses every payment until you turn them back on. "Move money back to my wallet" still works while paused.
-8. "Cash out to my bank" on Wallet: enter $5, pick "Practice Bank" and any 10-digit account number → Continue shows "₦8,000.00 to Practice account holder" → "Confirm with my passkey" → the vault pays $5 once (a second tap can't pay it again). No naira moves in practice.
+8. "Cash out to my bank" on Wallet: enter $5, pick "Practice Bank" and any 10-digit account number → Continue shows "₦8,000.00 to Practice account holder", "Bursr's fee $0.02" and "$5.02 leaves your Bursr wallet" → "Confirm with my passkey" → one approval pays the $5 and Bursr's fee, each once (a second tap can't pay either again). No naira moves in practice.
 
 Check the contract and the money path without a browser:
 
 ```
 cd contracts/bursr-stellar-vault && cargo test     # 39 tests: every rule, its order, the $500 cap, owner batch payments, and who may call what
 npm run stellar:e2e                                 # testnet, throwaway keys: create a vault, fund it, pay, and see each refusal
-npm run stellar:fee-e2e                             # testnet: Bursr's fee account sends and pays, the owner only approves
+npm run stellar:fee-e2e                             # testnet: Bursr's fee account sends and pays, the owner only approves; a cash-out with Bursr's fee in one approval
 ```
 
 `npm run stellar:e2e` prints each step with a stellar.expert link. It ends with "All checks passed on Stellar testnet." `npm run stellar:fee-e2e` ends with "All fee-paid checks passed." (A throwaway key stands in for the passkey there, since a passkey needs a person at a device.)
 
 On Stellar mainnet with `LINQ_MODE=live`, "Cash out to my bank" goes through Linq for real: Bursr checks the account name with Linq, Linq locks the rate, the vault pays Linq's one-time address once, and Linq pays the bank in naira. "Add money from naira" also goes through Linq on mainnet: the owner verifies their details once (name, email, phone, NIN; the NIN goes to Linq and is not stored), then gets a bank account to transfer naira into. The USDC lands in the Bursr wallet when Linq confirms the transfer. Coming next: paying staff in naira.
+
+**How Bursr earns (Stellar edition).** Bursr's fee account pays every network fee and opens each new business's agent account (about 2.1 XLM per business), so owners never need XLM. Bursr earns it back on naira: 0.5% of each naira-in and cash-out, plus a one-time $0.50 setup fee taken with a business's first one (`BURSR_RAMP_FEE_BPS`, `BURSR_SETUP_FEE_CENTS`). Each fee is shown on its own line before the owner pays. On naira in the owner pays it on top and the vault gets exactly what they asked for; on a cash-out the vault pays it to Bursr's fee account in the same approval. Fees on a failed cash-out go back with the refund. Payments the agent makes carry no Bursr fee yet.
+
+**Admin.** `/admin` shows every business at once: sign-ups, payments made by agents, naira in and out, Bursr's fees by week, the latest activity with stellar.expert links, the fee account's XLM, and CSV downloads. Only owner IDs in `BURSR_ADMIN_IDS` see it (with none set, a signed-in owner sees their own ID to add). "Send all … to me" sends Bursr's earned USDC to `BURSR_EARNINGS_ADDRESS`, which is set on the server only; it never sends USDC that belongs to a business (naira-in on its way to a vault, or a refund on its way back).
 
 ## Try it (practice mode: no keys, no funds)
 
