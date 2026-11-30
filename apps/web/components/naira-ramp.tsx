@@ -95,7 +95,7 @@ function VerifyForNaira({ onDone }: { onDone: () => void }) {
   }
   return (
     <div className="mt-3 rounded-xl bg-paper p-4">
-      <p className="text-sm">Once only: Linq, our naira partner, needs to know who is paying in. Use your details as they are on your ID.</p>
+      <p className="text-sm">Once only: we need to know who is paying in, as banks require. Use your details as they are on your ID.</p>
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         {field("firstName", "First name", { autoComplete: "given-name" })}
         {field("lastName", "Last name", { autoComplete: "family-name" })}
@@ -103,7 +103,7 @@ function VerifyForNaira({ onDone }: { onDone: () => void }) {
         {field("phone", "Phone", { inputMode: "tel", autoComplete: "tel", placeholder: "08012345678" })}
         {field("nin", "NIN (11 digits)", { inputMode: "numeric", maxLength: 11 })}
       </div>
-      <p className="mt-2 text-xs text-muted">Your NIN goes straight to Linq to confirm it&apos;s you. Bursr doesn&apos;t keep it.</p>
+      <p className="mt-2 text-xs text-muted">Your NIN goes securely to our payments partner, only to confirm it&apos;s you. Bursr doesn&apos;t keep it.</p>
       <button className={`${button} mt-3`} disabled={busy} onClick={submit}>
         {busy ? "Checking…" : "Verify my details"}
       </button>
@@ -136,7 +136,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
         if (now.status === "done") {
           setMsg({ ok: true, text: `${now.usd} is in your Bursr wallet. Your agent can pay from it now.` });
           router.refresh();
-        } else if (now.status === "failed") setMsg({ ok: false, text: "This deposit didn't complete. If you sent naira, Linq returns it to your bank." });
+        } else if (now.status === "failed") setMsg({ ok: false, text: "This deposit didn't complete. If you sent naira, it goes back to your bank." });
       } catch {
         /* keep waiting */
       }
@@ -189,7 +189,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
         <div className="mt-3 rounded-xl bg-paper p-4 text-sm">
           <p>
             Send <strong className="num">{order.ngn}</strong>
-            {order.fee ? <> (includes Linq&apos;s {order.fee} fee)</> : null} before {until(order.expiresAt)}. <strong className="num">{order.usd}</strong> lands in your Bursr wallet.
+            {order.fee ? <> (includes a {order.fee} transfer fee)</> : null} before {until(order.expiresAt)}. <strong className="num">{order.usd}</strong> lands in your Bursr wallet.
           </p>
           <FeeLines order={order} />
           <p className="mt-3 font-medium">Send it to:</p>

@@ -42,7 +42,7 @@ export async function POST(req: Request) {
   } catch (e) {
     console.error(`[bursar] /api/ramp ${body.data.step}`, e);
     // Linq limits how often orders can be made; say so plainly rather than "too many tries".
-    if (e instanceof LinqError && e.status === 429) return NextResponse.json({ error: "Linq, our naira partner, asked us to wait before placing another order. Nothing was charged. Please try again in a few minutes." }, { status: 429 });
+    if (e instanceof LinqError && e.status === 429) return NextResponse.json({ error: "We couldn't start this just now. Nothing was charged. Please try again in a little while." }, { status: 429 });
     return NextResponse.json({ error: friendlyError(e, "That didn't go through, so nothing changed. Please try again.") }, { status: 400 });
   }
 }

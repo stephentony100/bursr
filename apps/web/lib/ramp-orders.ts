@@ -158,7 +158,7 @@ export async function startNairaIn(db: PrismaClient, owner: OwnerSession, amount
   const customerRef = business?.id ?? "main";
   if (provider.name === "linq") {
     const person = await db.rampCustomer.findFirst({});
-    if (!person?.verified) throw new RampError("Verify your details first, so Linq can take naira from you.");
+    if (!person?.verified) throw new RampError("Verify your details first, so we can take naira from you.");
   }
   // Linq sends USDC to a Stellar account (G…). Unless it can pay the vault (a contract) directly, it pays Bursr's
   // fee account, and Bursr deposits the USDC into the vault as soon as it arrives (deliverNairaIn).
@@ -256,8 +256,8 @@ export async function verifyForNaira(db: PrismaClient, owner: OwnerSession, p: {
   const data = { provider: "linq", ...person, verified, verifiedAt: verified ? new Date() : null };
   if (existing) await db.rampCustomer.update({ where: { id: existing.id }, data });
   else await db.rampCustomer.create({ data });
-  await db.auditEvent.create({ data: { kind: "ramp_verify", actor: owner.accountId, message: verified ? "You verified your details for naira with Linq" : "Linq couldn't verify your details yet", data: JSON.stringify({ verified }) } });
-  if (!verified) throw new RampError("Linq couldn't verify that NIN. Check it matches your name and try again.");
+  await db.auditEvent.create({ data: { kind: "ramp_verify", actor: owner.accountId, message: verified ? "You verified your details for naira" : "Your details couldn't be verified yet", data: JSON.stringify({ verified }) } });
+  if (!verified) throw new RampError("That NIN couldn't be verified. Check it matches your name and try again.");
   return (await rampPerson(db))!;
 }
 
@@ -272,7 +272,7 @@ export async function finishPracticeNairaIn(db: PrismaClient, owner: OwnerSessio
   const order = await db.rampOrder.findFirst({ where: { id: orderId, kind: "on" } });
   if (!order) throw new RampError("That order wasn't found.");
   if (order.status === "done") return view(order);
-  if (order.provider !== "practice") throw new RampError("Your money arrives as soon as the bank transfer reaches Linq.");
+  if (order.provider !== "practice") throw new RampError("Your money arrives as soon as your bank transfer is received.");
   if (order.status !== "awaiting_payment") throw new RampError("This order is already being delivered.");
   if (order.expiresAt < new Date()) {
     await db.rampOrder.update({ where: { id: order.id }, data: { status: "expired" } });
@@ -445,7 +445,7 @@ export async function applyLinqUpdate(db: PrismaClient, linqOrderId: string, sta
     final === "done"
       ? `${formatNgn(BigInt(order.ngnKobo))} reached ${order.accountName ?? "your bank"}`
       : final === "refund_pending"
-        ? "Your bank payout failed. Linq is returning the USDC, and Bursr will put it back in your Bursr wallet"
+        ? "Your bank payout failed. The money is coming back, and Bursr will put it in your Bursr wallet"
         : final === "failed"
           ? "This cash-out didn't go through. No money left your Bursr wallet"
           : null;
@@ -592,7 +592,7 @@ export async function applyLinqOnrampUpdate(db: PrismaClient, linqOrderId: strin
     return;
   }
   await db.rampOrder.update({ where: { id: order.id }, data: { status: next } });
-  if (next === "failed") await db.auditEvent.create({ data: { businessId: order.businessId, kind: "ramp_on_update", actor: "linq", message: "Your naira deposit didn't complete. If you sent the naira, Linq returns it to your bank", data: JSON.stringify({ orderId: order.id, linqOrderId, status }) } });
+  if (next === "failed") await db.auditEvent.create({ data: { businessId: order.businessId, kind: "ramp_on_update", actor: "linq", message: "Your naira deposit didn't complete. If you sent the naira, it goes back to your bank", data: JSON.stringify({ orderId: order.id, linqOrderId, status }) } });
 }
 
 /** Puts a completed naira-in into the vault: nothing to do if Linq paid the vault, else a deposit from Bursr's fee account. Idempotent. */

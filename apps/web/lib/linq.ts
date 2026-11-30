@@ -94,11 +94,15 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
       /* not JSON */
     }
     if (!res.ok) {
-      const msg = json && typeof json === "object" && typeof (json as { message?: unknown }).message === "string" ? (json as { message: string }).message : `Linq answered ${res.status}`;
+      const msg = json && typeof json === "object" && typeof (json as { message?: unknown }).message === "string" ? (json as { message: string }).message : `The naira service answered ${res.status}`;
       throw new LinqError(msg, res.status);
     }
     const parsed = schema.safeParse(json);
-    if (!parsed.success) throw new LinqError("Linq sent back something unexpected.", res.status);
+    if (!parsed.success) {
+      // A success we can't read may still have done something (e.g. made an order): keep what came back.
+      console.error(`[bursar] Linq ${init.method ?? "GET"} ${path.split("?")[0]} answered ${res.status} in an unexpected shape:`, text.slice(0, 2000));
+      throw new LinqError("The naira service sent back something unexpected.", res.status);
+    }
     return parsed.data;
   }
 
@@ -136,8 +140,8 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
         },
       });
       if (o.chain !== "stellar") throw new LinqError(`Linq gave an address on "${o.chain ?? "an unknown chain"}", not Stellar. Nothing was sent.`, 502);
-      if (o.coinType !== LINQ_STELLAR_USDC) throw new LinqError("Linq asked for an asset other than Circle's USDC. Nothing was sent.", 502);
-      if (!/^G[A-Z2-7]{55}$/.test(o.walletAddress)) throw new LinqError("Linq's deposit address isn't a Stellar account. Nothing was sent.", 502);
+      if (o.coinType !== LINQ_STELLAR_USDC) throw new LinqError("The naira service asked for an asset other than Circle's USDC. Nothing was sent.", 502);
+      if (!/^G[A-Z2-7]{55}$/.test(o.walletAddress)) throw new LinqError("The naira service's deposit address isn't a Stellar account. Nothing was sent.", 502);
       return o;
     },
     async status(id: string): Promise<LinqStatus> {
@@ -208,7 +212,7 @@ export function usdcUnitsFromDecimal(v: number | string, decimals: number): bigi
   const m = /^(\d+)(?:\.(\d+))?$/.exec(s);
   if (!m) throw new LinqError(`Unexpected amount from Linq: ${String(v)}`, 502);
   const frac = (m[2] ?? "").replace(/0+$/, "");
-  if (frac.length > decimals) throw new LinqError(`Linq's amount ${String(v)} is finer than ${decimals} decimals.`, 502);
+  if (frac.length > decimals) throw new LinqError(`The naira service's amount ${String(v)} is finer than ${decimals} decimals.`, 502);
   return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt((frac || "0").padEnd(decimals, "0"));
 }
 
