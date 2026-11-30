@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LinqError, linqClient, usdcUnitsFromDecimal, verifyLinqSignature } from "./linq";
+import { cachedRate, LinqError, linqClient, usdcUnitsFromDecimal, verifyLinqSignature } from "./linq";
 
 const USDC_STELLAR = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const client = linqClient({ baseUrl: "https://linq.test", apiKey: "k" });
@@ -84,5 +84,27 @@ describe("naira in (B2B onramp)", () => {
     vi.stubGlobal("fetch", f);
     expect((await client.onrampStatus("b1", "on_1")).status).toBe("completed");
     expect((f.mock.calls[0] as unknown as [string])[0]).toBe("https://linq.test/b2b/onramp/status?customerRef=b1&orderId=on_1");
+  });
+});
+
+describe("Linq rates", () => {
+  it("asks once, reuses the answer for 30 seconds, and stands in an earlier answer when Linq says to wait", async () => {
+    let t = 1_000_000;
+    let calls = 0;
+    const key = `test-${Math.random()}`;
+    const fetchRate = async () => {
+      calls++;
+      if (calls > 1) throw new LinqError("Rate limit exceeded. Please wait before fetching rate again.", 429);
+      return 1538.92;
+    };
+    expect(await cachedRate(key, fetchRate, () => t)).toBe(1538.92);
+    t += 10_000;
+    expect(await cachedRate(key, fetchRate, () => t)).toBe(1538.92);
+    expect(calls).toBe(1);
+    t += 40_000; // stale: asks again, gets 429, uses the earlier answer
+    expect(await cachedRate(key, fetchRate, () => t)).toBe(1538.92);
+    expect(calls).toBe(2);
+    t += 10 * 60_000; // too old to stand in
+    await expect(cachedRate(key, fetchRate, () => t)).rejects.toThrow(/Rate limit/);
   });
 });

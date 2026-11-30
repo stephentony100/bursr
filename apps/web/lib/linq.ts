@@ -105,7 +105,7 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
   return {
     /** Naira per US dollar of stablecoin, for display; the rate is locked when an order is made. */
     async rate(): Promise<number> {
-      return Number((await call("/b2b/rate", Rate, { auth: false })).rate);
+      return cachedRate("/b2b/rate", async () => Number((await call("/b2b/rate", Rate, { auth: false })).rate));
     },
     /** The name on a Nigerian bank account. */
     async verifyBank(bankCode: string, accountNumber: string): Promise<string> {
@@ -154,7 +154,7 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
     },
     /** Naira per US dollar for buying (GET /onramprate, a bare number); passed straight through as `rate` for USDC. */
     async onrampRate(): Promise<number> {
-      return Number(await call("/onramprate", OnrampRate, { auth: false }));
+      return cachedRate("/onramprate", async () => Number(await call("/onramprate", OnrampRate, { auth: false })));
     },
     /** Naira in: a bank account the person pays `amountNgn` into; Linq then sends USDC on Stellar to `walletAddress`. */
     async createOnramp(r: { customerRef: string; amountStableCoin: string; walletAddress: string; rate: number }): Promise<LinqOnramp> {
@@ -174,6 +174,26 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
 }
 
 export type LinqClient = ReturnType<typeof linqClient>;
+
+// Linq answers its rate endpoints only once every few seconds ("Rate limit exceeded. Please wait before
+// fetching rate again.", 429), and one order asks for the rate more than once. So a rate is reused for
+// RATE_FRESH_MS, and on a 429 the last answer from the past RATE_STALE_MS stands in.
+const RATE_FRESH_MS = 30_000;
+const RATE_STALE_MS = 5 * 60_000;
+const rates = new Map<string, { at: number; value: number }>();
+
+export async function cachedRate(key: string, fetchRate: () => Promise<number>, now = () => Date.now()): Promise<number> {
+  const hit = rates.get(key);
+  if (hit && now() - hit.at < RATE_FRESH_MS) return hit.value;
+  try {
+    const value = await fetchRate();
+    rates.set(key, { at: now(), value });
+    return value;
+  } catch (e) {
+    if (e instanceof LinqError && e.status === 429 && hit && now() - hit.at < RATE_STALE_MS) return hit.value;
+    throw e;
+  }
+}
 
 /** The client from .env (LINQ_BASE_URL, LINQ_API_KEY). */
 export function linqFromEnv(): LinqClient {

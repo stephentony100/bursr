@@ -39,6 +39,7 @@ export async function POST(req: Request) {
     if (b.step === "verify") return NextResponse.json(await verifyForNaira(db, owner, b));
     return NextResponse.json(await startNairaOut(db, owner, BigInt(b.usd), b.bankCode, b.accountNumber.trim()));
   } catch (e) {
+    console.error(`[bursar] /api/ramp ${body.data.step}`, e);
     return NextResponse.json({ error: friendlyError(e, "That didn't go through, so nothing changed. Please try again.") }, { status: 400 });
   }
 }
