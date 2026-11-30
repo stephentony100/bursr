@@ -267,7 +267,15 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
       return (
         <div className="space-y-5">
           <p className="text-muted">Your agent pays from its own wallet, never from yours. Put in enough for the first payday; it tells you when the money arrives and when it&apos;s running low.</p>
-          {stellar ? (
+          {stellar && (await getOwner())?.accountId.startsWith("stellar:C") ? (
+            // A passkey owner has no Stellar wallet to send from: naira or USDC go straight in on the Wallet page.
+            <div className="rounded-2xl border border-line bg-card p-5 text-sm">
+              <p>Add money from naira by bank transfer, or send USDC to your Bursr wallet&apos;s address from any Stellar wallet or exchange.</p>
+              <Link href="/add-money" className="mt-3 inline-block rounded-xl bg-ledger px-4 py-2 font-semibold text-white hover:bg-indigo">
+                Add money
+              </Link>
+            </div>
+          ) : stellar ? (
             <StellarAddMoney suggestedUsd={null} vaultId={(await getAccountRecord(await appDb()))?.agentId ?? null} />
           ) : live ? (
             <AddMoney suggestedUsd={null} from={(await getOwner())?.chain === "sui" ? "sui" : "near"} />
