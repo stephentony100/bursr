@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { friendlyError } from "@/lib/errors";
+import { LinqError } from "@/lib/linq";
 import { finishPracticeNairaIn, rampOrderView, startNairaIn, startNairaOut, startNairaPayouts, verifyForNaira } from "@/lib/ramp-orders";
 import { isStellarEdition } from "@/lib/stellar-owner";
 import { appDb, getOwner } from "@/lib/session";
@@ -40,6 +41,8 @@ export async function POST(req: Request) {
     return NextResponse.json(await startNairaOut(db, owner, BigInt(b.usd), b.bankCode, b.accountNumber.trim()));
   } catch (e) {
     console.error(`[bursar] /api/ramp ${body.data.step}`, e);
+    // Linq limits how often orders can be made; say so plainly rather than "too many tries".
+    if (e instanceof LinqError && e.status === 429) return NextResponse.json({ error: "Linq, our naira partner, asked us to wait before placing another order. Nothing was charged. Please try again in a few minutes." }, { status: 429 });
     return NextResponse.json({ error: friendlyError(e, "That didn't go through, so nothing changed. Please try again.") }, { status: 400 });
   }
 }
