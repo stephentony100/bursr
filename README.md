@@ -16,6 +16,26 @@ Fake payment instructions are one of the costliest frauds a business faces. Busi
 
 Done: owner rules and payees, the agent account (live on NEAR mainnet, with real payments, see "Live run"), invoice reading and checks, the agent (autopilot, payment schedules, self-repair, live activity feed, chat, Telegram), adding money (one tap from a NEAR wallet, or a deposit address with QR from other chains), records and the CSV export, the NEAR AI "Verified" panel, the monthly plain-English summary and Bursr's fee (0.5% per payment run, on the owner's signed list). The whole demo below runs in practice mode. Not done: card or bank top-up (researched, see Limitations).
 
+## Bursr on Stellar mainnet (live)
+
+**Use it live: https://stellar.bursr.xyz** (Stellar mainnet, real money). It is the Stellar edition described in the next section, running with `STELLAR_NETWORK=mainnet`, Circle's mainnet USDC (`CCW67TSZ…JMI75`) and `LINQ_MODE=live`. Owners sign up with a passkey and never need XLM: Bursr's fee account ([`GARPTOMV…CVBAK`](https://stellar.expert/explorer/public/account/GARPTOMV6K7HVMBCVQEDVFKDHFYU7OPBFQRQ7XSIG4NIOHLOGM5CVBAK)) pays the network fees and opens each agent's account.
+
+On chain:
+- The vault contract (`contracts/bursr-stellar-vault`, wasm hash `947b22793dfd1a660bd486f9b3aec2448f892d10f4950064e880b02d76b363d4`, the same build as on testnet) was uploaded to mainnet on 30 Nov 2026: [transaction](https://stellar.expert/explorer/public/tx/529c26e42002865a722923ff75da7a2d1d9d64777d74e14fe54e1c8e11603977).
+- Every business gets its own vault from it. Example: [`CDEXU3PY…EKPWUJE`](https://stellar.expert/explorer/public/contract/CDEXU3PYGDVMGKBEH4K6LSOKDQ2B6QOFFZE3VRWEBZ3SLJUISEKPWUJE). Its read-only `status` call returns its owner (the owner's passkey account `CD5W7UJU…7I5EEB`, not Bursr), the agent's key, the limits ($2 per payment, $5 a week), the $500 cap and the token:
+
+```
+stellar contract invoke --id CDEXU3PYGDVMGKBEH4K6LSOKDQ2B6QOFFZE3VRWEBZ3SLJUISEKPWUJE \n  --rpc-url https://mainnet.sorobanrpc.com --network-passphrase "Public Global Stellar Network ; September 2015" \n  --source-account <any funded mainnet key> --send=no -- status
+```
+
+Steps on mainnet (real money):
+1. Open https://stellar.bursr.xyz/signin → "Create my Bursr account" → confirm with Face ID, fingerprint or PIN → your passkey account is created on Stellar mainnet; Bursr pays the fee.
+2. Name your business, set limits, add people (a Stellar G… address, or "Naira to a bank") → "Set up my Bursr wallet with these limits…" → confirm with your passkey → your vault is created on mainnet with those rules; Wallet links to it on stellar.expert.
+3. Wallet → "Add USDC to my Bursr wallet" shows the vault's address (C…) and a QR code: USDC on Stellar sent there lands in the vault, up to $500.
+4. "Add money from naira" and "Cash out to my bank" go through Linq's business API with live keys. Status on 30 Nov 2026: the first live naira-in order was refused by Linq with "Rate limit exceeded: Please wait before creating another order" before any order existed for the account; Linq has been asked to lift it. USDC sent straight to the vault (step 3) works meanwhile.
+
+`/admin` on the live site shows sign-ups, payments, naira volume and Bursr's fees across all businesses, to admins only (see "How Bursr earns" below).
+
 ## Bursr on Stellar (testnet)
 
 **Try it: https://test.bursr.xyz** (Stellar test network; test money only). This edition runs with `BURSAR_MODE=live` and `BURSR_CHAIN=stellar`. Each business gets its own Soroban vault contract (`contracts/bursr-stellar-vault`) that holds its USDC (Circle's testnet USDC) and enforces the owner's rules: a per-payment limit, a weekly limit, the list of people who may be paid, and a pause. The AI agent holds a key that can only call the vault's `pay`; only the owner can change the rules, add people, pause, or take money out. Owners sign up with a passkey (Face ID, fingerprint or phone PIN), so no wallet is needed: the passkey controls a passkey account (an OpenZeppelin smart account made with Smart Account Kit) that owns the vault, and Bursr's fee account pays the network fees. A Stellar wallet still works for people who have one. Until the contracts are reviewed, a vault takes in at most $500 through "Add money".
