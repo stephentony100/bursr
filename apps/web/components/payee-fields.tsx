@@ -1,6 +1,11 @@
 import type { Payee, PayoutToken } from "@/lib/domain";
 import { formatUnits, USD_DECIMALS } from "@/lib/money";
 import { chainName } from "@/lib/tokens";
+import { NIGERIAN_BANKS, PRACTICE_BANK } from "@/lib/banks";
+import { isNairaPayout, NAIRA_BANK, parseNairaAddress } from "@/lib/naira-payee";
+import { rampProvider } from "@/lib/ramp-orders";
+import { isStellarEdition } from "@/lib/stellar-owner";
+import { PayoutChoice, type PayoutOption } from "./payout-choice";
 
 const input = "mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2";
 
@@ -67,26 +72,16 @@ export function DetailFields({ payee }: { payee?: Payee }) {
 }
 
 export function PayoutFields({ tokens, payee }: { tokens: PayoutToken[]; payee?: Payee }) {
+  // Stellar edition: people can also be paid naira to a bank, when a naira provider is set up here.
+  const provider = isStellarEdition() ? rampProvider() : null;
+  const options: PayoutOption[] = tokens.filter((t) => !isNairaPayout({ token: t })).map((t) => ({ value: t.assetId, label: `${t.symbol} on ${chainName(t.chain)}`, naira: false }));
+  if (provider) options.push({ value: NAIRA_BANK.assetId, label: "Naira to a bank", naira: true });
+  const bank = payee && isNairaPayout(payee.payout) ? parseNairaAddress(payee.payout.address) : null;
   return (
-    <div className="grid gap-4 sm:grid-cols-[14rem_1fr]">
-      <label className="block text-sm font-medium">
-        How they want to be paid
-        <select name="token" defaultValue={payee?.payout.token.assetId} required className={input}>
-          {tokens.map((t) => (
-            <option key={t.assetId} value={t.assetId}>
-              {t.symbol} on {chainName(t.chain)}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="block text-sm font-medium">
-        Their wallet address
-        <input name="address" defaultValue={payee?.payout.address} required spellCheck={false} className={`${input} num text-sm`} />
-      </label>
-      <label className="block text-sm font-medium sm:col-start-2">
-        Memo <span className="font-normal text-muted">(leave empty unless they gave you one)</span>
-        <input name="memo" defaultValue={payee?.payout.memo ?? ""} className={`${input} num text-sm`} />
-      </label>
-    </div>
+    <PayoutChoice
+      options={options}
+      banks={[...(provider?.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS]}
+      current={payee ? { token: payee.payout.token.assetId, address: payee.payout.address, memo: payee.payout.memo, ...(bank ?? {}) } : undefined}
+    />
   );
 }

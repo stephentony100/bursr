@@ -11,6 +11,7 @@ import { PayOnce } from "@/components/pay-once";
 import { Tabs } from "@/components/tabs";
 import { Avatar } from "@/components/agent-panel";
 import { DetailFields, PayoutFields } from "@/components/payee-fields";
+import { isNairaPayout, nairaAccountText } from "@/lib/naira-payee";
 import { guardPage, appDb } from "@/lib/session";
 import { isOnPayoutHold, payoutHoldEndsAt } from "@/lib/domain";
 import { listInvites } from "@/lib/invites";
@@ -73,11 +74,9 @@ export default async function PayeesPage({ searchParams }: { searchParams: Promi
                 </p>
               </div>
               <div className="hidden min-w-0 text-right sm:block">
-                <p className="text-sm font-medium">
-                  {p.payout.token.symbol} · {chainName(p.payout.token.chain)}
-                </p>
+                <p className="text-sm font-medium">{isNairaPayout(p.payout) ? "Naira to their bank" : `${p.payout.token.symbol} · ${chainName(p.payout.token.chain)}`}</p>
                 <p className="addr max-w-56 truncate text-muted" title={p.payout.address}>
-                  {p.payout.address}
+                  {isNairaPayout(p.payout) ? nairaAccountText(p.payout) : p.payout.address}
                 </p>
               </div>
               {isOnPayoutHold(p, now) ? (

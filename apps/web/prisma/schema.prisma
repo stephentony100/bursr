@@ -321,6 +321,8 @@ model RampOrder {
   feeKobo        String?
   /// On-ramp: where the provider sends the USDC (the vault, or Bursr's fee account, which deposits it into the vault).
   deliverTo      String?
+  /// A payment to someone paid in naira (lib/naira-payouts.ts): the plan item this order pays. Null for the owner's own cash-out.
+  planItemId     String?
   /// Bursr's own fee on this order in micro-dollars (lib/bursr-fees.ts), on top of usdMicros.
   bursrFeeMicros String    @default("0")
   /// Bursr's one-time setup fee, if this order is the business's first (micro-dollars), on top of usdMicros.

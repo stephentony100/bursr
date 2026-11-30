@@ -248,6 +248,12 @@ export async function confirmCashOut(orderId: string): Promise<{ txHash?: string
   return submitStellar(prepared);
 }
 
+/** Paying people in naira: the owner confirms one vault payment for everyone's naira orders (one passkey or wallet prompt). */
+export async function confirmNairaPayouts(orderIds: string[]): Promise<{ txHash?: string }> {
+  const prepared = await post<PreparedIntent>("/api/owner/intent", { step: "prepare", kind: "naira_payouts", orderIds });
+  return submitStellar(prepared);
+}
+
 /** Adds USDC to the Bursr wallet, or moves it back to the owner's wallet: prepared by Bursr, signed in the owner's wallet. Amount in USDC's smallest units. */
 export async function stellarMoney(kind: "fund" | "withdraw" | "test_usdc", amount: bigint): Promise<{ txHash?: string }> {
   const prepared = await post<PreparedIntent>("/api/owner/intent", { step: "prepare", kind, amount: amount.toString() });

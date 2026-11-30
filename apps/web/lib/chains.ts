@@ -13,6 +13,7 @@ export const CHAIN_NAMES: Record<string, string> = {
   avax: "Avalanche",
   sui: "Sui",
   stellar: "Stellar",
+  "ngn-bank": "a Nigerian bank",
 };
 
 export const chainName = (id: string) => CHAIN_NAMES[id] ?? id.toUpperCase();

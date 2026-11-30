@@ -7,7 +7,7 @@ const IntStr = z.string().regex(/^\d+$/, "integer amount in smallest units");
 
 export const PayoutTokenSchema = z.object({
   assetId: z.string().min(1), // from /v0/tokens, never typed by hand
-  symbol: z.enum(["USDC", "USDT"]), // stablecoins only: caps are set in USD
+  symbol: z.enum(["USDC", "USDT", "NGN"]), // stablecoins (caps are set in USD), or NGN: naira to a Nigerian bank (lib/naira-payee.ts)
   chain: z.string().min(1), // 1Click / Agent API blockchain id, e.g. near, tron, base
   decimals: z.number().int().min(0).max(24),
 });

@@ -21,7 +21,7 @@ import { trustSignedPayees } from "./trust";
 // - Passkey owner (C…, a passkey account): Bursr's fee account is the source and
 //   pays; the owner's passkey signs only their own approval (auth entry).
 
-export type StellarOwnerKind = "agent_create" | "policy_update" | "agent_freeze" | "agent_unfreeze" | "fund" | "withdraw" | "test_usdc" | "cash_out";
+export type StellarOwnerKind = "agent_create" | "policy_update" | "agent_freeze" | "agent_unfreeze" | "fund" | "withdraw" | "test_usdc" | "cash_out" | "naira_payouts";
 
 const WORDS: Record<StellarOwnerKind, string> = {
   agent_create: "You set up your Bursr wallet on Stellar with your spending rules",
@@ -32,6 +32,7 @@ const WORDS: Record<StellarOwnerKind, string> = {
   withdraw: "You moved money back to your own wallet",
   test_usdc: "You got test USDC for your own wallet",
   cash_out: "You sent USDC from your Bursr wallet to cash out to your bank",
+  naira_payouts: "You paid people in naira from your Bursr wallet",
 };
 
 const SUMMARY: Record<StellarOwnerKind, string> = {
@@ -43,6 +44,7 @@ const SUMMARY: Record<StellarOwnerKind, string> = {
   withdraw: "Move USDC from your Bursr wallet back to your own wallet",
   test_usdc: "Get test USDC in your own wallet, paid for with free test XLM",
   cash_out: "Send USDC from your Bursr wallet to be paid out to your bank",
+  naira_payouts: "Pay people in naira to their banks from your Bursr wallet",
 };
 
 /** The browser-facing shape (components/wallet.ts PreparedIntent), with the transaction to sign. */
@@ -67,6 +69,8 @@ interface Pending {
   txXdr?: string;
   /** cash_out: the naira order this pays (lib/ramp-orders.ts). */
   orderId?: string;
+  /** naira_payouts: the naira orders this pays, one per person. */
+  orderIds?: string[];
   expiresAt: number;
 }
 
@@ -127,7 +131,7 @@ export async function prepareStellarOwnerTx(
   db: PrismaClient,
   owner: OwnerSession,
   kind: StellarOwnerKind,
-  opts: { amount?: bigint; orderId?: string } = {},
+  opts: { amount?: bigint; orderId?: string; orderIds?: string[] } = {},
 ): Promise<PreparedStellarTx> {
   const out = await prepareOwnerTx(db, owner, kind, opts);
   if (out.intent.standard === "stellar-auth") {
@@ -141,7 +145,7 @@ async function prepareOwnerTx(
   db: PrismaClient,
   owner: OwnerSession,
   kind: StellarOwnerKind,
-  opts: { amount?: bigint; orderId?: string } = {},
+  opts: { amount?: bigint; orderId?: string; orderIds?: string[] } = {},
 ): Promise<PreparedStellarTx> {
   const { address } = await assertStellarOwner(db, owner);
   const record = await getAccountRecord(db);
@@ -193,6 +197,16 @@ async function prepareOwnerTx(
       const tx = await ownerCall(address, vault, "owner_pay", [sc.payouts(pay)]);
       const p = await prepared(kind, tx, vault, address, { ownerId: owner.accountId, orderId: opts.orderId });
       return p;
+    }
+    if (kind === "naira_payouts") {
+      // One approval pays everyone's naira order and Bursr's fees, each paid once (keys from the orders).
+      const ids = opts.orderIds ?? [];
+      if (ids.length === 0) throw new Error("Nobody to pay. Start again.");
+      const { cashOutPayment } = await import("./ramp-orders");
+      const items = [];
+      for (const id of ids) items.push(...(await cashOutPayment(db, id)));
+      const tx = await ownerCall(address, vault, "owner_pay", [sc.payouts(items)]);
+      return await prepared(kind, tx, vault, address, { ownerId: owner.accountId, orderIds: ids });
     }
     const amount = opts.amount ?? 0n;
     if (amount <= 0n) throw new Error("Enter an amount more than zero.");
@@ -274,6 +288,10 @@ export async function submitStellarOwnerTx(
   // The owner's wallet just signed the payee list: that is their OK for each person's first payment too.
   if (kind === "agent_create" || kind === "policy_update") await trustSignedPayees(db);
   if (kind === "cash_out" && entry.orderId) await (await import("./ramp-orders")).cashOutSent(db, owner, entry.orderId, hash);
+  if (kind === "naira_payouts" && entry.orderIds) {
+    const { cashOutSent } = await import("./ramp-orders");
+    for (const id of entry.orderIds) await cashOutSent(db, owner, id, hash);
+  }
   await db.auditEvent.create({
     data: { kind: `owner_${kind}`, actor: owner.accountId, message: WORDS[kind], data: JSON.stringify({ txHash: hash }) },
   });

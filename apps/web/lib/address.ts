@@ -56,6 +56,7 @@ const EVM_STYLE = new Set(["eth", "base", "arb", "pol", "bsc", "op", "avax"]);
 export function addressProblem(chain: string, address: string): string | null {
   const a = address.trim();
   if (!a) return "Enter their address.";
+  if (chain === "ngn-bank") return /^\d{3,6}:\d{10}$/.test(a) ? null : "Pick their bank and enter their 10-digit account number.";
   const ok =
     chain === "tron" ? isTron(a) : chain === "near" ? isNear(a) : chain === "sol" ? isSolana(a) : chain === "sui" ? isSui(a) : chain === "stellar" ? isStellar(a) : EVM_STYLE.has(chain) ? isEvm(a) : true;
   if (ok) return null;

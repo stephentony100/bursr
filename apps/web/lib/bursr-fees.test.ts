@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bpsText, feeTerms, rampFees } from "./bursr-fees";
+import { bpsText, feeTerms, rampFees, vaultAmountFor } from "./bursr-fees";
 
 const terms = feeTerms({ BURSR_RAMP_FEE_BPS: 50, BURSR_SETUP_FEE_CENTS: 50 });
 
@@ -22,6 +22,25 @@ describe("Bursr's naira fees", () => {
   it("charges nothing on nothing, and nothing when switched off", () => {
     expect(rampFees(0n, terms, true).totalMicros).toBe(0n);
     expect(rampFees(20_000_000n, feeTerms({ BURSR_RAMP_FEE_BPS: 0, BURSR_SETUP_FEE_CENTS: 0 }), true).totalMicros).toBe(0n);
+  });
+
+  it("works back from what the owner pays to what lands in the vault", () => {
+    // $20.60 pays for $20 + 10 cents + 50 cents setup.
+    expect(vaultAmountFor(20_600_000n, terms, true)).toBe(20_000_000n);
+    expect(vaultAmountFor(20_100_000n, terms, false)).toBe(20_000_000n);
+    for (const total of [1_000_000n, 6_250_000n, 33_330_000n, 99_990_000n]) {
+      for (const setup of [true, false]) {
+        const u = vaultAmountFor(total, terms, setup);
+        // Fits, and one more cent wouldn't.
+        expect(u + rampFees(u, terms, setup).totalMicros).toBeLessThanOrEqual(total);
+        expect(u + 10_000n + rampFees(u + 10_000n, terms, setup).totalMicros).toBeGreaterThan(total);
+        expect(u % 10_000n).toBe(0n);
+      }
+    }
+  });
+
+  it("lands nothing when the fees are more than what's paid", () => {
+    expect(vaultAmountFor(400_000n, terms, true)).toBe(0n);
   });
 
   it("says the rate in plain words", () => {

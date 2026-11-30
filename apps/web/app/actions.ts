@@ -44,6 +44,8 @@ import { requireOwner, appDb } from "@/lib/session";
 import { db as rawDb } from "@/lib/db";
 import { getBusiness, getPayee, listPayees } from "@/lib/store";
 import { payoutTokens } from "@/lib/tokens";
+import { NAIRA_BANK, nairaAddress } from "@/lib/naira-payee";
+import { rampProvider } from "@/lib/ramp-orders";
 import { friendlyError } from "@/lib/errors";
 import { pendingChanges } from "@/lib/pending-changes";
 import { moveMoneyHome } from "@/lib/move-home";
@@ -140,6 +142,17 @@ function parsePrices(raw: string): PriceItem[] {
 async function payoutFrom(f: FormData): Promise<Payout> {
   const business = await getBusiness((await appDb()));
   if (!business) throw new Error("Set up the business first.");
+  if (text(f, "token") === NAIRA_BANK.assetId) {
+    // Naira to a bank: the provider confirms the account's name, which the owner sees before anyone is paid.
+    const bankCode = text(f, "bankCode");
+    const accountNumber = text(f, "accountNumber").replace(/\D/g, "");
+    if (!bankCode) throw new Error("Pick their bank.");
+    if (!/^\d{10}$/.test(accountNumber)) throw new Error("A Nigerian account number has 10 digits.");
+    const provider = rampProvider();
+    if (!provider) throw new Error("Paying people in naira isn't available here yet.");
+    const accountName = await provider.accountName(bankCode, accountNumber);
+    return { token: NAIRA_BANK, address: nairaAddress(bankCode, accountNumber), memo: accountName };
+  }
   const token = business.rules.payoutTokens.find((t) => t.assetId === text(f, "token"));
   if (!token) throw new Error("Pick how they want to be paid.");
   const address = text(f, "address");

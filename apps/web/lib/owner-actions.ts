@@ -3,6 +3,7 @@ import type { Policy } from "@near-intents-agent-api/sdk";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { normaliseAddress, PayoutSchema, PriceItemSchema, RulesSchema, type Payee, type Payout, type PriceItem, type Rules } from "./domain";
+import { isNairaPayout } from "./naira-payee";
 import { addressProblem } from "./address";
 import type { PrismaClient } from "./generated/prisma/client";
 import { isOwnerSession, type OwnerSession } from "./owner";
@@ -123,7 +124,7 @@ export interface PayeeInput {
 
 function cleanPayout(rules: Rules, payout: Payout): Payout {
   const p = PayoutSchema.parse(payout);
-  if (!rules.payoutTokens.some((t) => t.assetId === p.token.assetId)) {
+  if (!rules.payoutTokens.some((t) => t.assetId === p.token.assetId) && !isNairaPayout(p)) {
     throw new Error(`${p.token.symbol} on ${p.token.chain} is not one of the tokens the rules allow.`);
   }
   const problem = addressProblem(p.token.chain, p.address);

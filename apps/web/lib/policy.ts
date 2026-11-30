@@ -1,6 +1,7 @@
 import type { Policy } from "@near-intents-agent-api/sdk";
 import { normaliseAddress, type Payee, type Rules } from "./domain";
 import type { OwnerHome } from "./home";
+import { isNairaPayout } from "./naira-payee";
 import { formatUnits, rescale, USD_DECIMALS } from "./money";
 
 // Turns the owner's rules and payee list into the Agent API policy the owner
@@ -22,7 +23,9 @@ export function homeDestination(home: OwnerHome) {
   return { action: "withdraw" as const, chain: home.chain, address: normaliseAddress(home.address), memo: null };
 }
 
-export function buildPolicy(rules: Rules, payees: Payee[], home?: OwnerHome | null): Policy {
+export function buildPolicy(rules: Rules, allPayees: Payee[], home?: OwnerHome | null): Policy {
+  // People paid in naira to a bank are never on the wallet's list: only the owner pays them (lib/naira-payee.ts).
+  const payees = allPayees.filter((p) => !isNairaPayout(p.payout));
   const tokens = [rules.treasury, ...payees.map((p) => p.payout.token), ...(rules.fee ? [rules.fee.payout.token] : []), ...(home ? [home.token] : [])];
   const byAsset = new Map(tokens.map((t) => [t.assetId, t]));
 

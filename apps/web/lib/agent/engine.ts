@@ -1,6 +1,7 @@
 import { isLiveBackend } from "../agent-account/types";
 import { agentAccount } from "../agent-account";
-import { PayoutSchema } from "../domain";
+import { PayoutSchema, type Payout } from "../domain";
+import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
 import { closeFinishedPlans, payItem, refreshPayments } from "../pay";
@@ -228,6 +229,11 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   });
   let balance: bigint | null = null;
   for (const row of ready) {
+    // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
+    if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
+      report.needsOwner++;
+      continue;
+    }
     if (row.needsOwnTap && !row.ownTapAt) {
       report.needsOwner++;
       continue;

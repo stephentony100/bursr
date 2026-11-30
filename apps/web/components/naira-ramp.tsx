@@ -24,6 +24,13 @@ function usdMicros(amount: string): string {
   return parseUnits(amount.trim(), USD_DECIMALS).toString();
 }
 
+/** Naira typed by the owner ("10,000" or "2500.50") as kobo. */
+function ngnKobo(amount: string): string {
+  const t = amount.replace(/[,\s₦]/g, "");
+  if (!/^\d{1,11}(\.\d{1,2})?$/.test(t) || Number(t) <= 0) throw new Error("Enter the naira you want to send, like 10000.");
+  return parseUnits(t, 2).toString();
+}
+
 function until(iso: string) {
   return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
@@ -111,7 +118,7 @@ function VerifyForNaira({ onDone }: { onDone: () => void }) {
 
 export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd: string | null; practice: boolean; needsVerify: boolean }) {
   const router = useRouter();
-  const [amount, setAmount] = useState(suggestedUsd ?? "");
+  const [amount, setAmount] = useState("");
   const [order, setOrder] = useState<RampOrderView | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -141,7 +148,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
     setBusy(true);
     setMsg(null);
     try {
-      if (step === "start") setOrder(await post<RampOrderView>("/api/ramp", { step: "in_start", usd: usdMicros(amount) }));
+      if (step === "start") setOrder(await post<RampOrderView>("/api/ramp", { step: "in_start", ngn: ngnKobo(amount) }));
       else {
         const done = await post<RampOrderView>("/api/ramp", { step: "in_paid", orderId: order!.id });
         setOrder(done);
@@ -165,12 +172,18 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
       {needsVerify ? (
         <VerifyForNaira onDone={() => router.refresh()} />
       ) : !order || order.status === "done" || order.status === "failed" ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-sm">$</span>
-          <input className={`${input} w-32`} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="25" aria-label="Amount in dollars" />
-          <button className={button} disabled={busy} onClick={() => go("start")}>
-            {busy ? "One moment…" : "Show me where to send it"}
-          </button>
+        <div className="mt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm">₦</span>
+            <input className={`${input} w-40`} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="10,000" aria-label="Amount in naira" />
+            <button className={button} disabled={busy} onClick={() => go("start")}>
+              {busy ? "One moment…" : "Show me where to send it"}
+            </button>
+          </div>
+          <p className="mt-2 text-xs text-muted">
+            The naira you want to send. You&apos;ll see the dollars that land in your Bursr wallet before you transfer.
+            {suggestedUsd ? ` Your agent needs about $${suggestedUsd} more for what's due.` : ""}
+          </p>
         </div>
       ) : (
         <div className="mt-3 rounded-xl bg-paper p-4 text-sm">

@@ -39,6 +39,22 @@ export function rampFees(usdMicros: bigint, terms: FeeTerms, setupDue: boolean):
   return { feeMicros, setupMicros, totalMicros: feeMicros + setupMicros };
 }
 
+/**
+ * Naira in, typed in naira: of `totalMicros` the owner pays for, the most that
+ * can land in their vault once Bursr's fees are taken (whole cents). 0 if the
+ * fees alone are more than the total.
+ */
+export function vaultAmountFor(totalMicros: bigint, terms: FeeTerms, setupDue: boolean): bigint {
+  const total = (totalMicros / CENT) * CENT;
+  const setup = setupDue ? terms.setupUsdMicros : 0n;
+  if (total <= setup) return 0n;
+  const fits = (u: bigint) => u + rampFees(u, terms, setupDue).totalMicros <= total;
+  let u = (((total - setup) * 10_000n) / (10_000n + BigInt(terms.bps)) / CENT) * CENT;
+  while (u > 0n && !fits(u)) u -= CENT;
+  while (fits(u + CENT)) u += CENT;
+  return u;
+}
+
 /** "0.5%" for 50 basis points. */
 export function bpsText(bps: number): string {
   return `${(bps / 100).toFixed(2).replace(/\.?0+$/, "")}%`;

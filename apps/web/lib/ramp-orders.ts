@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "./generated/prisma/client";
-import { feeTerms, NO_FEES, rampFees, type RampFees } from "./bursr-fees";
+import { feeTerms, NO_FEES, rampFees, vaultAmountFor, type RampFees } from "./bursr-fees";
 import { readEnv } from "./env";
 import type { OwnerSession } from "./owner";
 import { linqFromEnv } from "./linq";
-import { formatNgn, makeLinqRamp, makePracticeRamp, NIGERIAN_BANKS, PRACTICE_BANK, RampError, type RampKind, type RampProvider } from "./ramp";
+import { formatNgn, makeLinqRamp, makePracticeRamp, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type RampKind, type RampProvider } from "./ramp";
 import { ensureFeeUsdcTrustline, feeKeypair, hasUsdcTrustline, prepareCall, prepareGetTestUsdc, sc, StellarSimulationError, stellarConfig, submit, usdcBalance, waitForTx } from "./stellar";
 import { assertStellarOwner } from "./stellar-owner";
 import { refusalForVaultError, VAULT_MAX_BALANCE } from "./stellar-vault";
-import { getAccountRecord, getBusiness } from "./store";
+import { getAccountRecord, getBusiness, listPayees } from "./store";
+import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 
 // Naira orders for the Stellar edition (lib/ramp.ts is the provider).
 // - Naira in: Bursr quotes, shows where to send the naira, and once paid the
@@ -144,8 +145,12 @@ function need(): RampProvider {
   return p;
 }
 
-/** Naira in, step 1: a quote and where to send the naira. */
-export async function startNairaIn(db: PrismaClient, owner: OwnerSession, usdMicros: bigint): Promise<RampOrderView> {
+/**
+ * Naira in, step 1: a quote and where to send the naira. The owner gives either
+ * the dollars to land in their wallet, or the naira they want to send (then
+ * Bursr works out the dollars that land once its fees are taken).
+ */
+export async function startNairaIn(db: PrismaClient, owner: OwnerSession, amount: { usdMicros: bigint } | { ngnKobo: bigint }): Promise<RampOrderView> {
   await assertStellarOwner(db, owner);
   const vault = await vaultFor(db);
   const business = await getBusiness(db);
@@ -154,16 +159,27 @@ export async function startNairaIn(db: PrismaClient, owner: OwnerSession, usdMic
   if (provider.name === "linq") {
     const person = await db.rampCustomer.findFirst({});
     if (!person?.verified) throw new RampError("Verify your details first, so Linq can take naira from you.");
-    // The vault holds at most its cap: refuse an order that would go over it.
-    const room = VAULT_MAX_BALANCE - (await usdcBalance(vault));
-    if (usdMicros * USD_TO_STELLAR_UNITS > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room > 0n ? room / USD_TO_STELLAR_UNITS : 0n)} more right now.`);
   }
   // Linq sends USDC to a Stellar account (G…). Unless it can pay the vault (a contract) directly, it pays Bursr's
   // fee account, and Bursr deposits the USDC into the vault as soon as it arrives (deliverNairaIn).
   const deliverTo = provider.name === "linq" && readEnv().LINQ_ONRAMP_DELIVER_TO === "fee_account" ? await ensureFeeUsdcTrustline() : vault;
   // Bursr's fees ride on top when Bursr's fee account does the depositing (practice, or Linq via the fee account):
   // the owner pays for them in naira, and the vault gets exactly the amount asked for.
-  const f = provider.name === "practice" || deliverTo !== vault ? await feesFor(db, customerRef, usdMicros) : NO_FEES;
+  const withFees = provider.name === "practice" || deliverTo !== vault;
+  let usdMicros: bigint;
+  if ("ngnKobo" in amount) {
+    if (amount.ngnKobo <= 0n) throw new RampError("Enter an amount more than zero.");
+    const { koboPerUsd } = await provider.quote("on", 1_000_000n);
+    const paysFor = (amount.ngnKobo * 1_000_000n) / koboPerUsd;
+    usdMicros = withFees ? vaultAmountFor(paysFor, feeTerms(readEnv()), !(await setupTakenElsewhere(db, customerRef, ""))) : (paysFor / 10_000n) * 10_000n;
+    if (usdMicros <= 0n) throw new RampError(`That's too little to cover the fees. Send at least ${formatNgn(ngnFor(1_000_000n + feeTerms(readEnv()).setupUsdMicros, koboPerUsd, "on"))}.`);
+  } else usdMicros = amount.usdMicros;
+  if (provider.name === "linq") {
+    // The vault holds at most its cap: refuse an order that would go over it.
+    const room = VAULT_MAX_BALANCE - (await usdcBalance(vault));
+    if (usdMicros * USD_TO_STELLAR_UNITS > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room > 0n ? room / USD_TO_STELLAR_UNITS : 0n)} more right now.`);
+  }
+  const f = withFees ? await feesFor(db, customerRef, usdMicros) : NO_FEES;
   const payFor = usdMicros + f.totalMicros;
   const q = await provider.quote("on", payFor);
   const order = await db.rampOrder.create({
@@ -370,6 +386,18 @@ export async function cashOutSent(db: PrismaClient, owner: OwnerSession, orderId
   const order = await db.rampOrder.findFirst({ where: { id: orderId, kind: "off" } });
   if (!order) return;
   const done = await db.rampOrder.update({ where: { id: order.id }, data: { status: order.provider === "practice" ? "done" : "paying", txHash } });
+  if (order.planItemId) {
+    // Paying someone in naira: their payment is on its way (practice: arrived).
+    const now = new Date();
+    const item = await db.planItem.update({
+      where: { id: order.planItemId },
+      data: { payStatus: order.provider === "practice" ? "delivered" : "sent", payReason: null, payCode: null, retryAt: null, sentAt: now, ownTapAt: now, amountSent: done.usdMicros, amountReceived: done.ngnKobo, references: JSON.stringify([`ramp:${order.id}`, `tx:${txHash}`]) },
+    });
+    await db.auditEvent.create({
+      data: { kind: "payment_sent", actor: owner.accountId, message: `You paid ${item.payeeName} ${view(done).ngn} (${item.forWhat}) to ${order.accountName ?? "their bank"}${order.provider === "practice" ? " (practice)" : ""}`, data: JSON.stringify({ itemId: item.id, orderId, txHash }) },
+    });
+    return;
+  }
   await db.auditEvent.create({
     data: { kind: "ramp_off", actor: owner.accountId, message: `You cashed out ${view(done).usd} (${view(done).ngn}) to ${order.accountName ?? "your bank"}${feeWords(feesOf(done))}${order.provider === "practice" ? " (practice)" : ""}`, data: JSON.stringify({ orderId, txHash }) },
   });
@@ -421,7 +449,124 @@ export async function applyLinqUpdate(db: PrismaClient, linqOrderId: string, sta
         : final === "failed"
           ? "This cash-out didn't go through. No money left your Bursr wallet"
           : null;
+  if (order.planItemId && (final === "done" || final === "refund_pending" || final === "failed")) {
+    // Paying someone in naira: their payment arrived, or failed (the USDC comes back to the vault).
+    const item = await db.planItem.update({
+      where: { id: order.planItemId },
+      data: final === "done" ? { payStatus: "delivered" } : { payStatus: "failed", payReason: "Their bank payout failed. The money is coming back to your Bursr wallet; check their bank details and pay them again." },
+    });
+    await db.auditEvent.create({
+      data: { businessId: order.businessId, kind: final === "done" ? "payment_delivered" : "payment_failed", actor: "linq", message: final === "done" ? `${formatNgn(BigInt(order.ngnKobo))} reached ${item.payeeName}'s bank` : `Paying ${item.payeeName} in naira failed. The money is coming back to your Bursr wallet`, data: JSON.stringify({ itemId: item.id, orderId: order.id, linqOrderId, status }) },
+    });
+    return;
+  }
   if (words) await db.auditEvent.create({ data: { businessId: order.businessId, kind: "ramp_off_update", actor: "linq", message: words, data: JSON.stringify({ orderId: order.id, linqOrderId, status }) } });
+}
+
+// --- Paying people in naira (lib/naira-payee.ts) ---
+
+/** At most this many people in one approval, so the vault's one payment stays well inside Stellar's limits. */
+export const NAIRA_BATCH_MAX = 8;
+
+export interface NairaDueItem {
+  itemId: string;
+  payeeName: string;
+  forWhat: string;
+  usd: string;
+  accountName: string | null;
+}
+
+/** Payments to people paid in naira that are approved and due: they wait for the owner's one approval. */
+export async function nairaPayoutsDue(db: PrismaClient): Promise<(NairaDueItem & { usdMicros: bigint; payout: { address: string; memo: string | null } })[]> {
+  const rows = await db.planItem.findMany({
+    where: { placement: "in", plan: { status: "approved" }, payStatus: { in: ["planned", "waiting"] } },
+    orderBy: { id: "asc" },
+  });
+  return rows
+    .map((r) => ({ r, payout: JSON.parse(r.payout) as { token: { chain: string }; address: string; memo: string | null } }))
+    .filter(({ payout }) => isNairaPayout(payout as never))
+    .map(({ r, payout }) => ({ itemId: r.id, payeeName: r.payeeName, forWhat: r.forWhat, usd: usdText(BigInt(r.amountUsd)), usdMicros: BigInt(r.amountUsd), accountName: payout.memo, payout }));
+}
+
+export interface NairaBatchView {
+  orderIds: string[];
+  people: { name: string; forWhat: string; usd: string; ngn: string; accountName: string | null }[];
+  bursrFee: string | null;
+  setupFee: string | null;
+  /** Everything that leaves the Bursr wallet. */
+  total: string;
+  ngnTotal: string;
+  rate: string;
+  expiresAt: string;
+  practice: boolean;
+}
+
+/**
+ * Paying people in naira, step 1: locks the provider's rate on one order per
+ * person (up to NAIRA_BATCH_MAX). The owner confirms them all next, with one
+ * vault payment (lib/stellar-owner.ts kind "naira_payouts").
+ */
+export async function startNairaPayouts(db: PrismaClient, owner: OwnerSession): Promise<NairaBatchView> {
+  await assertStellarOwner(db, owner);
+  await vaultFor(db);
+  const business = await getBusiness(db);
+  const businessId = business?.id ?? "main";
+  const provider = need();
+  const due = (await nairaPayoutsDue(db)).slice(0, NAIRA_BATCH_MAX);
+  if (due.length === 0) throw new RampError("Nobody is waiting to be paid in naira.");
+  const payees = new Map((await listPayees(db)).map((p) => [p.id, p]));
+  const refundAddress = await ensureFeeUsdcTrustline();
+  const orders: Awaited<ReturnType<typeof db.rampOrder.update>>[] = [];
+  for (const d of due) {
+    const row = await db.planItem.findUnique({ where: { id: d.itemId } });
+    const payee = row?.payeeId ? payees.get(row.payeeId) : undefined;
+    // Pay only to the bank details the owner has on file now (the same check the agent makes for wallets).
+    if (!payee || payee.payout.address !== d.payout.address) throw new RampError(`${d.payeeName}'s bank details changed since this payment was set up. Their payment comes back with the new details.`);
+    const bankAccount = parseNairaAddress(d.payout.address);
+    const bankEntry = [...NIGERIAN_BANKS, ...(provider.name === "practice" ? [PRACTICE_BANK] : [])].find((b) => b.code === bankAccount?.bankCode);
+    if (!bankAccount || !bankEntry) throw new RampError(`${d.payeeName}'s bank isn't one Bursr can pay yet.`);
+    const bank = { bankCode: bankEntry.code, bankName: bankEntry.name, accountNumber: bankAccount.accountNumber, accountName: d.payout.memo ?? d.payeeName };
+    const q = await provider.quote("off", d.usdMicros);
+    const order = await db.rampOrder.create({
+      data: { kind: "off", provider: provider.name, status: "quoted", planItemId: d.itemId, usdMicros: d.usdMicros.toString(), ngnKobo: q.ngnKobo.toString(), koboPerUsd: q.koboPerUsd.toString(), expiresAt: q.expiresAt, ...bank },
+    });
+    try {
+      const placed = await provider.startOffRamp({ orderId: order.id, usdMicros: d.usdMicros, ngnKobo: q.ngnKobo, bank, customerRef: businessId, refundAddress });
+      // Bursr's fee on each; the one-time setup fee (if still due) on the first only.
+      const f = await feesFor(db, businessId, placed.usdMicros);
+      orders.push(
+        await db.rampOrder.update({
+          where: { id: order.id },
+          data: {
+            depositAddress: placed.depositAddress,
+            providerOrderId: placed.providerOrderId,
+            usdMicros: placed.usdMicros.toString(),
+            ngnKobo: placed.ngnKobo.toString(),
+            koboPerUsd: placed.koboPerUsd.toString(),
+            bursrFeeMicros: f.feeMicros.toString(),
+            setupFeeMicros: orders.length === 0 ? f.setupMicros.toString() : "0",
+          },
+        }),
+      );
+    } catch (e) {
+      await db.rampOrder.update({ where: { id: order.id }, data: { status: "failed" } });
+      throw e;
+    }
+  }
+  const sum = (pick: (o: (typeof orders)[number]) => bigint) => orders.reduce((s, o) => s + pick(o), 0n);
+  const fee = sum((o) => BigInt(o.bursrFeeMicros));
+  const setup = sum((o) => BigInt(o.setupFeeMicros));
+  return {
+    orderIds: orders.map((o) => o.id),
+    people: orders.map((o, i) => ({ name: due[i].payeeName, forWhat: due[i].forWhat, usd: usdText(BigInt(o.usdMicros)), ngn: formatNgn(BigInt(o.ngnKobo)), accountName: o.accountName })),
+    bursrFee: fee > 0n ? usdText(fee) : null,
+    setupFee: setup > 0n ? usdText(setup) : null,
+    total: usdText(sum((o) => BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros))),
+    ngnTotal: formatNgn(sum((o) => BigInt(o.ngnKobo))),
+    rate: `${formatNgn(BigInt(orders[0].koboPerUsd))} per $1`,
+    expiresAt: orders.reduce((min, o) => (o.expiresAt < min ? o.expiresAt : min), orders[0].expiresAt).toISOString(),
+    practice: provider.name === "practice",
+  };
 }
 
 /** Linq's naira-in statuses (docs: "Onramp order status values"; `completed` is "the only success value"). */

@@ -4,7 +4,7 @@ import { approveItemAction, approvePlanAction, forceOverCapAction, preparePlanAc
 import { AutoRefresh } from "@/components/auto-refresh";
 import { ActionForm, ForceTester, ItemButton } from "@/components/forms";
 import { Badge, type Tone } from "@/components/ui/badge";
-import { guardPage, appDb } from "@/lib/session";
+import { guardPage, appDb, getOwner } from "@/lib/session";
 import { readEnv } from "@/lib/env";
 import { shortenAddresses } from "@/lib/address";
 import { listInvoices } from "@/lib/invoices";
@@ -13,6 +13,9 @@ import { refreshPayments } from "@/lib/pay";
 import { getLatestPlan, type PlanItemView } from "@/lib/plans";
 import { getBusiness } from "@/lib/store";
 import { chainName } from "@/lib/tokens";
+import { NairaPayouts } from "@/components/naira-payouts";
+import { NAIRA_BATCH_MAX, nairaPayoutsDue, rampProvider, refreshLinqOrders } from "@/lib/ramp-orders";
+import { isStellarEdition } from "@/lib/stellar-owner";
 
 const PAY_STATUS: Record<PlanItemView["payStatus"], { label: string; tone: Tone }> = {
   planned: { label: "Waiting for your OK", tone: "neutral" },
@@ -53,6 +56,11 @@ export default async function PlanPage() {
     );
   }
   await refreshPayments((await appDb()));
+  // People paid in naira: their bank payouts are followed through the naira provider, and wait for the owner's one tap.
+  const naira = !dryRun && isStellarEdition() ? rampProvider() : null;
+  if (naira?.name === "linq") await refreshLinqOrders(await appDb()).catch((e) => console.error("[bursar] Linq refresh", e));
+  const nairaDue = naira ? (await nairaPayoutsDue(await appDb())).map(({ itemId, payeeName, forWhat, usd, accountName }) => ({ itemId, payeeName, forWhat, usd, accountName })) : [];
+  const withPasskey = Boolean((await getOwner())?.accountId.startsWith("stellar:C"));
   const plan = await getLatestPlan((await appDb()));
   const invoiceStatus = new Map((await listInvoices((await appDb()))).map((v) => [v.id, v.status]));
   const treasury = business.rules.treasury;
@@ -80,6 +88,8 @@ export default async function PlanPage() {
         </div>
         {(!plan || plan.status !== "draft") && <ActionForm action={preparePlanAction} submit={!plan ? "Get this week's payments ready" : !moving && inPlan.some((i) => i.payStatus === "failed" || i.payStatus === "refunded") ? "Try the unpaid payments again" : "Get next week's payments ready"} />}
       </div>
+
+      {nairaDue.length > 0 && <NairaPayouts due={nairaDue} max={NAIRA_BATCH_MAX} withPasskey={withPasskey} />}
 
       {!plan && <p className="text-muted">No plan yet.</p>}
 
