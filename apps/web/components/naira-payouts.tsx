@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { friendlyError } from "@/lib/errors";
 import type { NairaBatchView, NairaDueItem } from "@/lib/ramp-orders";
 import { stellarNetwork } from "@/lib/stellar-network";
@@ -21,17 +21,25 @@ export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; m
   const [msg, setMsg] = useState<{ ok: boolean; text: string; tx?: string } | null>(null);
   const count = Math.min(due.length, max);
 
-  async function rate() {
-    setBusy("rate");
+  async function rate(quietly = false) {
+    if (!quietly) setBusy("rate");
     setMsg(null);
     try {
       setBatch(await post<NairaBatchView>("/api/ramp", { step: "payouts_start" }));
     } catch (e) {
       setMsg({ ok: false, text: friendlyError(e) });
     } finally {
-      setBusy(null);
+      if (!quietly) setBusy(null);
     }
   }
+
+  // Bank payouts are set up one at a time, about a minute apart: keep going until everyone is ready.
+  const left = batch?.waiting ?? 0;
+  useEffect(() => {
+    if (left === 0) return;
+    const t = setTimeout(() => void rate(true), 30_000);
+    return () => clearTimeout(t);
+  }, [left, batch]);
 
   async function pay() {
     setBusy("pay");
@@ -68,7 +76,7 @@ export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; m
             ))}
           </ul>
           {due.length > max && <p className="mt-2 text-xs text-muted">The other {due.length - max} come next, after these.</p>}
-          <button className={`${button} mt-3`} disabled={busy !== null} onClick={rate}>
+          <button className={`${button} mt-3`} disabled={busy !== null} onClick={() => rate()}>
             {busy === "rate" ? "Getting today's rate…" : "See what they get in naira"}
           </button>
         </>
@@ -86,9 +94,14 @@ export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; m
               </li>
             ))}
           </ul>
+          {batch.waiting > 0 && (
+            <p role="status" className="mt-2 text-hold">
+              Getting {batch.waiting} more ready. Each bank payout takes about a minute to set up; this updates by itself.
+            </p>
+          )}
           <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-muted">
             <dt>Rate</dt>
-            <dd className="num">{batch.rate}</dd>
+            <dd className="num">{batch.rate ?? "…"}</dd>
             {batch.bursrFee && (
               <>
                 <dt>Bursr&apos;s fee</dt>
@@ -103,10 +116,11 @@ export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; m
             )}
           </dl>
           <p className="mt-2">
-            <strong className="num">{batch.total}</strong> leaves your Bursr wallet. Confirm before {new Date(batch.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.
+            <strong className="num">{batch.total}</strong> leaves your Bursr wallet.
+            {batch.expiresAt && batch.waiting === 0 && <> Confirm before {new Date(batch.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.</>}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button className={button} disabled={busy !== null} onClick={pay}>
+            <button className={button} disabled={busy !== null || batch.waiting > 0 || batch.orderIds.length === 0} onClick={pay}>
               {busy === "pay" ? (withPasskey ? "Check the passkey prompt…" : "Check your wallet…") : withPasskey ? `Pay ${batch.ngnTotal} with my passkey` : `Pay ${batch.ngnTotal} in my wallet`}
             </button>
             <button className={quiet} disabled={busy !== null} onClick={() => setBatch(null)}>

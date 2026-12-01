@@ -11,6 +11,7 @@ import { getBusiness, listPayees } from "./store";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { chainName } from "./tokens";
 import { friendlyError } from "./errors";
+import { isNairaPayout } from "./naira-payee";
 
 // Pays an approved plan, item by item, through the agent account
 // (lib/agent-account.ts). Bursr re-checks each item against the payee record
@@ -79,6 +80,8 @@ export async function payItem(
   quote: typeof quotePayout = quotePayout,
   now = new Date(),
 ): Promise<PlanItemView["payStatus"]> {
+  // People paid in naira to a bank: only the owner pays them, all at once (lib/ramp-orders.ts startNairaPayouts).
+  if (isNairaPayout(item.payout)) return item.payStatus;
   const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true } });
   const attempts = row?.attempts ?? 0;
   // Keys change only after a try that certainly sent nothing, so an unclear result is always replayed, never repeated.
