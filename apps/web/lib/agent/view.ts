@@ -1,5 +1,6 @@
 import { isLiveBackend } from "../agent-account/types";
 import type { Payout } from "../domain";
+import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { listInvoices } from "../invoices";
 import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter } from "../schedule";
@@ -21,7 +22,7 @@ export interface NeedsYou {
   itemId: string;
   /** The person the payment is for ("" for an invite or Bursr's fee). */
   payeeId: string;
-  kind: "approve" | "failed" | "funds" | "payee" | "invite" | "wallet";
+  kind: "approve" | "failed" | "funds" | "payee" | "invite" | "wallet" | "naira";
   payeeName: string;
   forWhat: string;
   amountUsd: bigint;
@@ -77,7 +78,7 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       OR: [
         { needsOwnTap: true, ownTapAt: null, payStatus: "planned" },
         { payStatus: "failed" },
-        { payStatus: "waiting", payCode: { in: ["funds", "payee"] } },
+        { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient"] } },
       ],
     },
     orderBy: { id: "asc" },
@@ -102,8 +103,18 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       })
     : [];
   const walletWords = (name: string) => `Waiting for your wallet to confirm ${name}. Use "Confirm with my wallet" at the top of the page, and the agent pays straight after.`;
+  const nairaWords = "Paid in naira to their bank. Pay them on Payments with one tap of your passkey.";
+  const isNaira = (r: { payout: string }) => isNairaPayout(JSON.parse(r.payout) as Payout);
+  const seen = new Set<string>();
   return fromInvites.concat(
-    [...rows, ...forWallet].map((r) => {
+    [...rows, ...forWallet]
+      .filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
+      // Only people paid in naira wait as "transient": the agent never pays them itself.
+      .filter((r) => r.payStatus !== "waiting" || r.payCode !== "transient" || isNaira(r))
+      .map((r) => {
+      if (isNaira(r) && r.payStatus !== "failed") {
+        return { itemId: r.id, payeeId: r.payeeId, kind: "naira" as const, payeeName: r.payeeName, forWhat: r.forWhat, amountUsd: BigInt(r.amountUsd), reason: nairaWords };
+      }
       const waitsForWallet = r.payStatus === "planned" && unconfirmed.has(r.payeeId);
       return {
         itemId: r.id,

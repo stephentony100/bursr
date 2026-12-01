@@ -131,6 +131,11 @@ export function NeedsYouList({ items, limit }: { items: NeedsYou[]; limit?: numb
                 Review
               </Link>
             )}
+            {n.kind === "naira" && (
+              <Link href="/payments" className="rounded-xl bg-ledger px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo">
+                Pay in naira
+              </Link>
+            )}
             {n.kind === "funds" && (
               <Link href="/add-money" className="rounded-xl bg-ledger px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo">
                 Add money

@@ -1,6 +1,7 @@
 import { isLiveBackend } from "./agent-account/types";
 import type { PrismaClient } from "./generated/prisma/client";
 import { normaliseAddress, type Payee } from "./domain";
+import { isNairaPayout } from "./naira-payee";
 import { destinationFor } from "./policy";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
 
@@ -18,7 +19,8 @@ export async function trustSignedPayees(db: PrismaClient, now = new Date()): Pro
   const business = await getBusiness(db);
   if (!record || !isLiveBackend(record.backend) || !business) return [];
   const signed = new Set(((record.policy.destinations?.list ?? []) as { chain?: string; address: string; memo?: string | null }[]).map(key));
-  const newlyTrusted: Payee[] = (await listPayees(db)).filter((p) => !p.trustedAt && signed.has(key(destinationFor(p))));
+  // People paid in naira to a bank are never on the wallet's list: the owner's passkey approves each of their payouts instead.
+  const newlyTrusted: Payee[] = (await listPayees(db)).filter((p) => !p.trustedAt && (isNairaPayout(p.payout) || signed.has(key(destinationFor(p)))));
   if (newlyTrusted.length === 0) return [];
   const ids = newlyTrusted.map((p) => p.id);
   await db.payee.updateMany({ where: { id: { in: ids }, trustedAt: null }, data: { trustedAt: now } });
