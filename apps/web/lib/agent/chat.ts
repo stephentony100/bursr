@@ -13,6 +13,7 @@ import type { quotePayout } from "../quotes";
 import { scheduleWords } from "../schedule";
 import { getBusiness, listPayees } from "../store";
 import { chainName } from "../tokens";
+import { isNairaPayout } from "../naira-payee";
 import { runAgent } from "./engine";
 import { comingUp, needsYou, nextPayday } from "./view";
 
@@ -104,7 +105,7 @@ const TOOLS: ChatCompletionTool[] = [
     function: {
       name: "propose_payment",
       description:
-        "Propose a one-off payment to someone ALREADY on the owner's list. Only when the owner asked for it and wrote the amount themselves. Creates a confirmation card; nothing is paid until the owner confirms.",
+        "Propose a one-off payment to someone ALREADY on the owner's list, in US dollars, including people paid in naira to a bank (they receive naira at the day's rate). Only when the owner asked for it and wrote the amount in dollars themselves; if they gave an amount in naira, ask for it in dollars. Creates a confirmation card; nothing is paid until the owner confirms.",
       parameters: {
         type: "object",
         properties: { payee_name: { type: "string" }, amount_usd: { type: "string", description: "Exactly as the owner wrote it, e.g. 20 or 20.50" }, note: { type: "string" } },
@@ -163,7 +164,9 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       return (await listPayees(db)).map((p) => ({
         name: p.name,
         type: p.category,
-        paid_in: `${p.payout.token.symbol} on ${chainName(p.payout.token.chain)}`,
+        paid_in: isNairaPayout(p.payout)
+          ? "naira to their Nigerian bank. Amounts are still set in US dollars; the owner pays them on Payments and they get naira at the day's rate"
+          : `${p.payout.token.symbol} on ${chainName(p.payout.token.chain)}`,
         regular_pay: p.recurring ? `${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules.paydayWeekday)}` : null,
         first_payment_needs_owner: !p.trustedAt,
       }));
@@ -190,6 +193,10 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
     case "propose_payment": {
       const amountText = String(args.amount_usd ?? "").replace(/[$,\s]/g, "");
       if (!/^\d+(\.\d{1,2})?$/.test(amountText)) return { error: "Ask the owner for the exact amount." };
+      // Amounts are in dollars: a naira figure must never become dollars.
+      if (/naira|₦|\bngn\b|\bn\d/i.test(ctx.ownerWords.split("\n").at(-1) ?? "")) {
+        return { error: "The owner gave the amount in naira. Payments are set in US dollars: ask them for the amount in dollars, e.g. 'Pay Temiloluwa $1'. People paid to a bank still receive naira." };
+      }
       // Never invent amounts: the number must be in the owner's own words.
       if (!ownerWroteAmount(ctx.ownerWords, amountText)) {
         return { error: `The owner didn't write ${amountText} in their recent messages. Ask them to type the amount; do not guess.` };
@@ -287,7 +294,13 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
     const calls = msg.tool_calls?.filter((c) => c.type === "function") ?? [];
     if (calls.length === 0) {
       const text = (msg.content ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-      if (text) return { reply: text.replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#+\s*/gm, ""), cards: ctx.cards, ai: true };
+      if (text) {
+        // Never claim a card that wasn't made.
+        if (ctx.cards.length === 0 && /confirm the card|proposed a payment/i.test(text)) {
+          return { reply: "I didn't set that payment up. Payments are in US dollars: tell me the amount in dollars, like \"Pay Temiloluwa $1\". People paid to a bank still receive naira.", cards: ctx.cards, ai: true };
+        }
+        return { reply: text.replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#+\s*/gm, ""), cards: ctx.cards, ai: true };
+      }
       // Some turns end after a tool call with no words: ask once more for the answer itself.
       messages.push({ role: "user", content: "Please answer my question in plain words, using what you just looked up." });
       continue;
