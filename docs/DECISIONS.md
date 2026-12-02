@@ -207,6 +207,17 @@ Record each decision with date, reason and the doc line relied on.
 - 30 Nov 2026 (owner's choice): "Add money from naira" takes the naira the owner wants to send; Bursr works back to the dollars that land (`vaultAmountFor`: the most whole cents that fit once its fees are taken) and shows them before the transfer.
 - 30 Nov 2026 (owner's choice, option A): people with no wallet are paid in naira to a bank. Their payout is `{ token: NGN on "ngn-bank", address: "<bank code>:<account number>", memo: the name the provider confirmed when they were added }`. They are left out of the policy (`buildPolicy`), so never on the vault's list: the agent can't pay a bank. On payday the agent skips them; Payments shows "Pay N people in naira" (up to 8), Bursr locks one provider order per person (`startNairaPayouts`, `RampOrder.planItemId`), and the owner confirms one `owner_pay` with each order and Bursr's fees (`naira_payouts`). Provider updates mark each payment paid or failed (a failed payout's USDC comes back through the refund path). Option B (the agent pays a Bursr-run account that converts) was turned down: Bursr would hold businesses' money in between. Checked on testnet over HTTP: two people paid in naira with one approval, fees exact, both shown as paid.
 
+- 2 Dec 2026 (owner's choices): Sui edition on branch `sui`, built from `multichain-passkey`. Full design: `docs/superpowers/specs/2026-12-02-sui-edition-design.md`.
+  - The money sits in a Move vault holding USDC on Sui, and every payment leaves from it.
+  - Schedules are weekly, monthly, one-time or by invoice. Every 2 weeks is removed.
+  - The business sets default weekly and monthly paydays; the owner can give any person their own day.
+  - Passkey approvals happen inside the agent chat.
+  - Chat payments are owner-signed and not blocked by the agent's limits.
+  - Short on payday: pay whoever fits in full and hold the rest.
+  - Naira pay is fixed in naira, with a 5% rate allowance.
+  - Fix for Stellar's `owner_pay`-only naira and cross-chain payouts: per-person standing orders the owner approves once, so the agent pays to fresh deposit addresses within them.
+  - Doc lines relied on: Sui is "✅ Fully supported" (https://docs.near-intents.org/resources/chain-support.md); "most chain supports only `SIMPLE`" (https://docs.near-intents.org/api-reference/oneclick/request-a-swap-quote.md); SIP-9 status Final.
+
 ## Still open
 
 - [x] Human: Agent API demo key in `.env` (checked 5 Nov: quota 100 agents/day); OK to create one unfunded mainnet agent owned by `stephentony.near` (HOT Wallet) for the M1 rule-rejection test
