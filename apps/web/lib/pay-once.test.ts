@@ -11,7 +11,7 @@ import { amountOutFor } from "./quotes";
 import { getBusiness, listPayees } from "./store";
 import { createTestDb } from "./test-db";
 
-// "Pay someone once": a quick job paid by the agent, then the person comes off the list.
+// "Pay someone once": a quick job paid by the agent; the person stays on the list.
 
 const t = createTestDb();
 afterAll(() => t.close());
@@ -27,9 +27,9 @@ beforeEach(async () => {
 }, 120_000);
 
 describe("pay someone once", () => {
-  it("by address (practice): the agent pays at once, and they come off the list once it arrives", async () => {
+  it("by address (practice): the agent pays at once, and they stay on the list once it arrives", async () => {
     const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
-    await payOnce(t.db, owner, { name: "Ade (generator repair)", amountUsd: 40_000_000n, note: "Fixing the generator", payout: { token: tron, address: demoTronAddress("ade"), memo: null }, removeAfterPaid: true });
+    await payOnce(t.db, owner, { name: "Ade (generator repair)", amountUsd: 40_000_000n, note: "Fixing the generator", payout: { token: tron, address: demoTronAddress("ade"), memo: null } });
     const first = await runAgent(t.db, { quote: fakeQuote });
     expect(first.sent).toBeGreaterThanOrEqual(1);
     const item = (await t.db.planItem.findFirst({ where: { kind: "one_off" } }))!;
@@ -38,24 +38,22 @@ describe("pay someone once", () => {
     // A couple of minutes later the (practice) payment arrives, and the agent notices on its next run.
     await t.db.planItem.updateMany({ where: { payStatus: "sent" }, data: { sentAt: new Date(Date.now() - 120_000) } });
     await runAgent(t.db, { quote: fakeQuote });
-    expect((await listPayees(t.db)).some((p) => p.name.startsWith("Ade"))).toBe(false);
-    const log = await t.db.auditEvent.findMany({ where: { actor: "agent" } });
-    expect(log.some((e) => e.message.includes("took them off your list"))).toBe(true);
+    const ade = (await listPayees(t.db)).find((p) => p.name.startsWith("Ade"));
+    expect(ade).toMatchObject({ oneTime: true, recurring: null });
   });
 
   it("by link: approving their details creates the payment", async () => {
-    const invite = await createInvite(t.db, owner, { name: "Chi", category: "supplier", recurring: null, oneOff: { amountUsd: "25000000", note: "Delivery", removeAfterPaid: true } });
+    const invite = await createInvite(t.db, owner, { name: "Chi", category: "supplier", recurring: null, oneOff: { amountUsd: "25000000", note: "Delivery" } });
     const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
     await submitInvite(t.db, invite.token, { assetId: tron.assetId, address: demoTronAddress("chi"), memo: "" });
     const payeeId = await approveInvite(t.db, owner, invite.id);
     expect(await t.db.planItem.findFirst({ where: { kind: "one_off", payeeId } })).toMatchObject({ amountUsd: "25000000", forWhat: "Delivery", needsOwnTap: false });
-    expect((await t.db.payee.findUnique({ where: { id: payeeId } }))!.removeAfterPaid).toBe(true);
   });
 
   it("live: a payment to someone the wallet hasn't confirmed shows as waiting for the wallet", async () => {
     const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
     await t.db.agentAccount.update({ where: { id: "main" }, data: { backend: "agent-api", agentId: "agent-1" } });
-    await payOnce(t.db, owner, { name: "Bola", amountUsd: 10_000_000n, note: "Cleaning", payout: { token: tron, address: demoTronAddress("bola"), memo: null }, removeAfterPaid: true });
+    await payOnce(t.db, owner, { name: "Bola", amountUsd: 10_000_000n, note: "Cleaning", payout: { token: tron, address: demoTronAddress("bola"), memo: null } });
     const waiting = (await needsYou(t.db)).find((n) => n.payeeName === "Bola");
     expect(waiting).toMatchObject({ kind: "wallet" });
     expect(waiting!.reason).toMatch(/Waiting for your wallet to confirm Bola/);
@@ -65,7 +63,7 @@ describe("pay someone once", () => {
     const tokens = (await getBusiness(t.db))!.rules.payoutTokens;
     const tron = tokens.find((x) => x.chain === "tron")!;
     const near = tokens.find((x) => x.chain === "near")!;
-    const deonId = await payOnce(t.db, owner, { name: "Deon", amountUsd: 100_000n, note: "Fixing the AC", payout: { token: tron, address: demoTronAddress("deon"), memo: null }, removeAfterPaid: true });
+    const deonId = await payOnce(t.db, owner, { name: "Deon", amountUsd: 100_000n, note: "Fixing the AC", payout: { token: tron, address: demoTronAddress("deon"), memo: null } });
     const item = (await t.db.planItem.findFirst({ where: { payeeId: deonId } }))!;
     await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "failed", payReason: "Network fee is more than the payment." } });
 
@@ -88,7 +86,7 @@ describe("pay someone once", () => {
     const tokens = (await getBusiness(t.db))!.rules.payoutTokens;
     const tron = tokens.find((x) => x.chain === "tron")!;
     const near = tokens.find((x) => x.chain === "near")!;
-    const id = await payOnce(t.db, owner, { name: "Deon", amountUsd: 100_000n, note: "Fixing the AC", payout: { token: tron, address: demoTronAddress("deon"), memo: null }, removeAfterPaid: true });
+    const id = await payOnce(t.db, owner, { name: "Deon", amountUsd: 100_000n, note: "Fixing the AC", payout: { token: tron, address: demoTronAddress("deon"), memo: null } });
     const item = (await t.db.planItem.findFirst({ where: { payeeId: id } }))!;
     await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "failed", payReason: "Sending $0.10 to Tron costs about $1." } });
     await changePayout(t.db, owner, id, { token: near, address: "deon.near", memo: null });
@@ -99,13 +97,14 @@ describe("pay someone once", () => {
     expect((await runAgent(t.db, { quote: fakeQuote })).sent).toBeGreaterThanOrEqual(1);
   });
 
-  it("cancelling a one-time payment takes the person off the list", async () => {
+  it("cancelling a one-time payment leaves the person on the list", async () => {
     const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
-    const id = await payOnce(t.db, owner, { name: "Femi", amountUsd: 100_000n, note: "Errand", payout: { token: tron, address: demoTronAddress("femi"), memo: null }, removeAfterPaid: true });
+    const id = await payOnce(t.db, owner, { name: "Femi", amountUsd: 100_000n, note: "Errand", payout: { token: tron, address: demoTronAddress("femi"), memo: null } });
     const item = (await t.db.planItem.findFirst({ where: { payeeId: id } }))!;
     await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "failed" } });
     await cancelPayment(t.db, owner, item.id);
-    expect((await listPayees(t.db)).some((p) => p.name === "Femi")).toBe(false);
+    const femi = (await listPayees(t.db)).find((p) => p.name === "Femi");
+    expect(femi).toMatchObject({ oneTime: true });
   });
 
   it("someone you've paid before keeps the 48-hour hold when their address changes", async () => {

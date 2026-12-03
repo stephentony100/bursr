@@ -120,6 +120,7 @@ export interface PayeeInput {
   payout: Payout;
   prices: PriceItem[];
   recurring: Payee["recurring"];
+  oneTime?: boolean;
 }
 
 function cleanPayout(rules: Rules, payout: Payout): Payout {
@@ -147,6 +148,7 @@ function tooManyText(count: number) {
 }
 
 export async function addPayee(db: PrismaClient, owner: OwnerSession, input: PayeeInput): Promise<string> {
+  if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   const business = await assertOwner(db, owner);
   const payout = cleanPayout(business.rules, input.payout);
   const count = await addressesWith(db, business.rules, [payout]);
@@ -158,6 +160,7 @@ export async function addPayee(db: PrismaClient, owner: OwnerSession, input: Pay
       payout: JSON.stringify(payout),
       prices: JSON.stringify(input.prices.map((p) => PriceItemSchema.parse(p))),
       recurring: JSON.stringify(input.recurring),
+      oneTime: input.oneTime ?? false,
     },
   });
   await audit(db, owner, "payee_added", `You added ${input.name}`, { id: row.id, payout });
@@ -182,6 +185,7 @@ export async function addPayees(db: PrismaClient, owner: OwnerSession, inputs: P
           payout: JSON.stringify(c.payout),
           prices: JSON.stringify(c.prices.map((p) => PriceItemSchema.parse(p))),
           recurring: JSON.stringify(c.recurring),
+          oneTime: c.oneTime ?? false,
         },
       });
       ids.push(row.id);
@@ -199,6 +203,7 @@ export async function updatePayeeDetails(
   id: string,
   input: Omit<PayeeInput, "payout">,
 ) {
+  if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   await assertOwner(db, owner);
   await db.payee.update({
     where: { id },
@@ -207,6 +212,7 @@ export async function updatePayeeDetails(
       category: input.category,
       prices: JSON.stringify(input.prices.map((p) => PriceItemSchema.parse(p))),
       recurring: JSON.stringify(input.recurring),
+      oneTime: input.oneTime ?? false,
     },
   });
   await audit(db, owner, "payee_updated", `You updated ${input.name}'s details`, { id });
@@ -451,17 +457,16 @@ export async function requestOneOffPayment(db: PrismaClient, owner: OwnerSession
 }
 
 /**
- * "Pay someone once": adds them (marked to come off the list once paid, if the owner wants)
- * and asks the agent to pay them. Live, the payment waits until the owner's wallet confirms them.
+ * "Pay someone once": adds them as a one-time person and asks the agent to pay them.
+ * Live, the payment waits until the owner's wallet confirms them.
  */
 export async function payOnce(
   db: PrismaClient,
   owner: OwnerSession,
-  input: { name: string; amountUsd: bigint; note: string; payout: Payout; removeAfterPaid: boolean },
+  input: { name: string; amountUsd: bigint; note: string; payout: Payout },
 ): Promise<string> {
   if (input.amountUsd <= 0n) throw new Error("The amount must be more than zero.");
-  const payeeId = await addPayee(db, owner, { name: input.name, category: "supplier", payout: input.payout, prices: [], recurring: null });
-  if (input.removeAfterPaid) await db.payee.update({ where: { id: payeeId }, data: { removeAfterPaid: true } });
+  const payeeId = await addPayee(db, owner, { name: input.name, category: "supplier", payout: input.payout, prices: [], recurring: null, oneTime: true });
   await requestOneOffPayment(db, owner, { payeeId, amountUsd: input.amountUsd, note: input.note });
   return payeeId;
 }

@@ -88,6 +88,8 @@ export const PayeeSchema = z.object({
   trustedAt: z.string().nullable().default(null),
   /** A one-time payee: taken off the list once their payment arrives. */
   removeAfterPaid: z.boolean().default(false),
+  /** Paid only when the owner asks in the chat (no schedule, no invoice). Stays on the list. */
+  oneTime: z.boolean().default(false),
 });
 export type Payee = z.infer<typeof PayeeSchema>;
 

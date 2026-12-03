@@ -135,6 +135,17 @@ describe("owner-only actions", () => {
     expect(after).toMatchObject({ placement: "removed", reason: "You removed this person." });
   });
 
+  it("a one-time person has no schedule and stays on the list after being paid", async () => {
+    await setup();
+    const samplePayout = { token: USDT_TRON, address: demoTronAddress("tunde-plumbing"), memo: null };
+    const id = await addPayee(t.db, owner, { name: "Tunde Plumbing", category: "supplier", payout: samplePayout, prices: [], recurring: null, oneTime: true });
+    const p = await getPayee(t.db, id);
+    expect(p).toMatchObject({ oneTime: true, recurring: null, removeAfterPaid: false });
+    await expect(
+      addPayee(t.db, owner, { name: "Bad", category: "staff", payout: samplePayout, prices: [], recurring: { amountUsd: "1000000", every: "week" }, oneTime: true }),
+    ).rejects.toThrow(/one-time/i);
+  });
+
   it("each owner change bumps the account's policy revision", async () => {
     await setup();
     const before = (await getAccountRecord(t.db))!.policyRevision;

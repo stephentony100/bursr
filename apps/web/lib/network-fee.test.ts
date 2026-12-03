@@ -29,7 +29,7 @@ beforeEach(async () => {
 describe("network fees", () => {
   it("sends the amount owed plus the fee, records the fee, and they receive the full amount", async () => {
     const base = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "base")!;
-    await payOnce(t.db, owner, { name: "Kola Supplies", amountUsd: 100_000n, note: "Ice", payout: { token: base, address: "0x" + "12".repeat(20), memo: null }, removeAfterPaid: false });
+    await payOnce(t.db, owner, { name: "Kola Supplies", amountUsd: 100_000n, note: "Ice", payout: { token: base, address: "0x" + "12".repeat(20), memo: null } });
     await runAgent(t.db, { quote: feeQuote });
     const item = (await t.db.planItem.findFirst({ where: { kind: "one_off" } }))!;
     expect(item.payStatus).toBe("sent");
@@ -44,7 +44,7 @@ describe("network fees", () => {
     const business = (await getBusiness(t.db))!;
     const base = business.rules.payoutTokens.find((x) => x.chain === "base")!;
     const cap = BigInt(business.rules.perPaymentCapUsd);
-    await payOnce(t.db, owner, { name: "Right At The Limit", amountUsd: cap, note: "Job", payout: { token: base, address: "0x" + "34".repeat(20), memo: null }, removeAfterPaid: false });
+    await payOnce(t.db, owner, { name: "Right At The Limit", amountUsd: cap, note: "Job", payout: { token: base, address: "0x" + "34".repeat(20), memo: null } });
     await runAgent(t.db, { quote: feeQuote });
     const item = (await t.db.planItem.findFirst({ where: { kind: "one_off" } }))!;
     expect(item.payStatus).toBe("failed");

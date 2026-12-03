@@ -43,8 +43,10 @@ model Payee {
   payoutChangedAt DateTime?
   /// When the owner first approved a payment to them; until then each payment needs the owner.
   trustedAt       DateTime?
-  /// A one-time payee: taken off the list automatically once their payment arrives.
+  /// Legacy (Stellar edition): taken off the list once paid. No longer set.
   removeAfterPaid Boolean   @default(false)
+  /// Paid only when the owner asks, in the chat: no schedule, no invoice. Stays on the list after each payment.
+  oneTime         Boolean   @default(false)
   removedAt       DateTime?
 
   @@index([businessId])

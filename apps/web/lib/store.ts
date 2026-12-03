@@ -35,6 +35,7 @@ export function payeeFromRow(row: PayeeRow): Payee {
     payoutChangedAt: row.payoutChangedAt?.toISOString() ?? null,
     trustedAt: row.trustedAt?.toISOString() ?? null,
     removeAfterPaid: row.removeAfterPaid,
+    oneTime: row.oneTime,
   };
 }
 

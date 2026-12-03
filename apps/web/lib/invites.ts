@@ -39,7 +39,8 @@ export interface InviteView {
 export interface OneOff {
   amountUsd: string;
   note: string;
-  removeAfterPaid: boolean;
+  /** Legacy (Stellar edition): no longer set or acted on; kept so old invite rows stay readable. */
+  removeAfterPaid?: boolean;
 }
 
 type Row = NonNullable<Awaited<ReturnType<PrismaClient["payeeInvite"]["findUnique"]>>>;
@@ -175,7 +176,6 @@ export async function approveInvite(db: PrismaClient, owner: OwnerSession, id: s
   await db.payeeInvite.update({ where: { id }, data: { status: "approved", payeeId } });
   if (v.oneOff) {
     // "Pay someone once": the payment the owner asked for when inviting them.
-    if (v.oneOff.removeAfterPaid) await db.payee.update({ where: { id: payeeId }, data: { removeAfterPaid: true } });
     await requestOneOffPayment(db, owner, { payeeId, amountUsd: BigInt(v.oneOff.amountUsd), note: v.oneOff.note });
   }
   return payeeId;

@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { loadSampleBusiness } from "../demo-loader";
-import { approvePlanItem, setFrozen, updatePayeeDetails } from "../owner-actions";
+import { approvePlanItem, requestOneOffPayment, setFrozen, updatePayeeDetails } from "../owner-actions";
 import { demoOwner } from "../owner";
 import type { quotePayout } from "../quotes";
 import { amountOutFor } from "../quotes";
@@ -122,5 +122,14 @@ describe("the agent on autopilot", () => {
     expect(after).toMatchObject({ amountUsd: "250000000", retryAt: null, attempts: before.attempts + 1 });
     await updatePayeeDetails(t.db, owner, bisi.id, { name: bisi.name, category: "staff", prices: [], recurring: null });
     expect((await t.db.planItem.findUnique({ where: { id: before.id } }))!.placement).toBe("removed");
+  });
+
+  it("never takes anyone off the list after paying them", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null } });
+    await t.db.payee.update({ where: { id: p.id }, data: { oneTime: true, recurring: "null" } });
+    await requestOneOffPayment(t.db, owner, { payeeId: p.id, amountUsd: 1_000_000n, note: "Job" });
+    await run();
+    await run(new Date(Date.now() + 60_000));
+    expect((await t.db.payee.findUniqueOrThrow({ where: { id: p.id } })).removedAt).toBeNull();
   });
 });

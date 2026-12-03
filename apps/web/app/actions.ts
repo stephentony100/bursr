@@ -789,10 +789,9 @@ export async function payOnceAction(f: FormData): Promise<PayOnceResult> {
     if (!name) throw new Error("Add their name.");
     const amountUsd = BigInt(dollars(f, "amount", "Amount"));
     const note = text(f, "note") || "One-time job";
-    const removeAfterPaid = f.get("removeAfterPaid") === "on";
     const live = readEnv().BURSAR_MODE === "live";
     if (text(f, "method") === "link") {
-      const invite = await createInvite(sdb, owner, { name, category: "supplier", recurring: null, oneOff: { amountUsd: amountUsd.toString(), note, removeAfterPaid } });
+      const invite = await createInvite(sdb, owner, { name, category: "supplier", recurring: null, oneOff: { amountUsd: amountUsd.toString(), note } });
       revalidatePath("/", "layout");
       return {
         ok: true,
@@ -801,7 +800,7 @@ export async function payOnceAction(f: FormData): Promise<PayOnceResult> {
         message: `When ${invite.name} sends their details, approve them on People${live ? " and confirm" : ""}; the agent then pays them ${formatUsd(amountUsd)} straight away.`,
       };
     }
-    await payOnce(sdb, owner, { name, amountUsd, note, payout: await payoutFrom(f), removeAfterPaid });
+    await payOnce(sdb, owner, { name, amountUsd, note, payout: await payoutFrom(f) });
     const mustConfirm = live && (await walletMustConfirm());
     if (!mustConfirm) kickAgent();
     revalidatePath("/", "layout");
