@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import type { ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
 import { z } from "zod";
@@ -6,7 +7,7 @@ import type { PrismaClient } from "../generated/prisma/client";
 import { readEnv } from "../env";
 import { listInvoices } from "../invoices";
 import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "../money";
-import { isCardDone } from "../chat-log";
+import { claimCard, isCardDone } from "../chat-log";
 import { openPayload, sealPayload, type OwnerSession } from "../owner";
 import { requestOneOffPayment, setFrozen } from "../owner-actions";
 import { dueKeyTaken } from "../plans";
@@ -58,8 +59,9 @@ export interface ChatReply {
 const CARD_TTL_MS = 15 * 60_000;
 const DAY = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
 
-function card(action: CardAction, owner: OwnerSession): ActionCard {
-  const token = sealPayload({ action, owner: owner.accountId }, CARD_TTL_MS);
+/** `pair`: the two choices of one card share it, so confirming either uses up both (claimCard). */
+function card(action: CardAction, owner: OwnerSession, pair?: string): ActionCard {
+  const token = sealPayload({ action, owner: owner.accountId, ...(pair ? { pair } : {}) }, CARD_TTL_MS);
   if (action.kind === "pay") {
     return { token, title: `Pay ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}`, detail: action.note || "One-off payment", confirm: "Yes, pay it" };
   }
@@ -214,13 +216,15 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       }
       const p = matches[0];
       const note = String(args.note ?? "").slice(0, 80);
-      const extra = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment") }, ctx.owner);
+      const extraAction: CardAction = { kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment") };
       // Regular pay due within 3 days: extra on top, or their pay early (which skips that payday)?
       const today = localDay(ctx.now ?? new Date(), rules.timeZone);
       const due = p.recurring ? nextDueOn(p.recurring, rules, localDay(new Date(p.addedAt), rules.timeZone), today) : null;
       const dueKey = due ? `${p.id}@${due}` : null;
       if (p.recurring && due && dueKey && due <= addDays(today, 3) && !(await dueKeyTaken(db, dueKey))) {
-        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner);
+        const pair = randomUUID();
+        const extra = card(extraAction, ctx.owner, pair);
+        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner, pair);
         const regular = formatUsd(BigInt(p.recurring.amountUsd));
         const extraAmount = formatUsd(amountUsd);
         ctx.cards.push({
@@ -230,7 +234,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
           alt: { token: early.token, confirm: "Pay early" },
         });
       } else {
-        ctx.cards.push(extra);
+        ctx.cards.push(card(extraAction, ctx.owner));
       }
       return { card: "shown to the owner", payee: p.name, amount: formatUsd(amountUsd), note: "Tell the owner to confirm the card. Nothing is paid until they do." };
     }
@@ -340,19 +344,36 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
 
 // --- confirming a card -------------------------------------------------------
 
-const CardPayload = z.object({ owner: z.string(), action: z.any() });
+const CardPayload = z.object({ owner: z.string(), action: z.any(), pair: z.string().optional() });
+const USED = "This card was already used.";
 
-export async function confirmCard(db: PrismaClient, owner: OwnerSession, token: string, quote?: typeof quotePayout): Promise<{ message: string; itemId?: string }> {
+export async function confirmCard(
+  db: PrismaClient,
+  owner: OwnerSession,
+  token: string,
+  quote?: typeof quotePayout,
+  deps: { runAgent?: typeof runAgent } = {},
+): Promise<{ message: string; itemId?: string }> {
   const payload = CardPayload.safeParse(openPayload(token));
   if (!payload.success) throw new Error("This card has expired. Ask again.");
   if (payload.data.owner !== owner.accountId) throw new Error("This card was made for someone else.");
-  if (await isCardDone(db, token)) throw new Error("This card was already used.");
+  if (await isCardDone(db, token)) throw new Error(USED);
   const action = payload.data.action as CardAction;
+  if (action.kind === "add_person") throw new Error("Add them with the form, then ask again.");
+  // Claimed for good before anything is created: a reload, a second click or the card's other choice is refused.
+  if (!(await claimCard(db, payload.data.pair ? `pair:${payload.data.pair}` : token))) throw new Error(USED);
+  const agent = deps.runAgent ?? runAgent;
   if (action.kind === "pay") {
     const { itemId } = await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment", early: action.early });
-    await runAgent(db, { quote });
-    const item = await db.planItem.findUnique({ where: { id: itemId }, select: { payStatus: true, payReason: true } });
     const amount = formatUsd(BigInt(action.amountUsd));
+    // The payment exists now: whatever happens to this run, the agent keeps paying it (and the card stays used).
+    try {
+      await agent(db, { quote });
+    } catch (e) {
+      console.error("[bursar] agent run after a chat card", e);
+      return { message: `Asked the agent to pay ${action.payeeName} ${amount}. Watch the feed for how it goes.`, itemId };
+    }
+    const item = await db.planItem.findUnique({ where: { id: itemId }, select: { payStatus: true, payReason: true } });
     const message =
       item?.payStatus === "sent" || item?.payStatus === "delivered"
         ? `Paying ${action.payeeName} ${amount}.`
@@ -361,9 +382,8 @@ export async function confirmCard(db: PrismaClient, owner: OwnerSession, token: 
           : `Asked the agent to pay ${action.payeeName} ${amount}.`;
     return { message, itemId };
   }
-  if (action.kind === "add_person") throw new Error("Add them with the form, then ask again.");
   if (action.kind === "run_payday") {
-    const r = await runAgent(db, { dueBy: "payday", quote });
+    const r = await agent(db, { dueBy: "payday", quote });
     return { message: r.newPayments || r.attempted ? `The agent is paying ${r.attempted} payment${r.attempted === 1 ? "" : "s"}; ${r.needsOwner} need your OK.` : "Nothing is due yet." };
   }
   if (readEnv().BURSAR_MODE === "live") throw new Error("In live mode, pause from Limits: you confirm it with your passkey or wallet.");

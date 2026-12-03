@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ActionCard, ChatTurn } from "./agent/chat";
 import type { PrismaClient } from "./generated/prisma/client";
 
@@ -45,6 +46,24 @@ export async function isCardDone(db: PrismaClient, token: string): Promise<boole
   return token in (JSON.parse(row.done) as Record<string, string>);
 }
 
+/**
+ * Claims a card for good, before anything is done with it: true the first time,
+ * false ever after (a reload, a second tab, the other choice of a two-choice card).
+ * One row with a unique key, so two clicks at once can't both win. Kept outside
+ * the chat log, so "New chat" can't make a used card work again.
+ */
+export async function claimCard(db: PrismaClient, id: string): Promise<boolean> {
+  const key = `card:${createHash("sha256").update(id).digest("hex")}`;
+  try {
+    await db.setting.create({ data: { key, value: new Date().toISOString() } });
+    return true;
+  } catch (e) {
+    if ((e as { code?: unknown }).code === "P2002") return false;
+    throw e;
+  }
+}
+
+/** Starts the conversation afresh. Card claims (claimCard) stay, so a used card never works again. */
 export async function clearChat(db: PrismaClient) {
   await db.chatMessage.deleteMany({});
 }

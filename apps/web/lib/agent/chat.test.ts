@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { markCardDone, saveChatTurn } from "../chat-log";
+import { clearChat, markCardDone, saveChatTurn } from "../chat-log";
 import { loadSampleBusiness } from "../demo-loader";
 import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } from "../owner";
 import { createTestDb } from "../test-db";
@@ -116,6 +116,34 @@ describe("chat with the agent", () => {
     const done = await confirmCard(t.db, owner, token, fakeQuote);
     await markCardDone(t.db, token, done.message);
     await expect(confirmCard(t.db, owner, token, fakeQuote)).rejects.toThrow(/already used/i);
+  });
+
+  it("a card pays once, even if the agent's run fails after the payment was set up and the page is reloaded", async () => {
+    const supplier = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: "null" } });
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: supplier.name, amount_usd: "5" }, `Pay ${supplier.name} $5`);
+    const token = cards[0].token;
+    await saveChatTurn(t.db, "assistant", "Here you go.", cards);
+    const failing = (async () => {
+      throw new Error("network down");
+    }) as unknown as typeof runAgent;
+    const first = await confirmCard(t.db, owner, token, fakeQuote, { runAgent: failing });
+    expect(first.message).toBe(`Asked the agent to pay ${supplier.name} $5.00. Watch the feed for how it goes.`);
+    // The card wasn't marked done (the action failed before that); a second click is still refused.
+    await expect(confirmCard(t.db, owner, token, fakeQuote)).rejects.toThrow("This card was already used.");
+    // "New chat" doesn't make it usable again either.
+    await clearChat(t.db);
+    await expect(confirmCard(t.db, owner, token, fakeQuote)).rejects.toThrow("This card was already used.");
+    expect(await t.db.planItem.count({ where: { payeeId: supplier.id, kind: "one_off" } })).toBe(1);
+  });
+
+  it("a two-choice card: once one choice is confirmed, the other is refused, even before either is marked done", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    await t.db.payee.update({ where: { id: p.id }, data: { trustedAt: new Date() } });
+    const now = new Date("2026-11-11T10:00:00Z");
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, now);
+    await confirmCard(t.db, owner, cards[0].token, fakeQuote); // extra on top
+    await expect(confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote)).rejects.toThrow("This card was already used.");
+    expect(await t.db.planItem.count({ where: { payeeId: p.id, plan: { approvedBy: { not: "agent" } } } })).toBe(1);
   });
 
   it("a two-choice card: once either choice is marked done, the other is refused too", async () => {
