@@ -86,7 +86,7 @@ export const PayeeSchema = z.object({
   payoutChangedAt: z.string().nullable(), // ISO; starts the 48h hold
   /** ISO; set when the owner first approves a payment to them. Until then every payment to them needs the owner. */
   trustedAt: z.string().nullable().default(null),
-  /** A one-time payee: taken off the list once their payment arrives. */
+  /** Legacy (Stellar edition): taken off the list once paid. No longer set. */
   removeAfterPaid: z.boolean().default(false),
   /** Paid only when the owner asks in the chat (no schedule, no invoice). Stays on the list. */
   oneTime: z.boolean().default(false),

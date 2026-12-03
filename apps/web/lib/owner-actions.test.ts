@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { demoTronAddress } from "./demo-addresses";
 import { isOnPayoutHold, payoutHoldEndsAt } from "./domain";
 import { SimulatedAccount } from "./agent-account/simulated";
-import { addPayee, changePayout, NotOwnerError, removePayee, setFrozen, setupBusiness, updateRules } from "./owner-actions";
+import { addPayee, changePayout, NotOwnerError, removePayee, setFrozen, setupBusiness, updatePayeeDetails, updateRules } from "./owner-actions";
 import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } from "./owner";
 import { getAccountRecord, getPayee } from "./store";
 import { createTestDb } from "./test-db";
@@ -144,6 +144,18 @@ describe("owner-only actions", () => {
     await expect(
       addPayee(t.db, owner, { name: "Bad", category: "staff", payout: samplePayout, prices: [], recurring: { amountUsd: "1000000", every: "week" }, oneTime: true }),
     ).rejects.toThrow(/one-time/i);
+  });
+
+  it("editing a one-time person without mentioning oneTime keeps them one-time; giving them regular pay turns it off", async () => {
+    await setup();
+    const samplePayout = { token: USDT_TRON, address: demoTronAddress("tunde-plumbing-2"), memo: null };
+    const id = await addPayee(t.db, owner, { name: "Tunde Plumbing", category: "supplier", payout: samplePayout, prices: [], recurring: null, oneTime: true });
+
+    await updatePayeeDetails(t.db, owner, id, { name: "Tunde Plumbing Ltd", category: "supplier", prices: [], recurring: null });
+    expect(await getPayee(t.db, id)).toMatchObject({ oneTime: true, recurring: null });
+
+    await updatePayeeDetails(t.db, owner, id, { name: "Tunde Plumbing Ltd", category: "supplier", prices: [], recurring: { amountUsd: "1000000", every: "week" } });
+    expect(await getPayee(t.db, id)).toMatchObject({ oneTime: false });
   });
 
   it("each owner change bumps the account's policy revision", async () => {

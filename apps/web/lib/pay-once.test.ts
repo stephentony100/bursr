@@ -8,7 +8,7 @@ import { demoOwner } from "./owner";
 import { cancelPayment, changePayout, payOnce, retryPayment } from "./owner-actions";
 import type { quotePayout } from "./quotes";
 import { amountOutFor } from "./quotes";
-import { getBusiness, listPayees } from "./store";
+import { getBusiness, getPayee, listPayees } from "./store";
 import { createTestDb } from "./test-db";
 
 // "Pay someone once": a quick job paid by the agent; the person stays on the list.
@@ -48,6 +48,20 @@ describe("pay someone once", () => {
     await submitInvite(t.db, invite.token, { assetId: tron.assetId, address: demoTronAddress("chi"), memo: "" });
     const payeeId = await approveInvite(t.db, owner, invite.id);
     expect(await t.db.planItem.findFirst({ where: { kind: "one_off", payeeId } })).toMatchObject({ amountUsd: "25000000", forWhat: "Delivery", needsOwnTap: false });
+  });
+
+  it("by link: a pay-once invite adds the person as one-time, and they stay on the list after being paid", async () => {
+    const invite = await createInvite(t.db, owner, { name: "Chi", category: "supplier", recurring: null, oneOff: { amountUsd: "25000000", note: "Delivery" } });
+    const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
+    await submitInvite(t.db, invite.token, { assetId: tron.assetId, address: demoTronAddress("chi"), memo: "" });
+    const payeeId = await approveInvite(t.db, owner, invite.id);
+    expect(await getPayee(t.db, payeeId)).toMatchObject({ oneTime: true, recurring: null });
+
+    await runAgent(t.db, { quote: fakeQuote });
+    await t.db.planItem.updateMany({ where: { payStatus: "sent" }, data: { sentAt: new Date(Date.now() - 120_000) } });
+    await runAgent(t.db, { quote: fakeQuote });
+    const chi = await getPayee(t.db, payeeId);
+    expect(chi).toMatchObject({ oneTime: true, recurring: null });
   });
 
   it("live: a payment to someone the wallet hasn't confirmed shows as waiting for the wallet", async () => {

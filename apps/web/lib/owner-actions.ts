@@ -205,6 +205,7 @@ export async function updatePayeeDetails(
 ) {
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   await assertOwner(db, owner);
+  const existing = await getPayee(db, id);
   await db.payee.update({
     where: { id },
     data: {
@@ -212,7 +213,7 @@ export async function updatePayeeDetails(
       category: input.category,
       prices: JSON.stringify(input.prices.map((p) => PriceItemSchema.parse(p))),
       recurring: JSON.stringify(input.recurring),
-      oneTime: input.oneTime ?? false,
+      oneTime: input.oneTime ?? (input.recurring ? false : (existing?.oneTime ?? false)),
     },
   });
   await audit(db, owner, "payee_updated", `You updated ${input.name}'s details`, { id });

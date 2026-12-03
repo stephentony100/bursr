@@ -172,7 +172,7 @@ export async function approveInvite(db: PrismaClient, owner: OwnerSession, id: s
   const row = await db.payeeInvite.findUnique({ where: { id } });
   if (!row || row.status !== "submitted" || !row.payout) throw new Error("There's nothing to approve on this invite.");
   const v = view(row);
-  const payeeId = await addPayee(db, owner, { name: v.name, category: v.category, payout: v.payout!, prices: [], recurring: v.recurring });
+  const payeeId = await addPayee(db, owner, { name: v.name, category: v.category, payout: v.payout!, prices: [], recurring: v.recurring, oneTime: Boolean(v.oneOff) });
   await db.payeeInvite.update({ where: { id }, data: { status: "approved", payeeId } });
   if (v.oneOff) {
     // "Pay someone once": the payment the owner asked for when inviting them.
