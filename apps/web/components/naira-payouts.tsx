@@ -14,7 +14,7 @@ import { confirmNairaPayouts, post } from "./wallet";
 const button = "rounded-xl bg-ledger px-4 py-2 text-sm font-semibold text-white hover:bg-indigo disabled:opacity-60";
 const quiet = "rounded-xl border border-line bg-card px-4 py-2 text-sm font-semibold hover:border-ink/40 disabled:opacity-60";
 
-export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; max: number; withPasskey: boolean }) {
+export function NairaPayouts({ due, max, withPasskey, compact = false }: { due: NairaDueItem[]; max: number; withPasskey: boolean; /** Smaller padding, no outer border: used inside the chat's "Waiting for you" tray. */ compact?: boolean }) {
   const router = useRouter();
   const [batch, setBatch] = useState<NairaBatchView | null>(null);
   const [busy, setBusy] = useState<"rate" | "pay" | null>(null);
@@ -57,7 +57,7 @@ export function NairaPayouts({ due, max, withPasskey }: { due: NairaDueItem[]; m
   }
 
   return (
-    <section className="rounded-2xl border border-line bg-card p-6">
+    <section className={compact ? "rounded-xl bg-paper-2 p-3" : "rounded-2xl border border-line bg-card p-6"}>
       <h2 className="text-base font-bold">
         Pay {count} {count === 1 ? "person" : "people"} in naira
         {batch?.practice && <span className="ml-2 rounded-full bg-hold-soft px-2 py-0.5 text-[11px] font-bold tracking-wide text-hold">PRACTICE</span>}

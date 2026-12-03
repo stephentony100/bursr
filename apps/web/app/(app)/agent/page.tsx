@@ -9,7 +9,7 @@ import { NairaPayouts } from "@/components/naira-payouts";
 import { DetailFields, PayoutFields } from "@/components/payee-fields";
 import { agentAccount } from "@/lib/agent-account";
 import { DEFAULT_CHAT_MODEL, QUICK_QUESTIONS } from "@/lib/agent/chat";
-import { agentFeed, needsYou, nextPayday, paydayNeed } from "@/lib/agent/view";
+import { agentFeed, needsYou, nextPayday, paydayNeed, type NeedsYou } from "@/lib/agent/view";
 import { formatUsd, rescale, USD_DECIMALS } from "@/lib/money";
 import { NAIRA_BATCH_MAX, nairaPayoutsDue, rampProvider, refreshLinqOrders } from "@/lib/ramp-orders";
 import { guardPage, appDb, getOwner } from "@/lib/session";
@@ -25,14 +25,33 @@ export default async function AgentPage() {
   if (!business) return <p className="text-muted">Set up your business first.</p>;
   const env = readEnv();
   const dryRun = env.BURSAR_MODE === "dry-run";
-  const [feed, needs, history] = await Promise.all([agentFeed((await appDb()), 20), needsYou((await appDb())), chatHistory(await appDb())]);
+  const [feed, needs, history] = await Promise.all([
+    agentFeed((await appDb()), 20),
+    needsYou((await appDb())).catch((e) => {
+      console.error("[bursar] needsYou", e);
+      return [] as NeedsYou[];
+    }),
+    chatHistory(await appDb()),
+  ]);
   const r = business.rules;
 
   // Everything the owner waits on, server-rendered once and shown first in the chat's pinned tray.
+  // The chat tray owns "approve" and "naira" items, so the panel below only shows the rest.
   const approveItems = needs.filter((n) => n.kind === "approve");
   const naira = !dryRun && isStellarEdition() ? rampProvider() : null;
-  if (naira?.name === "linq") await refreshLinqOrders(await appDb()).catch((e) => console.error("[bursar] Linq refresh", e));
-  const nairaDue = naira ? (await nairaPayoutsDue(await appDb())).map(({ itemId, payeeName, forWhat, usd, accountName }) => ({ itemId, payeeName, forWhat, usd, accountName })) : [];
+  if (naira?.name === "linq") {
+    // Fire-and-forget: a slow naira provider must never hold up this page's 5s refresh.
+    const db = await appDb();
+    void refreshLinqOrders(db).catch((e) => console.error("[bursar] Linq refresh", e));
+  }
+  let nairaDue: { itemId: string; payeeName: string; forWhat: string; usd: string; accountName: string | null }[] = [];
+  if (naira) {
+    try {
+      nairaDue = (await nairaPayoutsDue(await appDb())).map(({ itemId, payeeName, forWhat, usd, accountName }) => ({ itemId, payeeName, forWhat, usd, accountName }));
+    } catch (e) {
+      console.error("[bursar] nairaPayoutsDue", e);
+    }
+  }
   const withPasskey = Boolean((await getOwner())?.accountId.startsWith("stellar:C"));
   let balance: bigint | null = null;
   try {
@@ -58,7 +77,7 @@ export default async function AgentPage() {
             </ActionForm>
           </div>
         ))}
-        {nairaDue.length > 0 && <NairaPayouts due={nairaDue} max={NAIRA_BATCH_MAX} withPasskey={withPasskey} />}
+        {nairaDue.length > 0 && <NairaPayouts due={nairaDue} max={NAIRA_BATCH_MAX} withPasskey={withPasskey} compact />}
         {need && need.short > 0n && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-hold/30 bg-hold-soft/60 px-3 py-2 text-sm">
             <p>
@@ -80,7 +99,7 @@ export default async function AgentPage() {
         <p className="mt-1 text-muted">Ask it anything. Payments always need your confirm.</p>
       </div>
       <AgentStatus autopilot={r.autopilot} frozen={r.frozen} nextPayday={nextPayday(new Date(), r.timeZone, r.paydayWeekday)} />
-      <NeedsYouList items={needs} />
+      <NeedsYouList items={needs.filter((n) => n.kind !== "approve" && n.kind !== "naira")} />
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <AgentChat
           businessName={business.name}

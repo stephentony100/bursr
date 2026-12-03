@@ -207,7 +207,7 @@ export function AgentChat({
       </div>
       <div className="border-t border-line px-4 py-3">
         {(waiting !== null || waitingCards.length > 0) && (
-          <div className="mb-2 space-y-2" aria-label="Waiting for you">
+          <div className="mb-2 max-h-64 space-y-2 overflow-y-auto" aria-label="Waiting for you">
             <p className="text-xs font-semibold text-muted">Waiting for you</p>
             {waiting}
             {waitingCards.slice(0, 3).map((c) => (
