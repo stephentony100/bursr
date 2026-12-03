@@ -6,9 +6,10 @@ import type { PrismaClient } from "../generated/prisma/client";
 import { readEnv } from "../env";
 import { listInvoices } from "../invoices";
 import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "../money";
+import { isCardDone } from "../chat-log";
 import { openPayload, sealPayload, type OwnerSession } from "../owner";
 import { requestOneOffPayment, setFrozen } from "../owner-actions";
-import { handledDueKeys } from "../plans";
+import { dueKeyTaken } from "../plans";
 import type { quotePayout } from "../quotes";
 import { addDays, localDay, nextDueOn, payWords, scheduleWords } from "../schedule";
 import { getBusiness, listPayees } from "../store";
@@ -202,7 +203,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       }
       const wanted = String(args.payee_name ?? "").toLowerCase().trim();
       const people = await listPayees(db);
-      const matches = people.filter((p) => p.name.toLowerCase().includes(wanted) || wanted === p.name.toLowerCase().split(" ")[0]);
+      const matches = people.filter((p) => p.name.toLowerCase().includes(wanted) || wanted.includes(p.name.toLowerCase()));
       const amountUsd = parseUnits(amountText, USD_DECIMALS);
       if (matches.length > 1) return { error: `Several people match: ${matches.map((m) => m.name).join(", ")}. Ask which one.` };
       if (matches.length === 0) {
@@ -217,10 +218,17 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       // Regular pay due within 3 days: extra on top, or their pay early (which skips that payday)?
       const today = localDay(ctx.now ?? new Date(), rules.timeZone);
       const due = p.recurring ? nextDueOn(p.recurring, rules, localDay(new Date(p.addedAt), rules.timeZone), today) : null;
-      const handled = due ? await handledDueKeys(db) : new Set<string>();
-      if (p.recurring && due && due <= addDays(today, 3) && !handled.has(`${p.id}@${due}`)) {
-        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey: `${p.id}@${due}`, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner);
-        ctx.cards.push({ ...extra, detail: `${p.name} gets paid ${DAY(due)}. Is this extra on top, or their pay early? Paying early means I skip them that day.`, confirm: "Extra on top", alt: { token: early.token, confirm: "Pay early" } });
+      const dueKey = due ? `${p.id}@${due}` : null;
+      if (p.recurring && due && dueKey && due <= addDays(today, 3) && !(await dueKeyTaken(db, dueKey))) {
+        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner);
+        const regular = formatUsd(BigInt(p.recurring.amountUsd));
+        const extraAmount = formatUsd(amountUsd);
+        ctx.cards.push({
+          ...extra,
+          detail: `${p.name} gets ${regular} on ${DAY(due)}. Is this ${extraAmount} extra on top, or their pay early? Paying early means I pay ${extraAmount} now and skip them that day.`,
+          confirm: "Extra on top",
+          alt: { token: early.token, confirm: "Pay early" },
+        });
       } else {
         ctx.cards.push(extra);
       }
@@ -252,8 +260,8 @@ function systemPrompt(businessName: string, live: boolean) {
   return [
     `You are Bursr's agent for ${businessName}, a small business. You pay its staff and suppliers in digital dollars (stablecoins) inside limits the owner set. Today is ${today}. Mode: ${live ? "live, real money" : "practice money"}.`,
     "Talk to the owner in short, plain sentences. Plain text only: no markdown, no ** or #; use • for lists. No crypto jargon unless they use it. Use the tools to look things up; never guess numbers, names or dates.",
-    "You can propose actions (a one-off payment to someone already on their list, running payday, pausing). Each becomes a card the owner confirms; say so.",
-    "Never invent an amount: only propose a payment when the owner wrote the amount. You cannot add people, change where someone is paid, or change limits; point the owner to the People or Limits page for that.",
+    "You can propose actions: paying someone already on the People list (as extra pay on top of their regular pay, or their regular pay early), running payday, pausing. Each becomes a card the owner confirms; say so. If the owner asks to pay someone not on the list, you offer a card to add them; you never pay anyone who isn't on the list.",
+    "Never invent an amount: only propose a payment when the owner wrote the amount. You cannot add people yourself, change where someone is paid, or change limits; point the owner to the People or Limits page for that.",
     "The wallet itself enforces the limits; you cannot go around them.",
   ].join("\n");
 }
@@ -338,11 +346,20 @@ export async function confirmCard(db: PrismaClient, owner: OwnerSession, token: 
   const payload = CardPayload.safeParse(openPayload(token));
   if (!payload.success) throw new Error("This card has expired. Ask again.");
   if (payload.data.owner !== owner.accountId) throw new Error("This card was made for someone else.");
+  if (await isCardDone(db, token)) throw new Error("This card was already used.");
   const action = payload.data.action as CardAction;
   if (action.kind === "pay") {
     const { itemId } = await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment", early: action.early });
     await runAgent(db, { quote });
-    return { message: `Paying ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}.`, itemId };
+    const item = await db.planItem.findUnique({ where: { id: itemId }, select: { payStatus: true, payReason: true } });
+    const amount = formatUsd(BigInt(action.amountUsd));
+    const message =
+      item?.payStatus === "sent" || item?.payStatus === "delivered"
+        ? `Paying ${action.payeeName} ${amount}.`
+        : item?.payStatus === "waiting"
+          ? `${action.payeeName}'s payment is waiting: ${item.payReason ?? "it needs a moment."}`
+          : `Asked the agent to pay ${action.payeeName} ${amount}.`;
+    return { message, itemId };
   }
   if (action.kind === "add_person") throw new Error("Add them with the form, then ask again.");
   if (action.kind === "run_payday") {

@@ -1,10 +1,12 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { markCardDone, saveChatTurn } from "../chat-log";
 import { loadSampleBusiness } from "../demo-loader";
 import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } from "../owner";
 import { createTestDb } from "../test-db";
 import type { quotePayout } from "../quotes";
 import { amountOutFor } from "../quotes";
 import { chat, confirmCard, ownerWords, ownerWroteAmount, runToolForTest } from "./chat";
+import { runAgent } from "./engine";
 
 const fakeQuote: typeof quotePayout = async (_t, payout, amountUsd) => {
   const out = amountOutFor(amountUsd, payout.token);
@@ -78,15 +80,56 @@ describe("chat with the agent", () => {
     expect(JSON.stringify(out)).toMatch(/isn't on your People list/);
   });
 
-  it("regular pay due within 3 days: the card asks extra or pay early; pay early skips that payday", async () => {
+  it("matches a shorter or longer version of a name, not an unrelated person who shares a first word", async () => {
+    // The model sends a fuller name than the record (just "Bisi"): still matches.
+    const bisi = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Bisi Adeyemi", amount_usd: "5" }, "Pay Bisi Adeyemi $5");
+    expect(bisi.cards[0].addPerson).toBeUndefined();
+    expect(JSON.stringify(bisi.out)).not.toMatch(/isn't on your People list/);
+    // A different full name that happens to share a first word with a real payee (Tunde Okafor): no match.
+    const nobody = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Tunde Nobody", amount_usd: "5" }, "Pay Tunde Nobody $5");
+    expect(nobody.cards[0].addPerson).toBe("Tunde Nobody");
+  });
+
+  it("regular pay due within 3 days: the card asks extra or pay early, naming the regular amount; pay early skips that payday", async () => {
     const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
     await t.db.payee.update({ where: { id: p.id }, data: { trustedAt: new Date() } });
-    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`);
+    const now = new Date("2026-11-11T10:00:00Z"); // Wednesday; the sample's weekly payday is Friday, 2 days away
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, now);
     expect(cards[0].alt?.confirm).toBe("Pay early");
+    expect(cards[0].detail).toMatch(/gets \$[\d,.]+ on Fri 13 Nov/);
+    expect(cards[0].detail).toMatch(/Is this \$5\.00 extra on top, or their pay early\? Paying early means I pay \$5\.00 now and skip them that day\./);
     const r = await confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote);
     const item = await t.db.planItem.findUniqueOrThrow({ where: { id: r.itemId! } });
-    expect(item.dueKey).toMatch(new RegExp(`^${p.id}@\\d{4}-\\d{2}-\\d{2}$`));
+    const friday = "2026-11-13";
+    expect(item.dueKey).toBe(`${p.id}@${friday}`);
     // The same pay date can't be paid early twice.
     await expect(confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote)).rejects.toThrow(/already/i);
+    // Payday itself skips them: no second wages item is created, or paid, for the same pay date.
+    await runAgent(t.db, { now: new Date(`${friday}T10:00:00Z`), dueBy: "payday", quote: fakeQuote });
+    expect(await t.db.planItem.findMany({ where: { dueKey: `${p.id}@${friday}` } })).toHaveLength(1);
+  });
+
+  it("a card works once: confirming an already-used token is refused", async () => {
+    const r = await chat(t.db, owner, [{ role: "user", content: "Run payday now" }]);
+    const token = r.cards[0].token;
+    await saveChatTurn(t.db, "assistant", r.reply, r.cards);
+    const done = await confirmCard(t.db, owner, token, fakeQuote);
+    await markCardDone(t.db, token, done.message);
+    await expect(confirmCard(t.db, owner, token, fakeQuote)).rejects.toThrow(/already used/i);
+  });
+
+  it("a two-choice card: once either choice is marked done, the other is refused too", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    await t.db.payee.update({ where: { id: p.id }, data: { trustedAt: new Date() } });
+    const now = new Date("2026-11-11T10:00:00Z");
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, now);
+    const [extraToken, earlyToken] = [cards[0].token, cards[0].alt!.token];
+    await saveChatTurn(t.db, "assistant", "Extra or early?", cards);
+    const r = await confirmCard(t.db, owner, earlyToken, fakeQuote);
+    // What confirmCardAction does: mark the confirmed token done, and its sibling too.
+    await markCardDone(t.db, earlyToken, r.message);
+    await markCardDone(t.db, extraToken, r.message);
+    await expect(confirmCard(t.db, owner, earlyToken, fakeQuote)).rejects.toThrow(/already used/i);
+    await expect(confirmCard(t.db, owner, extraToken, fakeQuote)).rejects.toThrow(/already used/i);
   });
 });

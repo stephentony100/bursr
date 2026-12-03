@@ -113,6 +113,12 @@ export async function handledDueKeys(db: PrismaClient): Promise<Set<string>> {
   return new Set(rows.map((r) => r.dueKey!));
 }
 
+/** True when a pay date (dueKey) already has a live item for it, in any plan (draft, approved or done): paid, on its way, or waiting to be. */
+export async function dueKeyTaken(db: PrismaClient, dueKey: string): Promise<boolean> {
+  const row = await db.planItem.findFirst({ where: { dueKey, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { id: true } });
+  return Boolean(row);
+}
+
 export interface PlanOptions {
   /** Include payments due on or before this day (default: the next payday). */
   dueBy?: string;

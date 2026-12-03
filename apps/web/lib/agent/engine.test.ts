@@ -269,6 +269,36 @@ describe("the agent on autopilot", () => {
     expect(soon.short).toBe(soon.due);
   });
 
+  it("never pays twice for the same pay date, even if two approved items somehow share a dueKey", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null } });
+    const dueKey = `${p.id}@2026-11-13`;
+    const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
+    for (let i = 0; i < 2; i++) {
+      await t.db.planItem.create({
+        data: {
+          planId: plan.id,
+          kind: "wages",
+          payeeId: p.id,
+          payeeName: p.name,
+          forWhat: "Weekly pay",
+          amountUsd: "1000000",
+          payout: p.payout,
+          placement: "in",
+          payStatus: "planned",
+          dueKey,
+          dueOn: "2026-11-13",
+        },
+      });
+    }
+    await run(new Date("2026-11-13T09:00:00Z"));
+    const items = await t.db.planItem.findMany({ where: { dueKey }, orderBy: { id: "asc" } });
+    expect(items).toHaveLength(2);
+    expect(items.filter((i) => i.placement === "in" && ["sent", "delivered"].includes(i.payStatus))).toHaveLength(1);
+    const held = items.filter((i) => i.placement === "held");
+    expect(held).toHaveLength(1);
+    expect(held[0].reason).toBe("Already paid for this payday");
+  });
+
   it("never takes anyone off the list after paying them", async () => {
     const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null } });
     await t.db.payee.update({ where: { id: p.id }, data: { oneTime: true, recurring: "null" } });

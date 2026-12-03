@@ -11,6 +11,7 @@ import { formatUsd } from "./money";
 import { buildPolicy } from "./policy";
 import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
+import { dueKeyTaken } from "./plans";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 
 // Everything that changes the owner's rules or payees. Each function needs an
@@ -430,9 +431,8 @@ export async function requestOneOffPayment(
   if (input.amountUsd <= 0n) throw new Error("The amount must be more than zero.");
   const forWhat = input.early?.forWhat ?? (input.note.trim().slice(0, 80) || "One-off payment");
   const now = new Date();
-  if (input.early) {
-    const taken = await db.planItem.findFirst({ where: { dueKey: input.early.dueKey, placement: "in", payStatus: { notIn: ["failed", "refunded"] } } });
-    if (taken) throw new Error(`${payee.name}'s pay for that payday is already paid or on its way.`);
+  if (input.early && (await dueKeyTaken(db, input.early.dueKey))) {
+    throw new Error(`${payee.name}'s pay for that payday is already paid or on its way.`);
   }
   const plan = await db.plan.create({
     data: {

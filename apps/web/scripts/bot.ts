@@ -123,7 +123,7 @@ bot.callbackQuery(/^card:(.+)$/, async (ctx) => {
   cardTokens.delete(ctx.match[1]);
   await ctx.editMessageReplyMarkup({ reply_markup: undefined });
   try {
-    const message = await confirmCard(b.bdb, owner, token);
+    const { message } = await confirmCard(b.bdb, owner, token);
     await ctx.answerCallbackQuery({ text: "Done." });
     await ctx.reply(message);
   } catch (e) {

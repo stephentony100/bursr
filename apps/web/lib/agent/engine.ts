@@ -260,6 +260,25 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
         await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
         continue;
       }
+      // Safety net: the check-then-insert that keeps a pay-date from being scheduled twice (lib/plans.ts
+      // dueKeyTaken) isn't atomic, so check again here, right before paying, in case two slipped through.
+      if (row.dueKey && !row.dueKey.startsWith("oneoff:")) {
+        const already = await db.planItem.findFirst({
+          where: {
+            dueKey: row.dueKey,
+            id: { not: row.id },
+            placement: "in",
+            payStatus: { notIn: ["failed", "refunded"] },
+            plan: { status: { in: ["approved", "done"] } },
+            OR: [{ id: { lt: row.id } }, { payStatus: { in: ["sent", "delivered"] } }],
+          },
+          select: { id: true },
+        });
+        if (already) {
+          await db.planItem.update({ where: { id: row.id }, data: { placement: "held", reason: "Already paid for this payday" } });
+          continue;
+        }
+      }
       const plan = await getPlan(db, row.planId);
       const item = plan?.items.find((i) => i.id === row.id);
       if (!item) continue;

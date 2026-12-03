@@ -37,6 +37,14 @@ export async function markCardDone(db: PrismaClient, token: string, message: str
   await db.chatMessage.update({ where: { id: row.id }, data: { done: JSON.stringify(done) } });
 }
 
+/** True once a card has been confirmed (markCardDone recorded it): a card works once. */
+export async function isCardDone(db: PrismaClient, token: string): Promise<boolean> {
+  const rows = await db.chatMessage.findMany({ where: { cards: { contains: token } }, orderBy: { at: "desc" }, take: 1 });
+  const row = rows[0];
+  if (!row?.done) return false;
+  return token in (JSON.parse(row.done) as Record<string, string>);
+}
+
 export async function clearChat(db: PrismaClient) {
   await db.chatMessage.deleteMany({});
 }
