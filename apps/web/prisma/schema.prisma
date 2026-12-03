@@ -231,6 +231,8 @@ model PayeeInvite {
   category    String
   /// Regular pay set by the owner (JSON, same shape as Payee.recurring), or "null".
   recurring   String    @default("null")
+  /// The owner chose "When I ask": the person is added as one-time.
+  oneTime     Boolean   @default(false)
   createdAt   DateTime  @default(now())
   expiresAt   DateTime
   /// What they sent (JSON payout), when.

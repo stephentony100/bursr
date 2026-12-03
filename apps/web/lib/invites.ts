@@ -30,6 +30,8 @@ export interface InviteView {
   expiresAt: Date;
   payout: Payout | null;
   submittedAt: Date | null;
+  /** The owner chose "When I ask": the person is added as one-time. */
+  oneTime: boolean;
   /** "Pay someone once": what to pay them when their details are approved. */
   oneOff: OneOff | null;
   /** One link for many people; `name` is the group's name. */
@@ -56,6 +58,7 @@ function view(r: Row): InviteView {
     expiresAt: r.expiresAt,
     payout: r.payout ? (JSON.parse(r.payout) as Payout) : null,
     submittedAt: r.submittedAt,
+    oneTime: r.oneTime,
     oneOff: r.oneOff ? (JSON.parse(r.oneOff) as OneOff) : null,
     group: r.group,
   };
@@ -70,7 +73,7 @@ async function assertOwner(db: PrismaClient, owner: OwnerSession) {
 export async function createInvite(
   db: PrismaClient,
   owner: OwnerSession,
-  input: { name: string; category: z.infer<typeof PayeeCategory>; recurring: z.infer<typeof Recurring>; oneOff?: OneOff; group?: boolean },
+  input: { name: string; category: z.infer<typeof PayeeCategory>; recurring: z.infer<typeof Recurring>; oneTime?: boolean; oneOff?: OneOff; group?: boolean },
   now = new Date(),
 ): Promise<InviteView> {
   await assertOwner(db, owner);
@@ -82,6 +85,7 @@ export async function createInvite(
       name: name.slice(0, 80),
       category: PayeeCategory.parse(input.category),
       recurring: JSON.stringify(Recurring.parse(input.recurring)),
+      oneTime: Boolean(input.oneTime),
       expiresAt: new Date(now.getTime() + (input.group ? GROUP_DAYS : INVITE_DAYS) * 24 * 60 * 60_000),
       oneOff: input.oneOff ? JSON.stringify(input.oneOff) : null,
       group: Boolean(input.group),
@@ -145,6 +149,7 @@ export async function submitInvite(raw: PrismaClient, token: string, input: { as
         name,
         category: row.category,
         recurring: row.recurring,
+        oneTime: row.oneTime,
         expiresAt: row.expiresAt,
         status: "submitted",
         payout: JSON.stringify(payout),
@@ -172,7 +177,7 @@ export async function approveInvite(db: PrismaClient, owner: OwnerSession, id: s
   const row = await db.payeeInvite.findUnique({ where: { id } });
   if (!row || row.status !== "submitted" || !row.payout) throw new Error("There's nothing to approve on this invite.");
   const v = view(row);
-  const payeeId = await addPayee(db, owner, { name: v.name, category: v.category, payout: v.payout!, prices: [], recurring: v.recurring, oneTime: Boolean(v.oneOff) });
+  const payeeId = await addPayee(db, owner, { name: v.name, category: v.category, payout: v.payout!, prices: [], recurring: v.recurring, oneTime: v.oneTime || Boolean(v.oneOff) });
   await db.payeeInvite.update({ where: { id }, data: { status: "approved", payeeId } });
   if (v.oneOff) {
     // "Pay someone once": the payment the owner asked for when inviting them.

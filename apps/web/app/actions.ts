@@ -73,6 +73,13 @@ function dollars(f: FormData, k: string, label: string): string {
   }
 }
 
+/** The monthly payday (0–31): from the form, or the existing rules' value if the form didn't send it. */
+function monthlyPaydayFrom(f: FormData, existing: number | undefined): number {
+  const raw = text(f, "monthlyPayday");
+  const value = raw === "" ? existing ?? 0 : Number(raw);
+  return Math.min(31, Math.max(0, Number.isFinite(value) ? value : 0));
+}
+
 async function run(fn: () => Promise<string | NeedsConfirm>): Promise<FormResult> {
   try {
     const out = await fn();
@@ -109,7 +116,7 @@ export async function saveRules(_prev: FormResult, f: FormData): Promise<FormRes
       perPaymentCapUsd: dollars(f, "perPaymentCap", "Largest single payment"),
       approvalThresholdUsd: dollars(f, "approvalThreshold", "Ask me first above"),
       paydayWeekday: Number(text(f, "payday")),
-      monthlyPayday: Math.min(31, Math.max(0, Number(text(f, "monthlyPayday")) || 0)),
+      monthlyPayday: monthlyPaydayFrom(f, business.rules.monthlyPayday),
       payoutTokens: chosen,
       autopilot: f.get("autopilot") === "on",
       invoiceTiming: text(f, "invoiceTiming") === "asap" ? "asap" : "due",
@@ -572,7 +579,7 @@ export async function onboardBusinessAction(_prev: FormResult, f: FormData): Pro
     const base = starterRules(tokens);
     const networks = WANTED_NETWORKS.map(([sym, chain]) => tokens.find((t) => t.symbol === sym && t.chain === chain)).filter((t): t is NonNullable<typeof t> => Boolean(t));
     const existing = await getBusiness((await appDb()));
-    const monthlyPayday = Math.min(31, Math.max(0, Number(text(f, "monthlyPayday")) || 0));
+    const monthlyPayday = monthlyPaydayFrom(f, existing?.rules.monthlyPayday);
     const rules = existing
       ? { ...existing.rules, timeZone, paydayWeekday: Number(text(f, "payday")), monthlyPayday }
       : { ...base, timeZone, paydayWeekday: Number(text(f, "payday")), monthlyPayday, payoutTokens: networks.length ? networks : base.payoutTokens };
@@ -642,7 +649,7 @@ export async function createInviteAction(f: FormData): Promise<InviteResult> {
   try {
     const owner = await requireOwner();
     const category = PayeeCategory.parse(text(f, "category") || "staff");
-    const invite = await createInvite((await appDb()), owner, { name: text(f, "name"), category, recurring: payKindFrom((n) => text(f, n)).recurring, group: f.get("group") === "on" });
+    const invite = await createInvite((await appDb()), owner, { name: text(f, "name"), category, ...payKindFrom((n) => text(f, n)), group: f.get("group") === "on" });
     revalidatePath("/", "layout");
     return { ok: true, link: `${readEnv().NEXT_PUBLIC_APP_URL.replace(/\/$/, "")}/join/${invite.token}`, name: invite.name, group: invite.group };
   } catch (e) {

@@ -64,6 +64,14 @@ describe("pay someone once", () => {
     expect(chi).toMatchObject({ oneTime: true, recurring: null });
   });
 
+  it("an invite link where the owner picked 'When I ask': the approved person is one-time, not paid by invoice", async () => {
+    const invite = await createInvite(t.db, owner, { name: "Tolu", category: "staff", recurring: null, oneTime: true });
+    const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
+    await submitInvite(t.db, invite.token, { assetId: tron.assetId, address: demoTronAddress("tolu"), memo: "" });
+    const payeeId = await approveInvite(t.db, owner, invite.id);
+    expect(await getPayee(t.db, payeeId)).toMatchObject({ oneTime: true, recurring: null });
+  });
+
   it("live: a payment to someone the wallet hasn't confirmed shows as waiting for the wallet", async () => {
     const tron = (await getBusiness(t.db))!.rules.payoutTokens.find((x) => x.chain === "tron")!;
     await t.db.agentAccount.update({ where: { id: "main" }, data: { backend: "agent-api", agentId: "agent-1" } });
