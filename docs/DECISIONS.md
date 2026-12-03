@@ -218,6 +218,13 @@ Record each decision with date, reason and the doc line relied on.
   - Fix for Stellar's `owner_pay`-only naira and cross-chain payouts: per-person standing orders the owner approves once, so the agent pays to fresh deposit addresses within them.
   - Doc lines relied on: Sui is "✅ Fully supported" (https://docs.near-intents.org/resources/chain-support.md); "most chain supports only `SIMPLE`" (https://docs.near-intents.org/api-reference/oneclick/request-a-swap-quote.md); SIP-9 status Final.
 
+- 3 Dec 2026: Milestone 1 of the Sui edition built. Passkey approval inside chat payment cards and naira typed in the chat wait for Milestones 3–5 (owner-signed Sui payments and naira pricing).
+  - A one-time person chosen through an invite link is carried through as one-time (`PayeeInvite.oneTime`), so the setup step and the direct "I have their wallet address" path agree on who is one-time.
+  - Editing a one-time person keeps them one-time unless the edit gives them a regular pay; giving a regular pay turns them into a weekly/monthly/invoice person from then on.
+  - The agent's "add money" message uses each held payment's real cost (`PlanItem.neededUsd`, not its face amount), and the wallet's closing balance is stored so a top-up wakes held payments without the agent having to poll.
+  - A safety net in the agent holds a second payment made for the same pay date, so a retry or a double wake can't pay the same person twice for one payday.
+  - Chat cards are single-use on the server (checked by the server when a card is confirmed, not just hidden in the browser).
+
 ## Still open
 
 - [x] Human: Agent API demo key in `.env` (checked 5 Nov: quota 100 agents/day); OK to create one unfunded mainnet agent owned by `stephentony.near` (HOT Wallet) for the M1 rule-rejection test
