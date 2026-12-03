@@ -6,13 +6,14 @@ import { useEffect, useRef, useState } from "react";
 import { chatAction, clearChatAction, confirmCardAction, paymentStatusAction, retryPaymentAction } from "@/app/actions";
 import { AddPersonSheet } from "@/components/add-person-sheet";
 import { nextPollDelayMs } from "@/lib/agent/poll-schedule";
+import { isCardExpired, trayCards } from "@/lib/chat-cards";
 import type { SavedLine } from "@/lib/chat-log";
 import type { ActionCard, ChatTurn } from "@/lib/agent/chat";
 
 // The chat with Bursr's agent. Answers come from the agent's tools; any
 // action comes back as a card the owner confirms.
 
-type Line = ChatTurn & { cards?: ActionCard[] };
+type Line = ChatTurn & { cards?: ActionCard[]; at?: string };
 
 /** A card's live line, once its payment started: Sending… → Paid ✓ (with a receipt link), Didn't go through (with Try again), or still going after a while. */
 type LiveStatus = { status: "sending" | "paid" | "failed" | "waiting" | "stalled"; text: string; receipt: string | null; itemId?: string };
@@ -49,6 +50,12 @@ export function AgentChat({
   );
   const [adding, setAdding] = useState<{ name: string; token: string } | null>(null);
   const [live, setLive] = useState<Record<string, LiveStatus>>({});
+  // The clock cards expire by: ticks every 20 seconds, so an expired card leaves the tray while the page is open.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 20_000);
+    return () => clearInterval(t);
+  }, []);
   const end = useRef<HTMLDivElement>(null);
   const alive = useRef(true);
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -124,9 +131,10 @@ export function AgentChat({
     router.refresh();
   }
 
-  function CardView({ c, compact = false }: { c: ActionCard; compact?: boolean }) {
+  function CardView({ c, lineAt, compact = false }: { c: ActionCard; lineAt?: string; compact?: boolean }) {
     const status = live[c.token];
     const finished = done[c.token];
+    const expired = !finished && isCardExpired(c, lineAt, now);
     const tone = !finished ? "" : status ? (status.status === "paid" ? "text-ok" : status.status === "failed" ? "text-refuse" : "text-muted") : finished.ok ? "text-ok" : "text-refuse";
     return (
       <div className={`rounded-2xl border border-ledger/40 bg-ledger-soft/60 p-3.5 text-sm ${compact ? "" : "mt-2 max-w-[85%]"}`}>
@@ -148,6 +156,10 @@ export function AgentChat({
               </button>
             )}
           </div>
+        ) : expired ? (
+          <p role="status" className="mt-2 font-medium text-muted">
+            Expired. Ask again.
+          </p>
         ) : (
           <div className="mt-2 flex flex-wrap gap-2">
             <button onClick={() => confirm(c, c.token)} className="rounded-xl bg-ledger px-3 py-1.5 font-semibold text-white hover:bg-indigo">
@@ -164,7 +176,7 @@ export function AgentChat({
     );
   }
 
-  const waitingCards = lines.flatMap((l) => l.cards ?? []).filter((c) => !done[c.token]).reverse();
+  const waitingCards = trayCards(lines, done, now);
   // The card the sheet is open for may get superseded (a new chat turn, a refresh); if it's
   // gone (or already marked done), close the sheet instead of leaving it open over nothing.
   // Resolving straight to null during render, not in an effect: it settles in one step.
@@ -199,7 +211,7 @@ export function AgentChat({
         {lines.map((l, i) => (
           <div key={i} className={l.role === "user" ? "flex justify-end" : ""}>
             <div className={`max-w-[85%] whitespace-pre-line rounded-2xl px-3.5 py-2.5 text-sm ${l.role === "user" ? "bg-ledger text-white" : "bg-paper-2"}`}>{l.content}</div>
-            {l.cards?.map((c) => <CardView key={c.token} c={c} />)}
+            {l.cards?.map((c) => <CardView key={c.token} c={c} lineAt={l.at} />)}
           </div>
         ))}
         {busy && <p className="text-sm text-muted">Thinking…</p>}
@@ -210,8 +222,8 @@ export function AgentChat({
           <div className="mb-2 max-h-64 space-y-2 overflow-y-auto" aria-label="Waiting for you">
             <p className="text-xs font-semibold text-muted">Waiting for you</p>
             {waiting}
-            {waitingCards.slice(0, 3).map((c) => (
-              <CardView key={`pin-${c.token}`} c={c} compact />
+            {waitingCards.slice(0, 3).map(({ card: c, lineAt }) => (
+              <CardView key={`pin-${c.token}`} c={c} lineAt={lineAt} compact />
             ))}
             {waitingCards.length > 3 && <p className="text-xs text-muted">+{waitingCards.length - 3} more above</p>}
           </div>

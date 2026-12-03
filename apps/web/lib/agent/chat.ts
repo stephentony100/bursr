@@ -7,6 +7,7 @@ import type { PrismaClient } from "../generated/prisma/client";
 import { readEnv } from "../env";
 import { listInvoices } from "../invoices";
 import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "../money";
+import { CARD_TTL_MS } from "../chat-cards";
 import { claimCard, isCardDone } from "../chat-log";
 import { openPayload, sealPayload, type OwnerSession } from "../owner";
 import { requestOneOffPayment, setFrozen } from "../owner-actions";
@@ -47,6 +48,8 @@ export interface ActionCard {
   alt?: { token: string; confirm: string };
   /** "add_person": the button opens the add-person form over the chat instead of confirming on the server. */
   addPerson?: string;
+  /** When the card stops working (ISO): its token's expiry, the earlier of the two for a two-choice card. Cards saved before this field existed lack it (lib/chat-cards.ts). */
+  expiresAt: string;
 }
 
 export interface ChatReply {
@@ -56,20 +59,21 @@ export interface ChatReply {
   ai: boolean;
 }
 
-const CARD_TTL_MS = 15 * 60_000;
 const DAY = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
 
 /** `pair`: the two choices of one card share it, so confirming either uses up both (claimCard). */
 function card(action: CardAction, owner: OwnerSession, pair?: string): ActionCard {
-  const token = sealPayload({ action, owner: owner.accountId, ...(pair ? { pair } : {}) }, CARD_TTL_MS);
+  const now = Date.now();
+  const token = sealPayload({ action, owner: owner.accountId, ...(pair ? { pair } : {}) }, CARD_TTL_MS, now);
+  const expiresAt = new Date(now + CARD_TTL_MS).toISOString();
   if (action.kind === "pay") {
-    return { token, title: `Pay ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}`, detail: action.note || "One-off payment", confirm: "Yes, pay it" };
+    return { token, expiresAt, title: `Pay ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}`, detail: action.note || "One-off payment", confirm: "Yes, pay it" };
   }
   if (action.kind === "add_person") {
-    return { token, title: `${action.name} isn't on your People list`, detail: "Add them first: type their details, or send them a link to fill in. Then ask me again.", confirm: `Add ${action.name}`, addPerson: action.name };
+    return { token, expiresAt, title: `${action.name} isn't on your People list`, detail: "Add them first: type their details, or send them a link to fill in. Then ask me again.", confirm: `Add ${action.name}`, addPerson: action.name };
   }
-  if (action.kind === "run_payday") return { token, title: "Run payday now", detail: "Pay everything due by the coming payday (routine payments go out at once).", confirm: "Run it" };
-  return { token, title: action.pause ? "Pause all payments" : "Turn payments back on", detail: action.pause ? "Nothing goes out until you turn payments back on." : "The agent picks up anything that was waiting.", confirm: action.pause ? "Pause" : "Turn on" };
+  if (action.kind === "run_payday") return { token, expiresAt, title: "Run payday now", detail: "Pay everything due by the coming payday (routine payments go out at once).", confirm: "Run it" };
+  return { token, expiresAt, title: action.pause ? "Pause all payments" : "Turn payments back on", detail: action.pause ? "Nothing goes out until you turn payments back on." : "The agent picks up anything that was waiting.", confirm: action.pause ? "Pause" : "Turn on" };
 }
 
 /**
@@ -232,6 +236,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
           detail: `${p.name} gets ${regular} on ${DAY(due)}. Is this ${extraAmount} extra on top, or their pay early? Paying early means I pay ${extraAmount} now and skip them that day.`,
           confirm: "Extra on top",
           alt: { token: early.token, confirm: "Pay early" },
+          expiresAt: [extra.expiresAt, early.expiresAt].sort()[0],
         });
       } else {
         ctx.cards.push(card(extraAction, ctx.owner));

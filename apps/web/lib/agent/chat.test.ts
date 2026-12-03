@@ -68,6 +68,20 @@ describe("chat with the agent", () => {
     expect(await t.db.planItem.count({ where: { payStatus: "sent" } })).toBeGreaterThan(0);
   });
 
+  it("every card says when it expires (15 minutes); a two-choice card takes the earlier of its two", async () => {
+    const before = Date.now();
+    const r = await chat(t.db, owner, [{ role: "user", content: "Run payday now" }]);
+    const at = Date.parse(r.cards[0].expiresAt);
+    expect(at).toBeGreaterThanOrEqual(before + 15 * 60_000);
+    expect(at).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, new Date("2026-11-11T10:00:00Z"));
+    expect(cards[0].alt).toBeDefined();
+    const pairAt = Date.parse(cards[0].expiresAt);
+    expect(pairAt).toBeGreaterThan(Date.now());
+    expect(pairAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+  });
+
   it("a card is never accepted as a sign-in cookie", async () => {
     const r = await chat(t.db, owner, [{ role: "user", content: "Run payday now" }]);
     expect(sessionFromCookie(r.cards[0].token)).toBeNull();

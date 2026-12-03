@@ -8,6 +8,8 @@ import type { PrismaClient } from "./generated/prisma/client";
 
 export interface SavedLine extends ChatTurn {
   id: string;
+  /** When the message was saved (ISO): old cards without their own expiry expire 15 minutes after it. */
+  at?: string;
   cards?: ActionCard[];
   done?: Record<string, string>;
 }
@@ -18,6 +20,7 @@ export async function chatHistory(db: PrismaClient): Promise<SavedLine[]> {
   const rows = await db.chatMessage.findMany({ orderBy: { at: "desc" }, take: KEEP });
   return rows.reverse().map((r) => ({
     id: r.id,
+    at: r.at.toISOString(),
     role: r.role as ChatTurn["role"],
     content: r.content,
     ...(r.cards ? { cards: JSON.parse(r.cards) as ActionCard[] } : {}),
