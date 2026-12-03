@@ -183,6 +183,8 @@ model PlanItem {
   attempts       Int       @default(0)
   retryAt        DateTime?
   payCode        String?
+  /// USD (6 decimals) the last try needed from the Bursr wallet, including exchange and network fees; set when refused for money.
+  neededUsd      String?
 
   @@index([businessId])
 }

@@ -232,7 +232,7 @@ export async function updatePayeeDetails(
         data: {
           amountUsd: input.recurring.amountUsd,
           payeeName: input.name.trim(),
-          quote: null,
+          quote: null, neededUsd: null,
           quoteError: null,
           retryAt: null,
           // New request bodies get new idempotency keys (nothing was sent under the old ones).
@@ -258,7 +258,7 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
     // Their payments not sent yet go to the new address.
     await db.planItem.updateMany({
       where: { payeeId: id, placement: "in", payStatus: { in: ["planned", "waiting"] } },
-      data: { payout: JSON.stringify(clean), quote: null, quoteError: null },
+      data: { payout: JSON.stringify(clean), quote: null, neededUsd: null, quoteError: null },
     });
     // A payment that failed is tried again at the new address: changing where they're paid is the owner's fix.
     // New request bodies get new idempotency keys (nothing went out under the old ones).
@@ -266,7 +266,7 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
     if (failed.length) {
       await db.planItem.updateMany({
         where: { id: { in: failed.map((f) => f.id) } },
-        data: { payout: JSON.stringify(clean), payStatus: "planned", payReason: null, payCode: null, retryAt: null, attempts: { increment: 1 }, quote: null, quoteError: null },
+        data: { payout: JSON.stringify(clean), payStatus: "planned", payReason: null, payCode: null, retryAt: null, attempts: { increment: 1 }, quote: null, neededUsd: null, quoteError: null },
       });
       await db.plan.updateMany({ where: { id: { in: failed.map((f) => f.planId) }, status: "done" }, data: { status: "approved" } });
     }
@@ -306,7 +306,7 @@ export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId
       attempts: { increment: 1 },
       ...(amountUsd !== undefined ? { amountUsd: amountUsd.toString() } : {}),
       ...(payee ? { payout: JSON.stringify(payee.payout), payeeName: payee.name } : {}),
-      quote: null,
+      quote: null, neededUsd: null,
       quoteError: null,
     },
   });
@@ -394,7 +394,7 @@ async function recomputeFee(db: PrismaClient, planId: string) {
   const pct = (business.rules.fee.bps / 100).toFixed(2).replace(/\.?0+$/, "");
   const forWhat = `Bursr fee (${pct}% of ${formatUsd(base)})`;
   if (amount < MIN_FEE_USD) await db.planItem.update({ where: { id: fee.id }, data: { placement: "removed", reason: "Nothing left to charge a fee on." } });
-  else await db.planItem.update({ where: { id: fee.id }, data: { amountUsd: amount.toString(), forWhat, quote: null } });
+  else await db.planItem.update({ where: { id: fee.id }, data: { amountUsd: amount.toString(), forWhat, quote: null, neededUsd: null } });
 }
 
 /** One tap for the whole plan. Items that need their own tap must have it first. */

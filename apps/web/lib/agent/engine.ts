@@ -226,11 +226,13 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     },
     orderBy: payOrder,
   });
+  // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
+  // `left` is always the wallet's real balance: step 2's (nothing between there and here spends; plan
+  // building only asks for prices), then read again after every payment, so exchange fees are counted.
+  let left = held;
+  // A balance read that fails mid-run doesn't stop the run: null, and the caller keeps what it knew.
+  const tryBalanceUsd = () => balanceUsd().catch(() => null);
   try {
-    // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
-    // `left` is always the wallet's real balance: step 2's (nothing between there and here spends; plan
-    // building only asks for prices), then read again after every payment, so exchange fees are counted.
-    let left = held;
     // Refused for money inside payItem in this run: they wait for a top-up, never a retry on the next check.
     const refusedThisRun = new Set<string>();
     for (const row of ready) {
@@ -278,29 +280,34 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
         }
       }
       // What the wallet really holds now, whatever happened (sent, refused, or still under way).
-      left = await balanceUsd();
+      left = (await tryBalanceUsd()) ?? left;
     }
 
     // Everyone waiting for money, from the database (this run's holds and earlier ones): ask for what they still need.
     const waitingForMoney = await db.planItem.findMany({ where: { placement: "in", payStatus: "waiting", payCode: "funds", plan: { status: "approved" } }, orderBy: payOrder });
-    if (waitingForMoney.length) {
-      const balanceNow = await balanceUsd();
-      const owed = waitingForMoney.reduce((a, i) => a + BigInt(i.amountUsd), 0n);
-      const crossChain = waitingForMoney.filter((i) => {
+    const balanceNow = waitingForMoney.length ? await tryBalanceUsd() : null;
+    if (waitingForMoney.length && balanceNow !== null) {
+      // What each still needs: what its last try was refused for (exchange and network fees included), else its
+      // amount plus a margin for those fees (2%, at least $1 per cross-chain payment). Less what the wallet holds,
+      // rounded up to the cent: enough to pay them all, not wildly more.
+      const DOLLAR = 10n ** BigInt(USD_DECIMALS);
+      const CENT = DOLLAR / 100n;
+      const sum = (xs: bigint[]) => xs.reduce((a, x) => a + x, 0n);
+      const priced = waitingForMoney.filter((i) => i.neededUsd !== null);
+      const unpriced = waitingForMoney.filter((i) => i.neededUsd === null);
+      const unpricedOwed = sum(unpriced.map((i) => BigInt(i.amountUsd)));
+      const crossChain = unpriced.filter((i) => {
         const token = PayoutSchema.nullable().parse(JSON.parse(i.payout))?.token;
         return token !== undefined && token.assetId !== treasury.assetId;
       }).length;
-      // Enough to pay them, not wildly more: what they're owed plus exchange fees (2%, at least $1 per cross-chain
-      // payment), less what the wallet already holds, rounded up to the cent.
-      const DOLLAR = 10n ** BigInt(USD_DECIMALS);
-      const CENT = DOLLAR / 100n;
-      const twoPercent = (owed * 2n) / 100n;
+      const twoPercent = (unpricedOwed * 2n) / 100n;
       const perPayment = DOLLAR * BigInt(crossChain);
-      const shortBy = owed + (twoPercent > perPayment ? twoPercent : perPayment) - balanceNow;
+      const margin = twoPercent > perPayment ? twoPercent : perPayment;
+      const shortBy = sum(priced.map((i) => BigInt(i.neededUsd!))) + unpricedOwed + margin - balanceNow;
       if (shortBy <= 0n) {
         // The wallet already covers them (money arrived during this run): try them on the next check. Not the ones
-        // refused for money in this run: their exchange costs more than the margin, so trying again each minute
-        // would only be refused again. They keep their 30-minute retry, and a top-up wakes them (step 2).
+        // refused for money in this run: trying again each minute would only be refused again. They keep their
+        // 30-minute retry, and a top-up wakes them (step 2).
         const retry = waitingForMoney.filter((i) => !refusedThisRun.has(i.id)).map((i) => i.id);
         if (retry.length) await db.planItem.updateMany({ where: { id: { in: retry } }, data: { retryAt: now } });
       } else {
@@ -313,10 +320,15 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   } finally {
     // The closing balance, after this run's payments: the next run's step 2 compares against it, so a top-up
     // made after this run wakes the payments waiting for money, and payments made here never look like money in.
-    try {
-      await rememberBalance(await balanceUsd());
-    } catch {
-      // Unreadable now: step 2's figure stays (at least the real balance, so no false "received").
+    // Unreadable now: step 2's figure stays (at least the real balance, so no false "received").
+    const closing = await tryBalanceUsd();
+    if (closing !== null) {
+      await rememberBalance(closing).catch(() => undefined);
+      // Money that landed during the run (above the balance after the last payment) is never "received" by the
+      // next run's step 2, so wake the payments waiting for money here.
+      if (closing > left) {
+        await db.planItem.updateMany({ where: { placement: "in", payStatus: "waiting", payCode: "funds" }, data: { retryAt: now } }).catch(() => undefined);
+      }
     }
   }
 

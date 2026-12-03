@@ -204,8 +204,8 @@ describe("the agent on autopilot", () => {
     expect((await agentLog()).some((e) => e.message.startsWith("Started paying Tunde Okafor (server)"))).toBe(true); // refused inside payItem
     expect(Math.abs(tunde.retryAt!.getTime() - (at.getTime() + 30 * 60_000))).toBeLessThan(60_000);
     const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1)!;
-    // $110 owed + max(2% = $2.20, $1 for one cross-chain payment) - the $110.50 the wallet holds = $1.70.
-    expect(asked).toMatch(/Add \$1\.70 to pay Tunde Okafor \(server\)\. /);
+    // What his refused try really needed ($111.10 with the exchange), less the $110.50 the wallet holds.
+    expect(asked).toMatch(/Add \$0\.60 to pay Tunde Okafor \(server\)\. /);
   });
 
   it("a top-up after a refusal wakes the held payment on the next run", async () => {
@@ -216,8 +216,8 @@ describe("the agent on autopilot", () => {
     await setBalanceUsd(t.db, 453_900_000n);
     const at = new Date(friday.getTime() + 3 * 60_000);
     await runAgent(t.db, { now: at, quote: fakeQuote });
-    // The owner adds the $1.70 asked for, on top of the $110.50 left after the run.
-    await setBalanceUsd(t.db, 110_500_000n + 1_700_000n);
+    // The owner adds exactly the $0.60 asked for, on top of the $110.50 left after the run.
+    await setBalanceUsd(t.db, 110_500_000n + 600_000n);
     const r = await runAgent(t.db, { now: new Date(at.getTime() + 60_000), quote: fakeQuote });
     expect(r.sent).toBe(1);
     expect(await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } })).toMatchObject({ payStatus: "sent" });
@@ -225,11 +225,11 @@ describe("the agent on autopilot", () => {
     // Only real money in: the setup top-up and the owner's $1.70. The run's own payments never count as money in.
     expect(said.filter((m) => m.startsWith("Your Bursr wallet received"))).toEqual([
       "Your Bursr wallet received $453.90. It now holds $453.90.",
-      "Your Bursr wallet received $1.70. It now holds $112.20.",
+      "Your Bursr wallet received $0.60. It now holds $111.10.",
     ]);
   });
 
-  it("a payment refused for money in a run, though the wallet covers it plus the margin, waits for a top-up instead of retrying every minute", async () => {
+  it("a payment whose exchange costs more than the margin waits for a top-up (no retry every minute), and is asked for at its real cost", async () => {
     // An exchange that costs 5%, more than the 2% (or $1) margin the 'add money' figure allows for.
     const costlyQuote: typeof quotePayout = async (_treasury, payout, amountUsd) => {
       const out = amountOutFor(amountUsd, payout.token);
@@ -249,6 +249,14 @@ describe("the agent on autopilot", () => {
     expect(Math.abs(tunde.retryAt!.getTime() - (at.getTime() + 30 * 60_000))).toBeLessThan(60_000);
     const again = await runAgent(t.db, { now: new Date(at.getTime() + 60_000), quote: costlyQuote });
     expect(again.attempted).toBe(0);
+    // The figure comes from what his try really needed ($115.50), not his $110 plus the margin: always enough.
+    const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1);
+    expect(asked).toMatch(/Add \$2\.50 to pay Tunde Okafor \(server\)\. /);
+    // Adding exactly that gets him paid on the next run.
+    await setBalanceUsd(t.db, 113_000_000n + 2_500_000n);
+    const paid = await runAgent(t.db, { now: new Date(at.getTime() + 2 * 60_000), quote: costlyQuote });
+    expect(paid.sent).toBe(1);
+    expect(await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } })).toMatchObject({ payStatus: "sent" });
   });
 
   it("the Wallet page's figure covers everything due by the coming payday; the agent's 2-day check covers the next 2 days", async () => {

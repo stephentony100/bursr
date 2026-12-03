@@ -87,6 +87,10 @@ export async function payItem(
   // Keys change only after a try that certainly sent nothing, so an unclear result is always replayed, never repeated.
   const key = (step: string) => (attempts === 0 ? `${item.id}:${step}` : `${item.id}:${step}:${attempts}`);
 
+  // What the current step needs from the Bursr wallet (USD, 6 decimals), kept when it is refused for money so the
+  // agent's "add money" figure is the real cost. Null when the step spends another currency (an exchange already ran).
+  let needed: bigint | null = null;
+
   const stop = async (p: Problem) => {
     const definite = p.kind !== "transient" || p.definite;
     const nextAttempts = definite ? attempts + 1 : attempts;
@@ -105,7 +109,7 @@ export async function payItem(
     const message = giveUp && p.kind === "transient" ? `I tried ${nextAttempts} times and it still didn't go through. ${p.message}` : p.message;
     await db.planItem.update({
       where: { id: item.id },
-      data: { payStatus: status, payReason: message, payCode: p.kind, attempts: nextAttempts, retryAt: giveUp ? null : retryAt },
+      data: { payStatus: status, payReason: message, payCode: p.kind, attempts: nextAttempts, retryAt: giveUp ? null : retryAt, neededUsd: p.kind === "funds" && needed !== null ? needed.toString() : null },
     });
     await db.auditEvent.create({
       data: {
@@ -200,6 +204,7 @@ export async function payItem(
     if (q?.ok && !alreadyHeld) {
       // Different token: swap inside the account first, sized by the fresh quote (amount owed + network fee).
       amountSent = BigInt(q.quote.amountIn);
+      needed = rescale(amountSent, treasury.decimals, USD_DECIMALS);
       await step("payment_exchanging", `Exchanging ${formatUsd(rescale(amountSent, treasury.decimals, USD_DECIMALS))} of ${treasury.symbol} on ${chainName(treasury.chain)} into ${token.symbol} on ${chainName(token.chain)} for ${item.payeeName}…`);
       const swap = await account.execute({ kind: "swap", asset: treasury.assetId, amount: amountSent, destinationAsset: token.assetId }, key("swap"));
       if (swap.status === "refused") return stop(problemFromRefusal(swap, status?.weekResetsAt ?? null));
@@ -224,6 +229,7 @@ export async function payItem(
       const held = (await account.status()).balances[token.assetId] ?? gross;
       if (held < gross && held >= amountOut) withdrawAmount = held;
     }
+    needed = token.assetId === treasury.assetId ? rescale(withdrawAmount, token.decimals, USD_DECIMALS) : null;
     const withdraw = await account.execute(
       { kind: "withdraw", asset: token.assetId, amount: withdrawAmount, chain: token.chain, recipient: planned.address, memo: planned.memo },
       key("withdraw"),
@@ -238,6 +244,7 @@ export async function payItem(
         payReason: null,
         payCode: null,
         retryAt: null,
+        neededUsd: null,
         sentAt: now,
         amountSent: amountSent.toString(),
         amountReceived: amountOut.toString(),
