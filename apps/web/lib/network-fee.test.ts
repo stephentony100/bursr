@@ -36,7 +36,7 @@ describe("network fees", () => {
     expect(item.amountReceived).toBe("100000");
     expect(item.networkFee).toBe(FEE.toString());
     expect(item.amountSent).toBe((100_000n + FEE).toString());
-    const sending = await t.db.auditEvent.findFirst({ where: { kind: "payment_sent" } });
+    const sending = await t.db.auditEvent.findFirst({ where: { kind: "payment_sent", message: { contains: "Kola" } } });
     expect(sending?.message).toContain("$0.10");
   });
 

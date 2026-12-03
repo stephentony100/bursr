@@ -36,10 +36,6 @@ async function setBalanceUsd(db: typeof t.db, usd: bigint) {
   const sims = JSON.parse(acc.simBalances) as Record<string, string>;
   await db.agentAccount.update({ where: { id: acc.id }, data: { simBalances: JSON.stringify({ ...sims, [tr.assetId]: units.toString() }) } });
 }
-async function smallestWageUsd(): Promise<bigint> {
-  const xs = await t.db.planItem.findMany({ where: { kind: "wages", placement: "in" } });
-  return xs.map((x) => BigInt(x.amountUsd)).sort((a, b) => (a < b ? -1 : 1))[0];
-}
 
 beforeEach(async () => {
   await t.reset();
@@ -119,7 +115,7 @@ describe("the agent on autopilot", () => {
     await runAgent(t.db, { now: wednesday, quote: fakeQuote });
     const warn = (await agentLog()).find((e) => e.kind === "needs_money");
     // The missed Friday is due now: the warning speaks of today, never of a date already past.
-    expect(warn?.message).toMatch(/^Today's pay needs \$\d.* holds \$1\.00\. Please add/);
+    expect(warn?.message).toMatch(/^Payments due by Fri 13 Nov need \$\d.* holds \$1\.00\. Please add \$/);
     expect(warn?.message).not.toMatch(/6 Nov/);
 
     await addPracticeMoney(t.db, "500");
@@ -149,6 +145,9 @@ describe("the agent on autopilot", () => {
     const after = await runAgent(t.db, { now: new Date("2026-11-13T07:05:00Z"), quote: fakeQuote }); // 08:05
     expect(await t.db.planItem.count({ where: { dueOn: "2026-11-13", kind: "wages" } })).toBeGreaterThan(0);
     expect(before.ran && after.ran).toBe(true);
+    // And something due today actually went out after 08:00.
+    expect(after.sent).toBeGreaterThan(0);
+    expect(await t.db.planItem.count({ where: { dueOn: "2026-11-13", kind: "wages", payStatus: "sent" } })).toBeGreaterThan(0);
   });
 
   it("short on payday: pays whoever fits in full, longest-due first, holds the rest and says how much to add", async () => {
@@ -169,12 +168,14 @@ describe("the agent on autopilot", () => {
     expect(amakas).toHaveLength(2);
     expect(amakas.every((i) => i.payStatus === "waiting" && i.payCode === "funds")).toBe(true);
     const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1)!;
-    // $240 owed + 2% for exchange fees, less the $2.80 left after Bisi's $222.20 exchange.
+    // $240 owed + max(2% = $4.80, $1 x 2 cross-chain payments), less the $2.80 left after Bisi's $222.20 exchange.
     expect(asked).toMatch(/Add \$242\.00 to pay Amaka Eze \(cashier\)\. /);
     expect(asked.match(/Amaka/g)).toHaveLength(1);
   });
 
-  it("a payment whose exchange already ran is tried again, not held for money", async () => {
+  // The simulated account can't model `alreadyHeld` (an exchange that already ran: pay.ts only checks it on the
+  // agent-api backend), so this proves the engine's side of it: a row already under way skips the balance pre-check.
+  it("a payment already under way (a transient wait) skips the balance pre-check and goes to payItem", async () => {
     const friday = new Date("2026-11-13T07:05:00Z");
     await setBalanceUsd(t.db, 0n);
     await runAgent(t.db, { now: friday, quote: fakeQuote });
@@ -188,20 +189,44 @@ describe("the agent on autopilot", () => {
     expect((await t.db.planItem.findUniqueOrThrow({ where: { id: tunde.id } })).attempts).toBe(2); // payItem ran
   });
 
-  it("a payment the wallet can't cover once fees are added waits for money, is named in 'add money', and isn't retried every 2 minutes", async () => {
+  it("a payment the wallet can't cover once fees are added waits for money, the 'add money' figure is the real shortfall, and isn't retried every 2 minutes", async () => {
     const friday = new Date("2026-11-13T07:05:00Z");
     await setBalanceUsd(t.db, 0n);
     await runAgent(t.db, { now: friday, quote: fakeQuote });
     await t.db.planItem.updateMany({ where: { kind: { not: "wages" } }, data: { payStatus: "sent" } });
-    // Wages are $450 at face value but $454.50 once exchanged: $452 passes the face-value check for all three.
-    await setBalanceUsd(t.db, 452_000_000n);
+    // Wages: Amaka $120, Bisi $220, Tunde $110 at face value, plus 1% each once exchanged.
+    // $453.90: Amaka and Bisi cost $343.40, leaving $110.50 — enough for Tunde's $110 at face value, not his $111.10 exchange.
+    await setBalanceUsd(t.db, 453_900_000n);
     const at = new Date(friday.getTime() + 3 * 60_000);
     await runAgent(t.db, { now: at, quote: fakeQuote });
     const tunde = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } }); // last by name
     expect(tunde).toMatchObject({ payStatus: "waiting", payCode: "funds" });
+    expect((await agentLog()).some((e) => e.message.startsWith("Started paying Tunde Okafor (server)"))).toBe(true); // refused inside payItem
     expect(Math.abs(tunde.retryAt!.getTime() - (at.getTime() + 30 * 60_000))).toBeLessThan(60_000);
     const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1)!;
-    expect(asked).toMatch(/Add \$[\d,.]+ to pay Tunde Okafor \(server\)\. /);
+    // $110 owed + max(2% = $2.20, $1 for one cross-chain payment) - the $110.50 the wallet holds = $1.70.
+    expect(asked).toMatch(/Add \$1\.70 to pay Tunde Okafor \(server\)\. /);
+  });
+
+  it("a top-up after a refusal wakes the held payment on the next run", async () => {
+    const friday = new Date("2026-11-13T07:05:00Z");
+    await setBalanceUsd(t.db, 0n);
+    await runAgent(t.db, { now: friday, quote: fakeQuote });
+    await t.db.planItem.updateMany({ where: { kind: { not: "wages" } }, data: { payStatus: "sent" } });
+    await setBalanceUsd(t.db, 453_900_000n);
+    const at = new Date(friday.getTime() + 3 * 60_000);
+    await runAgent(t.db, { now: at, quote: fakeQuote });
+    // The owner adds the $1.70 asked for, on top of the $110.50 left after the run.
+    await setBalanceUsd(t.db, 110_500_000n + 1_700_000n);
+    const r = await runAgent(t.db, { now: new Date(at.getTime() + 60_000), quote: fakeQuote });
+    expect(r.sent).toBe(1);
+    expect(await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } })).toMatchObject({ payStatus: "sent" });
+    const said = (await agentLog()).map((e) => e.message);
+    // Only real money in: the setup top-up and the owner's $1.70. The run's own payments never count as money in.
+    expect(said.filter((m) => m.startsWith("Your Bursr wallet received"))).toEqual([
+      "Your Bursr wallet received $453.90. It now holds $453.90.",
+      "Your Bursr wallet received $1.70. It now holds $112.20.",
+    ]);
   });
 
   it("the Wallet page's figure covers everything due by the coming payday; the agent's 2-day check covers the next 2 days", async () => {

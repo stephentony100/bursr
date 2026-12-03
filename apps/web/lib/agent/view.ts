@@ -170,10 +170,12 @@ export function nextPayday(now: Date, timeZone: string, paydayWeekday: number): 
 }
 
 
-/** Due, not sent yet: waiting for money, or for the owner's OK (USD, 6 decimals). */
-async function heldUsd(db: PrismaClient): Promise<bigint> {
-  const held = await db.planItem.findMany({ where: { placement: "in", payStatus: { in: ["planned", "waiting"] }, plan: { status: "approved" } }, select: { amountUsd: true } });
-  return held.reduce((a, i) => a + BigInt(i.amountUsd), 0n);
+/** Due, not sent yet: waiting for money, or for the owner's OK (USD, 6 decimals), and the latest of their due dates. */
+async function heldUsd(db: PrismaClient): Promise<{ usd: bigint; lastDue: string | null }> {
+  const held = await db.planItem.findMany({ where: { placement: "in", payStatus: { in: ["planned", "waiting"] }, plan: { status: "approved" } }, select: { amountUsd: true, dueOn: true } });
+  const usd = held.reduce((a, i) => a + BigInt(i.amountUsd), 0n);
+  const lastDue = held.reduce<string | null>((a, i) => (i.dueOn && (a === null || i.dueOn > a) ? i.dueOn : a), null);
+  return { usd, lastDue };
 }
 
 /** What the coming weekly payday needs against what the Bursr wallet holds (USD, 6 decimals). The Wallet page shows this. */
@@ -183,13 +185,14 @@ export async function paydayNeed(db: PrismaClient, balanceUsd: bigint, now = new
   const payday = nextPayday(now, business.rules.timeZone, business.rules.paydayWeekday);
   const upcoming = (await comingUp(db, now)).filter((u) => u.dueOn <= payday).reduce((a, u) => a + u.amountUsd, 0n);
   // Plus what the agent is already holding.
-  const due = upcoming + (await heldUsd(db));
+  const due = upcoming + (await heldUsd(db)).usd;
   return { payday, due, short: due > balanceUsd ? due - balanceUsd : 0n };
 }
 
 /**
  * What the next 2 days need against what the Bursr wallet holds (USD, 6 decimals), for the agent's warning.
- * `payday` is the first of those days, never earlier than today (a missed day is due today). Null when nothing is due or held.
+ * `payday` is the first of those days and `lastDue` the last, never earlier than today (a missed day is due today).
+ * Null when nothing is due or held.
  */
 export async function soonNeed(db: PrismaClient, balanceUsd: bigint, now = new Date()) {
   const business = await getBusiness(db);
@@ -197,9 +200,10 @@ export async function soonNeed(db: PrismaClient, balanceUsd: bigint, now = new D
   const today = localDay(now, business.rules.timeZone);
   const soon = await comingUp(db, now, 2);
   const held = await heldUsd(db);
-  if (soon.length === 0 && held === 0n) return null;
-  const first = soon[0]?.dueOn ?? today;
-  const payday = first < today ? today : first;
-  const due = soon.reduce((a, u) => a + u.amountUsd, 0n) + held;
-  return { payday, due, short: due > balanceUsd ? due - balanceUsd : 0n };
+  if (soon.length === 0 && held.usd === 0n) return null;
+  const notPast = (d: string) => (d < today ? today : d);
+  const payday = notPast(soon[0]?.dueOn ?? today);
+  const last = [soon.at(-1)?.dueOn, held.lastDue].filter((d): d is string => !!d).sort().at(-1) ?? today;
+  const due = soon.reduce((a, u) => a + u.amountUsd, 0n) + held.usd;
+  return { payday, lastDue: notPast(last), due, short: due > balanceUsd ? due - balanceUsd : 0n };
 }

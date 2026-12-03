@@ -140,7 +140,10 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
 
   // 2. Money: say when a top-up arrives, and warn before payday if the wallet is short.
   const treasury = rules.treasury;
-  const held = rescale((await account.status()).balances[treasury.assetId] ?? 0n, treasury.decimals, USD_DECIMALS);
+  const balanceUsd = async () => rescale((await account.status()).balances[treasury.assetId] ?? 0n, treasury.decimals, USD_DECIMALS);
+  const held = await balanceUsd();
+  // The last balance seen: the previous run's closing balance (after its payments), so only money that
+  // arrived since counts as received, and any top-up wakes the payments waiting for money.
   const last = await db.setting.findUnique({ where: { key: "agent_last_balance" } });
   if (last && held > BigInt(last.value)) {
     await say(db, "money_in", `Your Bursr wallet received ${formatUsd(held - BigInt(last.value))}. It now holds ${formatUsd(held)}.`);
@@ -149,19 +152,20 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     const woke = await db.planItem.updateMany({ where: { payStatus: "waiting", payCode: { in: ["funds", "transient"] } }, data: { retryAt: now } });
     if (woke.count) await say(db, "agent_run", `Trying the ${woke.count} payment${woke.count === 1 ? "" : "s"} that ${woke.count === 1 ? "was" : "were"} waiting for money now.`);
   }
-  await db.setting.upsert({ where: { key: "agent_last_balance" }, update: { value: held.toString() }, create: { key: "agent_last_balance", value: held.toString() } });
+  const rememberBalance = (usd: bigint) =>
+    db.setting.upsert({ where: { key: "agent_last_balance" }, update: { value: usd.toString() }, create: { key: "agent_last_balance", value: usd.toString() } });
+  await rememberBalance(held);
   // What the next 2 days need (a missed day counts as due today).
   const need = await soonNeed(db, held, now);
   const today = localDay(now, rules.timeZone);
   // Money just moved into the private balance shows on the next check: no "add money" warning in this run.
   if (!shieldedNow && need && need.short > 0n && daysUntil(today, need.payday) <= 2) {
-    const when = need.payday === today ? "Today's pay" : `Payday (${dayWords(need.payday)})`;
     await sayOnce(
       db,
       `short:${need.payday}`,
       20 * HOUR,
       "needs_money",
-      `${when} needs ${formatUsd(need.due)} and your Bursr wallet holds ${formatUsd(held)}. Please add ${formatUsd(need.short)} so nobody waits.`,
+      `Payments due by ${dayWords(need.lastDue)} need ${formatUsd(need.due)} and your Bursr wallet holds ${formatUsd(held)}. Please add ${formatUsd(need.short)} so nobody waits.`,
     );
   }
 
@@ -211,6 +215,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   }
 
   // 5. Pay what is approved and due for a try: new ones, and waiting ones whose retry time has come.
+  // Longest-due first, then in People-list order (by name).
+  const payOrder = [{ dueOn: "asc" as const }, { payeeName: "asc" as const }, { id: "asc" as const }];
   const ready = await db.planItem.findMany({
     where: {
       placement: "in",
@@ -218,82 +224,92 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       payStatus: { in: ["planned", "waiting"] },
       OR: [{ retryAt: null }, { retryAt: { lte: now } }],
     },
-    // Longest-due first, then in People-list order (by name).
-    orderBy: [{ dueOn: "asc" }, { payeeName: "asc" }, { id: "asc" }],
+    orderBy: payOrder,
   });
-  // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
-  // Nothing between step 2 and here spends (plan building only asks for prices), so step 2's balance still holds.
-  let left = held;
-  const heldForMoney: { name: string; amount: bigint }[] = [];
-  for (const row of ready) {
-    // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
-    if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
-      report.needsOwner++;
-      continue;
-    }
-    if (row.needsOwnTap && !row.ownTapAt) {
-      report.needsOwner++;
-      continue;
-    }
-    // Live: someone the owner's wallet hasn't confirmed yet can't be paid; wait for that rather than be refused.
-    if (isLiveBackend(account.backend) && row.payeeId) {
-      const payee = await db.payee.findFirst({ where: { id: row.payeeId }, select: { trustedAt: true } });
-      if (payee && !payee.trustedAt) {
+  try {
+    // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
+    // `left` is always the wallet's real balance: step 2's (nothing between there and here spends; plan
+    // building only asks for prices), then read again after every payment, so exchange fees are counted.
+    let left = held;
+    for (const row of ready) {
+      // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
+      if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
         report.needsOwner++;
         continue;
       }
-    }
-    const amount = BigInt(row.amountUsd);
-    // Only payments not tried yet (or last refused for money) need the wallet's money now. One already under
-    // way (e.g. its exchange ran) may send what it already holds: payItem decides, and handles a shortfall itself.
-    const fresh = row.payStatus === "planned" || row.payCode === "funds";
-    if (fresh) {
-      if (amount > left) {
-        heldForMoney.push({ name: row.payeeName, amount });
+      if (row.needsOwnTap && !row.ownTapAt) {
+        report.needsOwner++;
+        continue;
+      }
+      // Live: someone the owner's wallet hasn't confirmed yet can't be paid; wait for that rather than be refused.
+      if (isLiveBackend(account.backend) && row.payeeId) {
+        const payee = await db.payee.findFirst({ where: { id: row.payeeId }, select: { trustedAt: true } });
+        if (payee && !payee.trustedAt) {
+          report.needsOwner++;
+          continue;
+        }
+      }
+      // Only payments not tried yet (or last refused for money) need the wallet's money now. One already under
+      // way (e.g. its exchange ran) may send what it already holds: payItem decides, and handles a shortfall itself.
+      const fresh = row.payStatus === "planned" || row.payCode === "funds";
+      if (fresh && BigInt(row.amountUsd) > left) {
         await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
         continue;
       }
-      left -= amount;
+      const plan = await getPlan(db, row.planId);
+      const item = plan?.items.find((i) => i.id === row.id);
+      if (!item) continue;
+      report.attempted++;
+      const where = item.payout ? ` in ${item.payout.token.symbol} on ${chainName(item.payout.token.chain)}` : "";
+      await say(db, "payment_started", `${row.attempts > 0 ? "Started again: paying" : "Started paying"} ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat})${where}…`, { itemId: item.id });
+      const status = await payItem(db, account, item, quote, now);
+      if (status === "sent") report.sent++;
+      else if (status === "waiting") report.waiting++;
+      else if (status === "failed") report.failed++;
+      if (status === "waiting") {
+        // Refused for money (the exchange costs a little more than the face amount): it waits for money;
+        // new money wakes it at once (step 2), so no retry every 2 minutes.
+        const after = await db.planItem.findUnique({ where: { id: row.id }, select: { payCode: true } });
+        if (after?.payCode === "funds") await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 30 * 60_000) } });
+      }
+      // What the wallet really holds now, whatever happened (sent, refused, or still under way).
+      left = await balanceUsd();
     }
-    const plan = await getPlan(db, row.planId);
-    const item = plan?.items.find((i) => i.id === row.id);
-    if (!item) continue;
-    report.attempted++;
-    const where = item.payout ? ` in ${item.payout.token.symbol} on ${chainName(item.payout.token.chain)}` : "";
-    await say(db, "payment_started", `${row.attempts > 0 ? "Started again: paying" : "Started paying"} ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat})${where}…`, { itemId: item.id });
-    const status = await payItem(db, account, item, quote, now);
-    if (status === "sent") report.sent++;
-    else if (status === "waiting") report.waiting++;
-    else if (status === "failed") report.failed++;
-    if (status === "waiting") {
-      // Refused for money (the exchange costs a little more than the face amount): the wallet can't cover
-      // more this run. It waits for money; new money wakes it at once (step 2), so no retry every 2 minutes.
-      const after = await db.planItem.findUnique({ where: { id: row.id }, select: { payCode: true } });
-      if (after?.payCode === "funds") {
-        heldForMoney.push({ name: row.payeeName, amount });
-        left = 0n;
-        await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 30 * 60_000) } });
+
+    // Everyone waiting for money, from the database (this run's holds and earlier ones): ask for what they still need.
+    const waitingForMoney = await db.planItem.findMany({ where: { placement: "in", payStatus: "waiting", payCode: "funds", plan: { status: "approved" } }, orderBy: payOrder });
+    if (waitingForMoney.length) {
+      const balanceNow = await balanceUsd();
+      const owed = waitingForMoney.reduce((a, i) => a + BigInt(i.amountUsd), 0n);
+      const crossChain = waitingForMoney.filter((i) => {
+        const token = PayoutSchema.nullable().parse(JSON.parse(i.payout))?.token;
+        return token !== undefined && token.assetId !== treasury.assetId;
+      }).length;
+      // Enough to pay them, not wildly more: what they're owed plus exchange fees (2%, at least $1 per cross-chain
+      // payment), less what the wallet already holds, rounded up to the cent.
+      const DOLLAR = 10n ** BigInt(USD_DECIMALS);
+      const CENT = DOLLAR / 100n;
+      const twoPercent = (owed * 2n) / 100n;
+      const perPayment = DOLLAR * BigInt(crossChain);
+      const shortBy = owed + (twoPercent > perPayment ? twoPercent : perPayment) - balanceNow;
+      if (shortBy <= 0n) {
+        // The wallet already covers them (money arrived during this run): try them on the next check.
+        await db.planItem.updateMany({ where: { id: { in: waitingForMoney.map((i) => i.id) } }, data: { retryAt: now } });
+      } else {
+        const toAdd = ((shortBy + CENT - 1n) / CENT) * CENT;
+        const names = [...new Set(waitingForMoney.map((i) => i.payeeName))].join(", ");
+        await sayOnce(db, `held:${today}:${toAdd}`, 20 * HOUR, "needs_money",
+          `Your Bursr wallet is short, so I paid who I could. Add ${formatUsd(toAdd)} to pay ${names}. I'll pay them as soon as it arrives.`);
       }
     }
-  }
-
-  if (heldForMoney.length) {
-    const owed = heldForMoney.reduce((a, h) => a + h.amount, 0n);
-    const names = [...new Set(heldForMoney.map((h) => h.name))].join(", ");
-    // What is really left: payments sent this run also paid exchange fees that `left` doesn't count.
-    let avail = left;
+  } finally {
+    // The closing balance, after this run's payments: the next run's step 2 compares against it, so a top-up
+    // made after this run wakes the payments waiting for money, and payments made here never look like money in.
     try {
-      const balanceNow = rescale((await account.status()).balances[treasury.assetId] ?? 0n, treasury.decimals, USD_DECIMALS);
-      if (balanceNow < avail) avail = balanceNow;
+      await rememberBalance(await balanceUsd());
     } catch {
-      // Keep the estimate.
+      // Unreadable now: step 2's figure stays (at least the real balance, so no false "received").
     }
-    // Enough to pay them: what they're owed plus 2% for cross-chain fees, rounded up to the cent; never $0.
-    const CENT = 10_000n;
-    let toAdd = (owed * 102n) / 100n - avail;
-    toAdd = toAdd <= 0n ? CENT : ((toAdd + CENT - 1n) / CENT) * CENT;
-    await sayOnce(db, `held:${today}:${toAdd}`, 20 * HOUR, "needs_money",
-      `Your Bursr wallet is short, so I paid who I could. Add ${formatUsd(toAdd)} to pay ${names}. I'll pay them as soon as it arrives.`);
   }
 
   await closeFinishedPlans(db);
