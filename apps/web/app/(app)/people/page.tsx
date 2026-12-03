@@ -70,7 +70,7 @@ export default async function PayeesPage({ searchParams }: { searchParams: Promi
                 <p className="truncate font-semibold">{p.name}</p>
                 <p className="truncate text-xs text-muted">
                   {{ supplier: "Supplier", staff: "Staff", software: "Subscription" }[p.category]}
-                  {p.recurring ? ` · ${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, business.rules)}` : " · Paid by invoice"}
+                  {p.recurring ? ` · ${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, business.rules)}` : p.oneTime ? " · Paid when you ask" : " · Paid by invoice"}
                 </p>
               </div>
               <div className="hidden min-w-0 text-right sm:block">

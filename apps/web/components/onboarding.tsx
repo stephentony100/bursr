@@ -7,6 +7,7 @@ import { createInviteAction, onboardLimitsAction, type InviteResult } from "@/ap
 import { ActionForm } from "@/components/forms";
 import type { PayoutToken, Rules } from "@/lib/domain";
 import { formatUnits, USD_DECIMALS } from "@/lib/money";
+import { WEEKDAYS } from "@/lib/schedule";
 import { chainName } from "@/lib/chains";
 import { signOut } from "./wallet";
 
@@ -207,21 +208,46 @@ export function InviteForm() {
             <option value="software">A subscription or service</option>
           </select>
         </label>
-        <label className="block text-sm font-medium">
-          Regular pay <span className="font-normal text-muted">{group ? "(optional, same for everyone)" : "(optional)"}</span>
-          <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
-            <span className="pl-3 text-muted">$</span>
-            <input name="recurringAmount" inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
-          </span>
-        </label>
-        <label className="block text-sm font-medium">
-          Every
-          <select name="recurringEvery" defaultValue="week" className={input}>
-            <option value="week">Week (on payday)</option>
-            <option value="two_weeks">2 weeks</option>
-            <option value="month">Month (first payday)</option>
-          </select>
-        </label>
+        <fieldset className="grid gap-3 sm:col-span-2 sm:grid-cols-4">
+          <legend className="mb-1 text-sm font-medium">
+            How do you pay them? <span className="font-normal text-muted">{group ? "(optional, same for everyone)" : "(optional)"}</span>
+          </legend>
+          <label className="block text-sm font-medium">
+            Paid
+            <select name="payKind" defaultValue="invoice" className={input}>
+              <option value="week">Every week</option>
+              <option value="month">Every month</option>
+              <option value="once">When I ask (one-time jobs)</option>
+              <option value="invoice">When they send an invoice</option>
+            </select>
+          </label>
+          <label className="block text-sm font-medium">
+            Pay each time
+            <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
+              <span className="pl-3 text-muted">$</span>
+              <input name="payAmount" inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
+            </span>
+          </label>
+          <label className="block text-sm font-medium">
+            Weekly payday
+            <select name="payDayWeek" defaultValue="" className={input}>
+              <option value="">Business payday</option>
+              {WEEKDAYS.map((d, i) => (
+                <option key={d} value={i}>{d}</option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-sm font-medium">
+            Monthly payday
+            <select name="payDayMonth" defaultValue="" className={input}>
+              <option value="">Business payday</option>
+              {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>Day {d}</option>
+              ))}
+              <option value={0}>Last working day</option>
+            </select>
+          </label>
+        </fieldset>
         <div className="sm:col-span-2">
           <button disabled={busy} className="rounded-xl bg-ledger px-4 py-2 text-sm font-semibold text-white hover:bg-indigo disabled:opacity-60">
             {busy ? "Making the link…" : group ? "Make the group link" : "Make their invite link"}

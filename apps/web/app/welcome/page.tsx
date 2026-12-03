@@ -156,7 +156,7 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
           </label>
           <TimeZoneField current={business?.rules.timeZone ?? null} />
           <label className="block text-sm font-medium">
-            Payday <span className="font-normal text-muted">(when weekly pay goes out)</span>
+            Weekly payday <span className="font-normal text-muted">(when weekly pay goes out)</span>
             <select name="payday" defaultValue={business?.rules.paydayWeekday ?? 5} className="mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2">
               {DAYS.map((d, i) => (
                 <option key={d} value={i}>
@@ -164,6 +164,16 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
                 </option>
               ))}
             </select>
+          </label>
+          <label className="block text-sm font-medium">
+            Monthly payday
+            <select name="monthlyPayday" defaultValue={business?.rules.monthlyPayday ?? 0} className="mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2">
+              <option value={0}>Last working day</option>
+              {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                <option key={d} value={d}>Day {d}</option>
+              ))}
+            </select>
+            <span className="mt-1 block font-normal text-muted">If it falls on a weekend, people are paid the Friday before.</span>
           </label>
         </ActionForm>
       );

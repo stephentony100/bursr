@@ -71,7 +71,7 @@ export default async function SetupPage() {
               <Money name="approvalThreshold" label="Ask me first above" hint="Bigger payments wait for your own OK." value={usd(r.approvalThresholdUsd)} />
             </div>
             <label className="mt-5 block text-sm font-medium">
-              Payday
+              Weekly payday
               <select name="payday" defaultValue={r.paydayWeekday} className="mt-1 block rounded-xl border border-line bg-card px-3 py-2">
                 {DAYS.map((d, i) => (
                   <option key={d} value={i}>
@@ -79,6 +79,16 @@ export default async function SetupPage() {
                   </option>
                 ))}
               </select>
+            </label>
+            <label className="mt-5 block text-sm font-medium">
+              Monthly payday
+              <select name="monthlyPayday" defaultValue={r.monthlyPayday ?? 0} className="mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2">
+                <option value={0}>Last working day</option>
+                {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                  <option key={d} value={d}>Day {d}</option>
+                ))}
+              </select>
+              <span className="mt-1 block font-normal text-muted">If it falls on a weekend, people are paid the Friday before.</span>
             </label>
             <fieldset className="mt-5 rounded-xl border border-line bg-paper p-4">
               <legend className="px-1 text-sm font-medium">What the agent does on its own</legend>

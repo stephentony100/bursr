@@ -47,6 +47,7 @@ import { payoutTokens } from "@/lib/tokens";
 import { NAIRA_BANK, nairaAddress } from "@/lib/naira-payee";
 import { rampProvider } from "@/lib/ramp-orders";
 import { friendlyError } from "@/lib/errors";
+import { payKindFrom } from "@/lib/pay-kind";
 import { pendingChanges } from "@/lib/pending-changes";
 import { moveMoneyHome } from "@/lib/move-home";
 import { trustSignedPayees } from "@/lib/trust";
@@ -108,6 +109,7 @@ export async function saveRules(_prev: FormResult, f: FormData): Promise<FormRes
       perPaymentCapUsd: dollars(f, "perPaymentCap", "Largest single payment"),
       approvalThresholdUsd: dollars(f, "approvalThreshold", "Ask me first above"),
       paydayWeekday: Number(text(f, "payday")),
+      monthlyPayday: Math.min(31, Math.max(0, Number(text(f, "monthlyPayday")) || 0)),
       payoutTokens: chosen,
       autopilot: f.get("autopilot") === "on",
       invoiceTiming: text(f, "invoiceTiming") === "asap" ? "asap" : "due",
@@ -160,19 +162,6 @@ async function payoutFrom(f: FormData): Promise<Payout> {
   return { token, address, memo: text(f, "memo") || null };
 }
 
-function recurringFrom(f: FormData) {
-  const amount = text(f, "recurringAmount");
-  if (!amount) return null;
-  const every = text(f, "recurringEvery");
-  const amountUsd = dollars(f, "recurringAmount", "Regular pay");
-  if (every === "two_weeks") return { amountUsd, every: "week" as const };
-  if (every === "month") {
-    const day = text(f, "recurringDay");
-    return day === "" ? { amountUsd, every: "month" as const } : { amountUsd, every: "month" as const, day: Math.min(28, Math.max(0, Number(day) || 0)) };
-  }
-  return { amountUsd, every: "week" as const };
-}
-
 /**
  * Live, after the owner changes who gets paid: people whose address the wallet already
  * confirmed (e.g. the same address as someone else) are confirmed now, not on the agent's
@@ -194,7 +183,7 @@ export async function addPayeeAction(_prev: FormResult, f: FormData): Promise<Fo
       category: PayeeCategory.parse(text(f, "category")),
       payout: await payoutFrom(f),
       prices: parsePrices(text(f, "prices")),
-      recurring: recurringFrom(f),
+      ...payKindFrom((n) => text(f, n)),
     });
     revalidatePath("/", "layout");
     if (await walletMustConfirm()) return { message: `${name} added. Confirm, and then they can be paid.`, confirm: "policy_update" };
@@ -210,7 +199,7 @@ export async function updatePayeeAction(_prev: FormResult, f: FormData): Promise
       name: text(f, "name"),
       category: PayeeCategory.parse(text(f, "category")),
       prices: parsePrices(text(f, "prices")),
-      recurring: recurringFrom(f),
+      ...payKindFrom((n) => text(f, n)),
     });
     return "Saved.";
   });
@@ -583,9 +572,10 @@ export async function onboardBusinessAction(_prev: FormResult, f: FormData): Pro
     const base = starterRules(tokens);
     const networks = WANTED_NETWORKS.map(([sym, chain]) => tokens.find((t) => t.symbol === sym && t.chain === chain)).filter((t): t is NonNullable<typeof t> => Boolean(t));
     const existing = await getBusiness((await appDb()));
+    const monthlyPayday = Math.min(31, Math.max(0, Number(text(f, "monthlyPayday")) || 0));
     const rules = existing
-      ? { ...existing.rules, timeZone, paydayWeekday: Number(text(f, "payday")) }
-      : { ...base, timeZone, paydayWeekday: Number(text(f, "payday")), payoutTokens: networks.length ? networks : base.payoutTokens };
+      ? { ...existing.rules, timeZone, paydayWeekday: Number(text(f, "payday")), monthlyPayday }
+      : { ...base, timeZone, paydayWeekday: Number(text(f, "payday")), monthlyPayday, payoutTokens: networks.length ? networks : base.payoutTokens };
     await setupBusiness((await appDb()), owner, { name: name.slice(0, 80), rules });
   });
 }
@@ -652,7 +642,7 @@ export async function createInviteAction(f: FormData): Promise<InviteResult> {
   try {
     const owner = await requireOwner();
     const category = PayeeCategory.parse(text(f, "category") || "staff");
-    const invite = await createInvite((await appDb()), owner, { name: text(f, "name"), category, recurring: recurringFrom(f), group: f.get("group") === "on" });
+    const invite = await createInvite((await appDb()), owner, { name: text(f, "name"), category, recurring: payKindFrom((n) => text(f, n)).recurring, group: f.get("group") === "on" });
     revalidatePath("/", "layout");
     return { ok: true, link: `${readEnv().NEXT_PUBLIC_APP_URL.replace(/\/$/, "")}/join/${invite.token}`, name: invite.name, group: invite.group };
   } catch (e) {

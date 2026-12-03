@@ -1,5 +1,6 @@
 import type { Payee, PayoutToken } from "@/lib/domain";
 import { formatUnits, USD_DECIMALS } from "@/lib/money";
+import { WEEKDAYS } from "@/lib/schedule";
 import { chainName } from "@/lib/tokens";
 import { NIGERIAN_BANKS, PRACTICE_BANK } from "@/lib/banks";
 import { isNairaPayout, NAIRA_BANK, parseNairaAddress } from "@/lib/naira-payee";
@@ -30,43 +31,47 @@ export function DetailFields({ payee }: { payee?: Payee }) {
         <textarea name="prices" defaultValue={prices} rows={3} placeholder="Tomatoes (crate) = 18.00" className={`${input} num`} />
         <span className="mt-1 block font-normal text-muted">If an invoice charges more than 5% above these, Bursr holds it for you to check.</span>
       </label>
-      <div className="grid grid-cols-2 gap-3 sm:col-span-2 sm:max-w-xl sm:grid-cols-3">
+      <fieldset className="grid gap-3 sm:col-span-2 sm:max-w-2xl sm:grid-cols-4">
+        <legend className="mb-1 text-sm font-medium">How do you pay them?</legend>
         <label className="block text-sm font-medium">
-          Regular pay, like wages <span className="font-normal text-muted">(optional)</span>
+          Paid
+          <select name="payKind" defaultValue={payee?.oneTime ? "once" : payee?.recurring?.every ?? "invoice"} className={input}>
+            <option value="week">Every week</option>
+            <option value="month">Every month</option>
+            <option value="once">When I ask (one-time jobs)</option>
+            <option value="invoice">When they send an invoice</option>
+          </select>
+        </label>
+        <label className="block text-sm font-medium">
+          Pay each time
           <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
             <span className="pl-3 text-muted">$</span>
-            <input
-              name="recurringAmount"
-              defaultValue={payee?.recurring ? formatUnits(BigInt(payee.recurring.amountUsd), USD_DECIMALS) : ""}
-              inputMode="decimal"
-              className="num w-full bg-transparent px-2 py-2 outline-none"
-            />
+            <input name="payAmount" defaultValue={payee?.recurring ? formatUnits(BigInt(payee.recurring.amountUsd), USD_DECIMALS) : ""} inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
           </span>
         </label>
         <label className="block text-sm font-medium">
-          Every
-          <select name="recurringEvery" defaultValue={payee?.recurring?.every ?? "week"} className={input}>
-            <option value="week">Week (on payday)</option>
-            <option value="two_weeks">2 weeks (every other payday)</option>
-            <option value="month">Month</option>
-          </select>
-        </label>
-        <p className="col-span-2 text-sm text-muted sm:col-span-3 sm:order-last">
-          Leave it empty for suppliers you pay by invoice: Bursr then pays them only when they send one and it passes the checks.
-        </p>
-        <label className="col-span-2 block text-sm font-medium sm:col-span-1">
-          If monthly, pay on
-          <select name="recurringDay" defaultValue={payee?.recurring?.day ?? ""} className={input}>
-            <option value="">The first payday</option>
-            {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
-              <option key={d} value={d}>
-                Day {d}
-              </option>
+          Weekly payday
+          <select name="payDayWeek" defaultValue={payee?.recurring?.every === "week" ? payee.recurring.day ?? "" : ""} className={input}>
+            <option value="">Business payday</option>
+            {WEEKDAYS.map((d, i) => (
+              <option key={d} value={i}>{d}</option>
             ))}
-            <option value={0}>The last working day</option>
           </select>
         </label>
-      </div>
+        <label className="block text-sm font-medium">
+          Monthly payday
+          <select name="payDayMonth" defaultValue={payee?.recurring?.every === "month" ? payee.recurring.day ?? "" : ""} className={input}>
+            <option value="">Business payday</option>
+            {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+              <option key={d} value={d}>Day {d}</option>
+            ))}
+            <option value={0}>Last working day</option>
+          </select>
+        </label>
+        <p className="text-sm text-muted sm:col-span-4">
+          Only the payday that matches how they&apos;re paid is used. Weekly and monthly people are paid by your agent on their payday. One-time people are paid when you ask your agent in the chat. Invoice suppliers are paid when their invoice passes the checks.
+        </p>
+      </fieldset>
     </div>
   );
 }
