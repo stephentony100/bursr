@@ -2,6 +2,7 @@ import { connection } from "next/server";
 import { AgentFeed, AgentStatus, NeedsYouList } from "@/components/agent-panel";
 import { AgentChat } from "@/components/agent-chat";
 import { AutoRefresh } from "@/components/auto-refresh";
+import { DetailFields, PayoutFields } from "@/components/payee-fields";
 import { DEFAULT_CHAT_MODEL, QUICK_QUESTIONS } from "@/lib/agent/chat";
 import { agentFeed, needsYou, nextPayday } from "@/lib/agent/view";
 import { guardPage, appDb } from "@/lib/session";
@@ -32,6 +33,12 @@ export default async function AgentPage() {
           quickQuestions={QUICK_QUESTIONS}
           privateModel={env.NEAR_AI_API_KEY ? (env.NEAR_AI_CHAT_MODEL ?? DEFAULT_CHAT_MODEL) : null}
           history={history}
+          personFields={
+            <>
+              <DetailFields />
+              <PayoutFields tokens={r.payoutTokens} />
+            </>
+          }
         />
         <AgentFeed entries={feed} />
       </div>

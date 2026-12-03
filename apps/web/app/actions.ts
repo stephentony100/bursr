@@ -51,6 +51,9 @@ import { payKindFrom } from "@/lib/pay-kind";
 import { pendingChanges } from "@/lib/pending-changes";
 import { moveMoneyHome } from "@/lib/move-home";
 import { trustSignedPayees } from "@/lib/trust";
+import { txFrom } from "@/lib/admin";
+import { isStellarEdition } from "@/lib/stellar-owner";
+import { stellarExpertTx } from "@/lib/stellar-vault";
 
 // Every action is an untrusted entry point: each one resolves the owner from
 // the session itself and validates its input. Owner-only changes go through
@@ -538,6 +541,42 @@ export async function confirmCardAction(token: string, sibling?: string): Promis
     followPayments();
     revalidatePath("/", "layout");
     return r.itemId ? { message: r.message, itemId: r.itemId } : r.message;
+  });
+}
+
+/** The chat card's live line for a payment it started. */
+export async function paymentStatusAction(itemId: string): Promise<{ status: "sending" | "paid" | "failed" | "waiting"; text: string; receipt: string | null }> {
+  await requireOwner();
+  const i = await (await appDb()).planItem.findFirst({ where: { id: itemId } });
+  if (!i) return { status: "failed", text: "I can't find this payment.", receipt: null };
+  if (i.payStatus === "delivered") {
+    const hash = txFrom(i.references);
+    const receipt = hash && isStellarEdition() ? stellarExpertTx(hash) : null;
+    return { status: "paid", text: `Paid ✓ ${i.payeeName} received it.`, receipt };
+  }
+  if (i.payStatus === "failed" || i.payStatus === "refunded") return { status: "failed", text: `Didn't go through. ${i.payReason ?? "The money is back in your Bursr wallet."}`, receipt: null };
+  if (i.payStatus === "waiting") return { status: "waiting", text: i.payReason ?? "Waiting…", receipt: null };
+  return { status: "sending", text: "Sending…", receipt: null };
+}
+
+/** "Add <name>" from a chat card: same fields and rules as the People page's add form, without redirecting. Marks the add-person card done when it came from one. */
+export async function addPersonFromChatAction(_prev: FormResult, f: FormData): Promise<FormResult> {
+  return run(async () => {
+    const name = text(f, "name");
+    if (!name) throw new Error("Add their name.");
+    await addPayee((await appDb()), await requireOwner(), {
+      name,
+      category: PayeeCategory.parse(text(f, "category")),
+      payout: await payoutFrom(f),
+      prices: parsePrices(text(f, "prices")),
+      ...payKindFrom((n) => text(f, n)),
+    });
+    revalidatePath("/", "layout");
+    const cardToken = text(f, "cardToken");
+    if (cardToken) await markCardDone(await appDb(), cardToken, `${name} is on your People list.`);
+    if (await walletMustConfirm()) return { message: `${name} added. Confirm, and then they can be paid.`, confirm: "policy_update" };
+    kickAgent();
+    return `${name} is on your People list.`;
   });
 }
 
