@@ -23,6 +23,8 @@ export const RulesSchema = z
     /** Tokens payees may be paid in. */
     payoutTokens: z.array(PayoutTokenSchema).min(1),
     paydayWeekday: z.number().int().min(0).max(6), // 0 = Sunday
+    /** The business monthly payday: a date 1–31 (a date the month lacks → its last day), or 0 = the last working day. */
+    monthlyPayday: z.number().int().min(0).max(31).default(0),
     timeZone: z.string().min(1),
     frozen: z.boolean(),
     /** The agent pays routine payments on its own; only exceptions wait for the owner. */
@@ -67,16 +69,19 @@ export const PayeeSchema = z.object({
   category: PayeeCategory,
   payout: PayoutSchema,
   prices: z.array(PriceItemSchema),
-  recurring: z
-    .object({
-      amountUsd: IntStr,
-      every: z.enum(["week", "two_weeks", "month"]),
-      /** month only: 1–28, or 0 for the last working day; unset = first payday of the month. */
-      day: z.number().int().min(0).max(28).optional(),
-      /** two_weeks only: the first payday (YYYY-MM-DD); unset = first payday after the payee was added. */
-      startsOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    })
-    .nullable(),
+  recurring: z.preprocess(
+    // Records from before "every 2 weeks" was removed read as weekly.
+    (v) => (v && typeof v === "object" && (v as { every?: unknown }).every === "two_weeks" ? { ...(v as object), every: "week" } : v),
+    z
+      .object({
+        amountUsd: IntStr,
+        every: z.enum(["week", "month"]),
+        /** Their own payday instead of the business's: week = weekday 0–6 (0 = Sunday); month = date 1–31, or 0 = the last working day. Unset = the business payday. */
+        day: z.number().int().min(0).max(31).optional(),
+      })
+      .refine((r) => r.every !== "week" || r.day === undefined || r.day <= 6, { message: "Pick a day of the week.", path: ["day"] })
+      .nullable(),
+  ),
   addedAt: z.string(), // ISO
   payoutChangedAt: z.string().nullable(), // ISO; starts the 48h hold
   /** ISO; set when the owner first approves a payment to them. Until then every payment to them needs the owner. */
