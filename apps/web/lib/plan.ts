@@ -1,7 +1,7 @@
 import { isOnPayoutHold, payoutHoldEndsAt, type Payee, type Payout, type Rules } from "./domain";
 import type { InvoiceView } from "./invoices";
 import { formatUsd } from "./money";
-import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter, payWords } from "./schedule";
+import { addDays, clearOfLastPay, invoiceDueOn, lastDueOn, latestPaidDates, localDay, nextDueOn, paydayOnOrAfter, payWords } from "./schedule";
 import { chainName } from "./tokens";
 
 // Builds the week's payment plan from invoices that passed the checks and the
@@ -92,6 +92,7 @@ export function buildPlan(input: PlanInput): DraftPlan {
   const today = localDay(now, rules.timeZone);
   const dueBy = input.dueBy ?? paydayOnOrAfter(today, rules.paydayWeekday);
   const handled = (key: string) => input.handledKeys?.has(key) ?? false;
+  const latestPaid = latestPaidDates(input.handledKeys ?? []);
   for (const p of payees) {
     if (!p.recurring) continue;
     const addedOn = localDay(new Date(p.addedAt), rules.timeZone);
@@ -101,6 +102,8 @@ export function buildPlan(input: PlanInput): DraftPlan {
     const last = lastDueOn(p.recurring, rules, addedOn, addDays(today, -1));
     const dueOn = next && next <= dueBy ? next : last;
     if (!dueOn || handled(`${p.id}@${dueOn}`)) continue;
+    // After a payday change, a date under the new rule may sit just after (or before) the last one paid: never pay a period twice.
+    if (!clearOfLastPay(p.recurring, latestPaid.get(p.id), dueOn)) continue;
     candidates.push({
       kind: "wages",
       invoiceId: null,

@@ -149,6 +149,33 @@ describe("weekly plan", () => {
     expect(buildPlan(input({ payees: [cashier], now: week2, handledKeys: new Set(["cashier@2026-10-30"]) })).items).toHaveLength(0);
   });
 
+  it("changing the monthly payday never pays the same month twice", () => {
+    // Paid on the 25th; on 26 Nov the business moves its monthly payday to the last working day.
+    const handledKeys = new Set(["cashier@2026-11-25", "oneoff:x", "inv:a"]);
+    const at = (iso: string) => buildPlan(input({ payees: [cashier], handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
+    expect(at("2026-11-26")).toHaveLength(0); // 30 Oct was never a pay date for them: no catch-up
+    expect(at("2026-11-30")).toHaveLength(0); // November is already paid (within 27 days of the 25th)
+    expect(at("2026-12-31")).toMatchObject([{ dueOn: "2026-12-31", dueKey: "cashier@2026-12-31" }]);
+  });
+
+  it("changing the weekly payday never pays the same week twice", () => {
+    // Paid Friday 13 Nov; on Saturday the business moves its weekly payday to Monday.
+    const monday = rules({ paydayWeekday: 1 });
+    const handledKeys = new Set(["chef@2026-11-13"]);
+    const at = (iso: string) => buildPlan(input({ payees: [chef], rules: monday, handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
+    expect(at("2026-11-14")).toHaveLength(0); // Mon 9 Nov is not caught up
+    expect(at("2026-11-16")).toHaveLength(0); // within 6 days of the last pay
+    expect(at("2026-11-23")).toMatchObject([{ dueOn: "2026-11-23", dueKey: "chef@2026-11-23" }]);
+  });
+
+  it("pay early counts as that payday: the payday skips them and the next one pays", () => {
+    const handledKeys = new Set(["chef@2026-11-13"]); // paid early on Wed 11 Nov for Friday 13th
+    const at = (iso: string) => buildPlan(input({ payees: [chef], handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
+    expect(at("2026-11-11")).toHaveLength(0); // Fri 6 Nov was paid before; nothing to catch up
+    expect(at("2026-11-13")).toHaveLength(0);
+    expect(at("2026-11-20")).toMatchObject([{ dueOn: "2026-11-20" }]);
+  });
+
   it("the agent's run only takes what is due today; an invoice waits for the day before its due date", () => {
     const later = invoice({ id: "later", extracted: { dueDate: "2026-11-20" } as never });
     const agentRun = buildPlan(input({ payees: [farm], invoices: [later], dueBy: "2026-11-06" }));

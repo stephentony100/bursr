@@ -80,6 +80,34 @@ export function nextDueOn(r: Recurring, rules: PaydayRules, addedOn: Day, from: 
   return null;
 }
 
+/**
+ * The fewest days between two regular payments to one person. A changed payday
+ * never pays a period twice: no pay date within this gap after the latest one
+ * paid. The Sui vault's standing orders enforce the same gap.
+ */
+export const MIN_GAP_DAYS = { week: 6, month: 27 } as const;
+
+const REGULAR_KEY = /^(.+)@(\d{4}-\d{2}-\d{2})$/;
+
+/** Each person's latest regular pay date already handled, from dueKeys ("<payeeId>@YYYY-MM-DD"; "inv:" and "oneoff:" keys don't count). */
+export function latestPaidDates(keys: Iterable<string>): Map<string, Day> {
+  const latest = new Map<string, Day>();
+  for (const key of keys) {
+    if (key.startsWith("inv:") || key.startsWith("oneoff:")) continue;
+    const m = REGULAR_KEY.exec(key);
+    if (!m) continue;
+    const [, payeeId, d] = m;
+    const before = latest.get(payeeId);
+    if (!before || d > before) latest.set(payeeId, d);
+  }
+  return latest;
+}
+
+/** True when `d` may be paid to someone whose latest handled pay date is `latest`: never on or before it, never within the minimum gap after it. */
+export function clearOfLastPay(r: Recurring, latest: Day | null | undefined, d: Day): boolean {
+  return !latest || d >= addDays(latest, MIN_GAP_DAYS[r.every]);
+}
+
 /** What a regular payment is for, as the feed and the chat say it. */
 export function payWords(r: Recurring): "Weekly pay" | "Monthly pay" {
   return r.every === "week" ? "Weekly pay" : "Monthly pay";

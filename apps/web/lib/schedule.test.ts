@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PayeeSchema } from "./domain";
-import { invoiceDueOn, lastDueOn, localDay, localHour, nextDueOn, payWords, scheduleWords } from "./schedule";
+import { clearOfLastPay, invoiceDueOn, lastDueOn, latestPaidDates, localDay, localHour, MIN_GAP_DAYS, nextDueOn, payWords, scheduleWords } from "./schedule";
 
 // Fridays are business weekly paydays; the last working day is the business monthly payday.
 const RULES = { paydayWeekday: 5, monthlyPayday: 0 };
@@ -29,6 +29,27 @@ describe("payment schedules", () => {
     // 1 Aug 2026 is a Saturday: August's pay goes out on Friday 31 July.
     expect(nextDueOn({ amountUsd, every: "month", day: 1 }, RULES, "2026-07-01", "2026-07-15")).toBe("2026-07-31");
     expect(nextDueOn({ amountUsd, every: "month", day: 1 }, RULES, "2026-07-01", "2026-08-01")).toBe("2026-09-01");
+  });
+
+  it("each person's latest regular pay date comes from the handled keys; invoices and one-off payments don't count", () => {
+    const latest = latestPaidDates(["a@2026-11-06", "a@2026-11-13", "a@2026-10-30", "b@2026-10-30", "inv:a@2026-12-01", "oneoff:a@2026-12-01", "oneoff:123"]);
+    expect([...latest.entries()].sort()).toEqual([
+      ["a", "2026-11-13"],
+      ["b", "2026-10-30"],
+    ]);
+  });
+
+  it("a pay date must be at least the minimum gap after the latest one paid (6 days weekly, 27 monthly)", () => {
+    expect(MIN_GAP_DAYS).toEqual({ week: 6, month: 27 });
+    const week = { amountUsd, every: "week" as const };
+    const month = { amountUsd, every: "month" as const };
+    expect(clearOfLastPay(week, undefined, "2026-11-09")).toBe(true); // no history
+    expect(clearOfLastPay(week, "2026-11-13", "2026-11-09")).toBe(false); // before it
+    expect(clearOfLastPay(week, "2026-11-13", "2026-11-13")).toBe(false); // the same date
+    expect(clearOfLastPay(week, "2026-11-13", "2026-11-18")).toBe(false);
+    expect(clearOfLastPay(week, "2026-11-13", "2026-11-19")).toBe(true);
+    expect(clearOfLastPay(month, "2026-11-25", "2026-11-30")).toBe(false);
+    expect(clearOfLastPay(month, "2026-11-25", "2026-12-22")).toBe(true);
   });
 
   it("old 'every 2 weeks' records read as weekly; a weekly day must be a weekday", () => {

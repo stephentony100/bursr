@@ -8,7 +8,7 @@ import { addPracticeMoney } from "../funding";
 import { getBusiness } from "../store";
 import { createTestDb } from "../test-db";
 import { runAgent } from "./engine";
-import { paydayNeed, soonNeed } from "./view";
+import { comingUp, paydayNeed, soonNeed } from "./view";
 
 // The agent on its own, in practice mode: it pays routine payments, hands
 // exceptions to the owner, waits out problems and never pays twice.
@@ -267,6 +267,19 @@ describe("the agent on autopilot", () => {
     expect(week.due).toBeGreaterThanOrEqual(soon.due + 450_000_000n); // includes Friday's $450 of wages
     expect(soon.payday).toBe("2026-11-09"); // last Friday's missed pay is due today, not "Fri 6 Nov"
     expect(soon.short).toBe(soon.due);
+  });
+
+  it("Coming up agrees with the plan after a payday change: no catch-up of a date that was never a pay date, nothing within 6 days of the last pay", async () => {
+    const bisi = await t.db.payee.findFirstOrThrow({ where: { name: "Bisi Adeyemi (head chef)" } });
+    const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
+    await t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: bisi.id, payeeName: bisi.name, forWhat: "Weekly pay", amountUsd: "220000000", payout: bisi.payout, placement: "in", payStatus: "sent", dueKey: `${bisi.id}@2026-11-13`, dueOn: "2026-11-13" },
+    });
+    // Paid Friday 13 Nov; on Saturday the business moves its weekly payday to Monday.
+    const row = await t.db.business.findUniqueOrThrow({ where: { id: "main" } });
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...JSON.parse(row.rules), paydayWeekday: 1 }) } });
+    const upcoming = (await comingUp(t.db, new Date("2026-11-14T10:00:00Z"))).filter((u) => u.payeeName === bisi.name).map((u) => u.dueOn);
+    expect(upcoming).toEqual(["2026-11-23"]); // not Mon 9 Nov, not Mon 16 Nov
   });
 
   it("never pays twice for the same pay date, even if two approved items somehow share a dueKey", async () => {
