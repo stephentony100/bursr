@@ -3,8 +3,9 @@
 import { PaperPlaneRight, Robot, ShieldCheck } from "@phosphor-icons/react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { chatAction, clearChatAction, confirmCardAction, paymentStatusAction } from "@/app/actions";
+import { chatAction, clearChatAction, confirmCardAction, paymentStatusAction, retryPaymentAction } from "@/app/actions";
 import { AddPersonSheet } from "@/components/add-person-sheet";
+import { nextPollDelayMs } from "@/lib/agent/poll-schedule";
 import type { SavedLine } from "@/lib/chat-log";
 import type { ActionCard, ChatTurn } from "@/lib/agent/chat";
 
@@ -13,8 +14,11 @@ import type { ActionCard, ChatTurn } from "@/lib/agent/chat";
 
 type Line = ChatTurn & { cards?: ActionCard[] };
 
-/** A card's live line, once its payment started: Sending… → Paid ✓ (with a receipt link), or Didn't go through. */
-type LiveStatus = { status: "sending" | "paid" | "failed" | "waiting"; text: string; receipt: string | null };
+/** A card's live line, once its payment started: Sending… → Paid ✓ (with a receipt link), Didn't go through (with Try again), or still going after a while. */
+type LiveStatus = { status: "sending" | "paid" | "failed" | "waiting" | "stalled"; text: string; receipt: string | null; itemId?: string };
+
+/** Confirming a card: the message to show, and whether it's a real success (green) or not (red). */
+type Done = { message: string; ok: boolean };
 
 export function AgentChat({
   businessName,
@@ -36,14 +40,29 @@ export function AgentChat({
   const [lines, setLines] = useState<Line[]>([greeting, ...history]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState<Record<string, string>>(() => Object.assign({}, ...history.map((h) => h.done ?? {})));
-  const [adding, setAdding] = useState<string | null>(null);
+  // Saved history only ever records confirmed (successful) cards.
+  const [done, setDone] = useState<Record<string, Done>>(() =>
+    Object.fromEntries(Object.entries(Object.assign({}, ...history.map((h) => h.done ?? {}))).map(([token, message]) => [token, { message: message as string, ok: true }])),
+  );
+  const [adding, setAdding] = useState<{ name: string; token: string } | null>(null);
   const [live, setLive] = useState<Record<string, LiveStatus>>({});
   const end = useRef<HTMLDivElement>(null);
+  const alive = useRef(true);
+  const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   useEffect(() => {
     // Braces matter: newer browsers return a Promise from scrollIntoView, which must not be the effect's return value.
     end.current?.scrollIntoView({ block: "nearest" });
   }, [lines, busy]);
+
+  // Stop polling the moment this chat leaves the page.
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      Object.values(timers.current).forEach(clearTimeout);
+      timers.current = {};
+    };
+  }, []);
 
   async function ask(question: string) {
     const q = question.trim();
@@ -57,44 +76,73 @@ export function AgentChat({
     setBusy(false);
   }
 
+  /** Checks a payment's status, on a 4s-then-30s backoff, for up to 30 minutes, until this chat unmounts. */
   function follow(cardToken: string, itemId: string) {
+    clearTimeout(timers.current[cardToken]);
+    const start = Date.now();
     const tick = async () => {
+      if (!alive.current) return;
       const s = await paymentStatusAction(itemId);
-      setLive((l) => ({ ...l, [cardToken]: s }));
-      if (s.status === "sending" || s.status === "waiting") setTimeout(tick, 4000);
+      if (!alive.current) return;
+      setLive((l) => ({ ...l, [cardToken]: { ...s, itemId } }));
+      if (s.status !== "sending" && s.status !== "waiting") return;
+      const delay = nextPollDelayMs(Date.now() - start);
+      if (delay === null) {
+        setLive((l) => ({ ...l, [cardToken]: { status: "stalled", text: "Still on its way. You'll see it on Payments.", receipt: null, itemId } }));
+        return;
+      }
+      timers.current[cardToken] = setTimeout(tick, delay);
     };
     void tick();
   }
 
+  /** "Try again" on a payment that didn't go through. */
+  async function retry(cardToken: string, itemId: string) {
+    setLive((l) => ({ ...l, [cardToken]: { status: "sending", text: "Sending…", receipt: null, itemId } }));
+    const fd = new FormData();
+    fd.set("itemId", itemId);
+    const r = await retryPaymentAction(null, fd);
+    if (!r?.ok) {
+      setLive((l) => ({ ...l, [cardToken]: { status: "failed", text: r?.message ?? "Didn't go through.", receipt: null, itemId } }));
+      return;
+    }
+    follow(cardToken, itemId);
+    router.refresh();
+  }
+
   async function confirm(c: ActionCard, token: string) {
-    if (c.addPerson) return setAdding(c.addPerson);
+    if (c.addPerson) return setAdding({ name: c.addPerson, token: c.token });
     const sibling = token === c.token ? c.alt?.token : c.token;
-    setDone((d) => ({ ...d, [c.token]: "…", ...(c.alt ? { [c.alt.token]: "…" } : {}) }));
+    setDone((d) => ({ ...d, [c.token]: { message: "…", ok: true }, ...(c.alt ? { [c.alt.token]: { message: "…", ok: true } } : {}) }));
     const r = await confirmCardAction(token, sibling);
-    setDone((d) => ({ ...d, [c.token]: r?.message ?? "Done.", ...(c.alt ? { [c.alt.token]: r?.message ?? "Done." } : {}) }));
+    const outcome: Done = { message: r?.message ?? "Something went wrong.", ok: r?.ok ?? false };
+    setDone((d) => ({ ...d, [c.token]: outcome, ...(c.alt ? { [c.alt.token]: outcome } : {}) }));
     if (r?.ok && r.itemId) follow(c.token, r.itemId);
     router.refresh();
   }
 
-  // The add-person card the sheet is open for, so saving it can mark that exact card done.
-  const addingCard = adding ? lines.flatMap((l) => l.cards ?? []).find((c) => c.addPerson === adding && !done[c.token]) : undefined;
-
   function CardView({ c, compact = false }: { c: ActionCard; compact?: boolean }) {
     const status = live[c.token];
     const finished = done[c.token];
+    const tone = !finished ? "" : status ? (status.status === "paid" ? "text-ok" : status.status === "failed" ? "text-refuse" : "text-muted") : finished.ok ? "text-ok" : "text-refuse";
     return (
       <div className={`rounded-2xl border border-ledger/40 bg-ledger-soft/60 p-3.5 text-sm ${compact ? "" : "mt-2 max-w-[85%]"}`}>
         <p className="font-semibold">{c.title}</p>
         <p className="text-muted">{c.detail}</p>
         {finished ? (
           <div className="mt-2">
-            <p role="status" className="font-medium text-ok">
-              {status?.text ?? finished}
+            <p role="status" className={`font-medium ${tone}`}>
+              {status?.text ?? finished.message}
             </p>
             {status?.receipt && (
               <a href={status.receipt} target="_blank" rel="noreferrer" className="text-sm font-semibold text-ledger underline">
                 Receipt
               </a>
+            )}
+            {status?.status === "failed" && status.itemId && (
+              <button onClick={() => retry(c.token, status.itemId!)} className="mt-2 rounded-xl border border-line bg-card px-3 py-1.5 font-semibold text-ink hover:border-ink/40">
+                Try again
+              </button>
             )}
           </div>
         ) : (
@@ -114,6 +162,11 @@ export function AgentChat({
   }
 
   const waiting = lines.flatMap((l) => l.cards ?? []).filter((c) => !done[c.token]).reverse();
+  // The card the sheet is open for may get superseded (a new chat turn, a refresh); if it's
+  // gone (or already marked done), close the sheet instead of leaving it open over nothing.
+  // Resolving straight to null during render, not in an effect: it settles in one step.
+  const addingCard = adding ? lines.flatMap((l) => l.cards ?? []).find((c) => c.token === adding.token) : undefined;
+  if (adding && (!addingCard || done[adding.token])) setAdding(null);
 
   return (
     <section aria-label="Chat with your agent" className="relative flex h-[36rem] flex-col overflow-hidden rounded-2xl border border-line bg-card">
@@ -190,16 +243,17 @@ export function AgentChat({
       </div>
       {adding && addingCard && (
         <AddPersonSheet
-          name={adding}
-          token={addingCard.token}
+          name={adding.name}
+          token={adding.token}
           fields={personFields}
           onClose={() => setAdding(null)}
           onDone={() => {
-            const n = adding;
+            const a = adding;
+            setDone((d) => ({ ...d, [a.token]: { message: `${a.name} is on your People list.`, ok: true } }));
             setAdding(null);
             const last = [...lines].reverse().find((l) => l.role === "user");
             if (last) void ask(last.content);
-            else void ask(`Pay ${n}`);
+            else void ask(`Pay ${a.name}`);
           }}
         />
       )}

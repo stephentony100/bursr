@@ -8,6 +8,26 @@ import { friendlyError } from "@/lib/errors";
 
 type Action = (prev: FormResult, f: FormData) => Promise<FormResult>;
 
+/**
+ * A saved change the owner's wallet or passkey must confirm is confirmed here, in the same tap:
+ * save → one prompt → in force. If the prompt is dismissed (or fails), the change stays saved and
+ * whoever calls this reports that in plain words; the bar at the top of the page still offers to
+ * confirm it. When the save didn't ask for a confirmation, this just returns it unchanged.
+ * Shared by `ActionForm` and the chat's add-person sheet, so there's one copy of this step.
+ */
+export async function confirmIfNeeded(saved: FormResult, router: { refresh: () => void }): Promise<FormResult> {
+  if (!saved?.ok || !saved.confirm) return saved;
+  try {
+    const { prepareIntent, signAndSubmitIntent } = await import("./wallet");
+    await signAndSubmitIntent(await prepareIntent(saved.confirm));
+    router.refresh();
+    return { ok: true, message: "Saved and confirmed. It's in force now." };
+  } catch (e) {
+    router.refresh();
+    return { ok: false, message: `Saved, but not confirmed yet: ${friendlyError(e)} You can confirm it from the bar at the top of the page.` };
+  }
+}
+
 /** A form wired to a server action, showing its result in plain words. */
 export function ActionForm({
   action,
@@ -26,21 +46,9 @@ export function ActionForm({
   inline?: boolean;
 }) {
   const router = useRouter();
-  // A saved change the owner's wallet or passkey must confirm is confirmed here, in the same tap:
-  // save → one prompt → in force. If the prompt is dismissed, the change stays saved and the
-  // bar at the top of the page still offers to confirm it.
   const [result, formAction, pending] = useActionState(async (prev: FormResult, f: FormData): Promise<FormResult> => {
     const saved = await action(prev, f);
-    if (!saved?.ok || !saved.confirm) return saved;
-    try {
-      const { prepareIntent, signAndSubmitIntent } = await import("./wallet");
-      await signAndSubmitIntent(await prepareIntent(saved.confirm));
-      router.refresh();
-      return { ok: true, message: "Saved and confirmed. It's in force now." };
-    } catch (e) {
-      router.refresh();
-      return { ok: false, message: `Saved, but not confirmed yet: ${friendlyError(e)} You can confirm it from the bar at the top of the page.` };
-    }
+    return confirmIfNeeded(saved, router);
   }, null);
   const btn =
     tone === "danger"

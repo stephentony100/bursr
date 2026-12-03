@@ -1,8 +1,10 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useActionState, useEffect, useRef } from "react";
 import { addPersonFromChatAction } from "@/app/actions";
 import type { FormResult } from "@/app/actions";
+import { confirmIfNeeded } from "@/components/forms";
 
 // "Add Tunde" from a chat card: the People form, over the chat. Only the owner
 // adds people; once saved, the chat asks the agent again.
@@ -21,9 +23,13 @@ export function AddPersonSheet({
   onDone: () => void;
   onClose: () => void;
 }) {
+  const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
   const [state, action, pending] = useActionState(async (prev: FormResult, f: FormData) => {
-    const r = await addPersonFromChatAction(prev, f);
+    const saved = await addPersonFromChatAction(prev, f);
+    // Live mode: a new payee may need the owner's wallet or passkey to confirm, same tap as
+    // the People page. Only once that confirms (or none was needed) do we close and re-ask.
+    const r = await confirmIfNeeded(saved, router);
     if (r?.ok) onDone();
     return r;
   }, null);
