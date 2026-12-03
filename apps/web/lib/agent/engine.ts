@@ -7,7 +7,7 @@ import { formatUsd, rescale, USD_DECIMALS } from "../money";
 import { closeFinishedPlans, payItem, refreshPayments } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
-import { localDay, paydayOnOrAfter } from "../schedule";
+import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
 import { say, sayOnce } from "./say";
@@ -152,7 +152,7 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   await db.setting.upsert({ where: { key: "agent_last_balance" }, update: { value: held.toString() }, create: { key: "agent_last_balance", value: held.toString() } });
   const need = await paydayNeed(db, held, now);
   // Money just moved into the private balance shows on the next check: no "add money" warning in this run.
-  if (!shieldedNow && need && need.short > 0n && daysUntil(localDay(now, rules.timeZone), need.payday) <= 3) {
+  if (!shieldedNow && need && need.short > 0n && daysUntil(localDay(now, rules.timeZone), need.payday) <= 2) {
     await sayOnce(
       db,
       `short:${need.payday}`,
@@ -183,7 +183,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   // 4. What is due: a new run of payments (autopilot), approved by the agent for routine ones.
   if (rules.autopilot) {
     const today = localDay(now, rules.timeZone);
-    const dueBy = options.dueBy === "payday" ? paydayOnOrAfter(today, rules.paydayWeekday) : today;
+    // On a payday the agent pays from 08:00 business time; before that, only catch-ups from earlier days.
+    const dueBy = options.dueBy === "payday" ? paydayOnOrAfter(today, rules.paydayWeekday) : localHour(now, rules.timeZone) >= PAY_FROM_HOUR ? today : addDays(today, -1);
     const run = await prepareAgentRun(db, now, dueBy, quote);
     if (run) {
       await db.plan.update({ where: { id: run.id }, data: { status: "approved", approvedAt: now, approvedBy: "agent" } });
@@ -215,9 +216,12 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       payStatus: { in: ["planned", "waiting"] },
       OR: [{ retryAt: null }, { retryAt: { lte: now } }],
     },
-    orderBy: { id: "asc" },
+    orderBy: [{ dueOn: "asc" }, { id: "asc" }],
   });
-  let balance: bigint | null = null;
+  // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
+  const t0 = rules.treasury;
+  let left = rescale((await account.status()).balances[t0.assetId] ?? 0n, t0.decimals, USD_DECIMALS);
+  const heldForMoney: { name: string; amount: bigint }[] = [];
   for (const row of ready) {
     // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
     if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
@@ -236,14 +240,13 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
         continue;
       }
     }
-    // Waiting for money: try again only once the wallet holds enough, so the log isn't filled with refusals.
-    if (row.payCode === "funds") {
-      balance ??= (await account.status()).balances[rules.treasury.assetId] ?? 0n;
-      if (balance < BigInt(row.amountUsd)) {
-        await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 2 * 60_000) } });
-        continue;
-      }
+    const amount = BigInt(row.amountUsd);
+    if (amount > left) {
+      heldForMoney.push({ name: row.payeeName, amount });
+      await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
+      continue;
     }
+    left -= amount;
     const plan = await getPlan(db, row.planId);
     const item = plan?.items.find((i) => i.id === row.id);
     if (!item) continue;
@@ -254,7 +257,13 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     if (status === "sent") report.sent++;
     else if (status === "waiting") report.waiting++;
     else if (status === "failed") report.failed++;
-    balance = null;
+  }
+
+  if (heldForMoney.length) {
+    const owed = heldForMoney.reduce((a, h) => a + h.amount, 0n);
+    const names = heldForMoney.map((h) => h.name).join(", ");
+    await sayOnce(db, `held:${localDay(now, rules.timeZone)}:${heldForMoney.length}`, 20 * HOUR, "needs_money",
+      `Your Bursr wallet is short, so I paid who I could. Add ${formatUsd(owed - left)} to pay ${names}. I'll pay them as soon as it arrives.`);
   }
 
   await closeFinishedPlans(db);

@@ -170,12 +170,13 @@ export function nextPayday(now: Date, timeZone: string, paydayWeekday: number): 
 }
 
 
-/** What the coming payday needs against what the Bursr wallet holds (USD, 6 decimals). */
+/** What the next 2 days need against what the Bursr wallet holds (USD, 6 decimals). `payday` is the first of those days. */
 export async function paydayNeed(db: PrismaClient, balanceUsd: bigint, now = new Date()) {
   const business = await getBusiness(db);
   if (!business) return null;
-  const payday = nextPayday(now, business.rules.timeZone, business.rules.paydayWeekday);
-  const upcoming = (await comingUp(db, now)).filter((u) => u.dueOn <= payday).reduce((a, u) => a + u.amountUsd, 0n);
+  const soon = await comingUp(db, now, 2);
+  const payday = soon[0]?.dueOn ?? nextPayday(now, business.rules.timeZone, business.rules.paydayWeekday);
+  const upcoming = soon.reduce((a, u) => a + u.amountUsd, 0n);
   // Plus what the agent is already holding: due, not sent yet (waiting for money, or for the owner's OK).
   const held = await db.planItem.findMany({ where: { placement: "in", payStatus: { in: ["planned", "waiting"] }, plan: { status: "approved" } }, select: { amountUsd: true } });
   const due = upcoming + held.reduce((a, i) => a + BigInt(i.amountUsd), 0n);
