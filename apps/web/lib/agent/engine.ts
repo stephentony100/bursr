@@ -272,10 +272,11 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
             plan: { status: { in: ["approved", "done"] } },
             OR: [{ id: { lt: row.id } }, { payStatus: { in: ["sent", "delivered"] } }],
           },
-          select: { id: true },
+          select: { id: true, payStatus: true },
         });
         if (already) {
-          await db.planItem.update({ where: { id: row.id }, data: { placement: "held", reason: "Already paid for this payday" } });
+          const paid = already.payStatus === "sent" || already.payStatus === "delivered";
+          await db.planItem.update({ where: { id: row.id }, data: { placement: "held", reason: paid ? "Already paid for this payday" : "Already being paid for this payday" } });
           continue;
         }
       }

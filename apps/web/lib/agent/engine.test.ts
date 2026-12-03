@@ -312,6 +312,21 @@ describe("the agent on autopilot", () => {
     expect(held[0].reason).toBe("Already paid for this payday");
   });
 
+  it("a twin whose first item is still waiting (not sent) is held as 'Already being paid for this payday'", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null } });
+    const dueKey = `${p.id}@2026-11-13`;
+    const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
+    for (const needsOwnTap of [true, false]) {
+      await t.db.planItem.create({
+        data: { planId: plan.id, kind: "wages", payeeId: p.id, payeeName: p.name, forWhat: "Weekly pay", amountUsd: "1000000", payout: p.payout, placement: "in", payStatus: "planned", needsOwnTap, dueKey, dueOn: "2026-11-13" },
+      });
+    }
+    await run(new Date("2026-11-13T09:00:00Z"));
+    const items = await t.db.planItem.findMany({ where: { dueKey }, orderBy: { id: "asc" } });
+    expect(items[0]).toMatchObject({ placement: "in", payStatus: "planned" }); // waits for the owner's OK
+    expect(items[1]).toMatchObject({ placement: "held", reason: "Already being paid for this payday" });
+  });
+
   it("never takes anyone off the list after paying them", async () => {
     const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null } });
     await t.db.payee.update({ where: { id: p.id }, data: { oneTime: true, recurring: "null" } });

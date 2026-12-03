@@ -51,9 +51,7 @@ import { payKindFrom } from "@/lib/pay-kind";
 import { pendingChanges } from "@/lib/pending-changes";
 import { moveMoneyHome } from "@/lib/move-home";
 import { trustSignedPayees } from "@/lib/trust";
-import { txFrom } from "@/lib/admin";
-import { isStellarEdition } from "@/lib/stellar-owner";
-import { stellarExpertTx } from "@/lib/stellar-vault";
+import { paymentStatus, type PaymentStatus } from "@/lib/payment-status";
 
 // Every action is an untrusted entry point: each one resolves the owner from
 // the session itself and validates its input. Owner-only changes go through
@@ -546,19 +544,10 @@ export async function confirmCardAction(token: string, sibling?: string): Promis
   });
 }
 
-/** The chat card's live line for a payment it started. */
-export async function paymentStatusAction(itemId: string): Promise<{ status: "sending" | "paid" | "failed" | "waiting"; text: string; receipt: string | null }> {
+/** The chat card's live line for a payment it started: "Sending…" only when nothing stands in its way (lib/payment-status.ts). */
+export async function paymentStatusAction(itemId: string): Promise<PaymentStatus> {
   await requireOwner();
-  const i = await (await appDb()).planItem.findFirst({ where: { id: itemId } });
-  if (!i) return { status: "failed", text: "I can't find this payment.", receipt: null };
-  if (i.payStatus === "delivered") {
-    const hash = txFrom(i.references);
-    const receipt = hash && isStellarEdition() ? stellarExpertTx(hash) : null;
-    return { status: "paid", text: `Paid ✓ ${i.payeeName} received it.`, receipt };
-  }
-  if (i.payStatus === "failed" || i.payStatus === "refunded") return { status: "failed", text: `Didn't go through. ${i.payReason ?? "The money is back in your Bursr wallet."}`, receipt: null };
-  if (i.payStatus === "waiting") return { status: "waiting", text: i.payReason ?? "Waiting…", receipt: null };
-  return { status: "sending", text: "Sending…", receipt: null };
+  return paymentStatus(await appDb(), itemId);
 }
 
 /**
