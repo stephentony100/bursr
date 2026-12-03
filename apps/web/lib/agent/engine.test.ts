@@ -229,6 +229,28 @@ describe("the agent on autopilot", () => {
     ]);
   });
 
+  it("a payment refused for money in a run, though the wallet covers it plus the margin, waits for a top-up instead of retrying every minute", async () => {
+    // An exchange that costs 5%, more than the 2% (or $1) margin the 'add money' figure allows for.
+    const costlyQuote: typeof quotePayout = async (_treasury, payout, amountUsd) => {
+      const out = amountOutFor(amountUsd, payout.token);
+      return { ok: true, quote: { amountIn: ((out * 105n) / 100n).toString(), minAmountIn: out.toString(), amountOut: out.toString(), withdrawFee: "0", timeEstimateSec: 10, at: new Date().toISOString() } };
+    };
+    const friday = new Date("2026-11-13T07:05:00Z");
+    await setBalanceUsd(t.db, 0n);
+    await runAgent(t.db, { now: friday, quote: costlyQuote });
+    await t.db.planItem.updateMany({ where: { NOT: { payeeName: "Tunde Okafor (server)" } }, data: { payStatus: "sent" } });
+    // $113: covers Tunde's $110 plus the $2.20 margin, but not his $115.50 exchange.
+    await setBalanceUsd(t.db, 113_000_000n);
+    const at = new Date(friday.getTime() + 3 * 60_000);
+    const first = await runAgent(t.db, { now: at, quote: costlyQuote });
+    expect(first.attempted).toBe(1);
+    const tunde = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } });
+    expect(tunde).toMatchObject({ payStatus: "waiting", payCode: "funds" });
+    expect(Math.abs(tunde.retryAt!.getTime() - (at.getTime() + 30 * 60_000))).toBeLessThan(60_000);
+    const again = await runAgent(t.db, { now: new Date(at.getTime() + 60_000), quote: costlyQuote });
+    expect(again.attempted).toBe(0);
+  });
+
   it("the Wallet page's figure covers everything due by the coming payday; the agent's 2-day check covers the next 2 days", async () => {
     const monday = new Date("2026-11-09T09:00:00Z");
     const week = (await paydayNeed(t.db, 0n, monday))!;

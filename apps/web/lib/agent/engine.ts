@@ -231,6 +231,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     // `left` is always the wallet's real balance: step 2's (nothing between there and here spends; plan
     // building only asks for prices), then read again after every payment, so exchange fees are counted.
     let left = held;
+    // Refused for money inside payItem in this run: they wait for a top-up, never a retry on the next check.
+    const refusedThisRun = new Set<string>();
     for (const row of ready) {
       // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
       if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
@@ -270,7 +272,10 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
         // Refused for money (the exchange costs a little more than the face amount): it waits for money;
         // new money wakes it at once (step 2), so no retry every 2 minutes.
         const after = await db.planItem.findUnique({ where: { id: row.id }, select: { payCode: true } });
-        if (after?.payCode === "funds") await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 30 * 60_000) } });
+        if (after?.payCode === "funds") {
+          refusedThisRun.add(row.id);
+          await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 30 * 60_000) } });
+        }
       }
       // What the wallet really holds now, whatever happened (sent, refused, or still under way).
       left = await balanceUsd();
@@ -293,8 +298,11 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       const perPayment = DOLLAR * BigInt(crossChain);
       const shortBy = owed + (twoPercent > perPayment ? twoPercent : perPayment) - balanceNow;
       if (shortBy <= 0n) {
-        // The wallet already covers them (money arrived during this run): try them on the next check.
-        await db.planItem.updateMany({ where: { id: { in: waitingForMoney.map((i) => i.id) } }, data: { retryAt: now } });
+        // The wallet already covers them (money arrived during this run): try them on the next check. Not the ones
+        // refused for money in this run: their exchange costs more than the margin, so trying again each minute
+        // would only be refused again. They keep their 30-minute retry, and a top-up wakes them (step 2).
+        const retry = waitingForMoney.filter((i) => !refusedThisRun.has(i.id)).map((i) => i.id);
+        if (retry.length) await db.planItem.updateMany({ where: { id: { in: retry } }, data: { retryAt: now } });
       } else {
         const toAdd = ((shortBy + CENT - 1n) / CENT) * CENT;
         const names = [...new Set(waitingForMoney.map((i) => i.payeeName))].join(", ");
