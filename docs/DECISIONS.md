@@ -225,6 +225,14 @@ Record each decision with date, reason and the doc line relied on.
   - A safety net in the agent holds a second payment made for the same pay date, so a retry or a double wake can't pay the same person twice for one payday.
   - Chat cards are single-use on the server (checked by the server when a card is confirmed, not just hidden in the browser).
 
+- 4 Dec 2026: decisions made while finishing Sui Milestone 1 (final review).
+  - Old "every 2 weeks" records are read as weekly (`PayeeSchema` turns `two_weeks` into `week`). This only matters on an existing database; the Sui edition starts with its own. To be confirmed with the owner.
+  - A monthly person with no date of their own follows the business monthly payday (before: "the first payday of the month"). Reason: spec §2, "People on the business payday follow it when the owner changes it."
+  - A monthly person's own date that falls on a Saturday or Sunday moves to the Friday before, the same as the business monthly payday. Doc line relied on: spec §2, "A monthly payday that falls on a Saturday or Sunday moves to the working day before."
+  - "Pay early" from the chat pays the amount the owner typed, and that payment counts as that payday: the payday run skips the person. The card names the regular amount ("Tunde gets $80.00 on Fri 13 Nov. Is this $50.00 extra on top, or their pay early?"), so an amount different from the regular pay replaces it for that payday. To be confirmed with the owner.
+  - The chat finds a person when one full name contains the other ("Bisi" finds "Bisi Adeyemi (head chef)", and the reverse); a different person who only shares a first word ("Tunde Nobody" vs "Tunde Okafor") is not a match, and several matches make the agent ask which one.
+  - Minimum gap between two regular payments to one person: 6 days for weekly, 27 days for monthly (`MIN_GAP_DAYS` in `lib/schedule.ts`). After a payday change, the agent never catches up a date on or before the person's latest paid date, and never pays a date within the gap after it; the plan and "Coming up" use the same rule. Reason: a changed payday paid people twice (the catch-up looked for the last date under the new rule, which was never a pay date). The cost: a change can push one payment later (paid Friday 13 Nov, payday moved to Monday: next paid Monday 23 Nov, not 16 Nov), and moving a monthly date earlier by more than a few days can skip that month (paid 30 Oct, date moved to the 25th: 25 Nov is 26 days later, so the next pay is 25 Dec). Doc line relied on: spec §3, "a minimum gap. The gap is 6 days for weekly people and 27 days for monthly people", the rule the Sui vault's standing orders will enforce.
+
 ## Still open
 
 - [x] Human: Agent API demo key in `.env` (checked 5 Nov: quota 100 agents/day); OK to create one unfunded mainnet agent owned by `stephentony.near` (HOT Wallet) for the M1 rule-rejection test
