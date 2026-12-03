@@ -1,7 +1,7 @@
 import { isOnPayoutHold, payoutHoldEndsAt, type Payee, type Payout, type Rules } from "./domain";
 import type { InvoiceView } from "./invoices";
 import { formatUsd } from "./money";
-import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter } from "./schedule";
+import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter, payWords } from "./schedule";
 import { chainName } from "./tokens";
 
 // Builds the week's payment plan from invoices that passed the checks and the
@@ -88,7 +88,7 @@ export function buildPlan(input: PlanInput): DraftPlan {
   const candidates: Candidate[] = [];
   const items: DraftItem[] = [];
 
-  // 1. Regular pay on each payee's own schedule (weekly, every other week, monthly), in the business's time zone.
+  // 1. Regular pay on each payee's own schedule (weekly or monthly), in the business's time zone.
   const today = localDay(now, rules.timeZone);
   const dueBy = input.dueBy ?? paydayOnOrAfter(today, rules.paydayWeekday);
   const handled = (key: string) => input.handledKeys?.has(key) ?? false;
@@ -106,7 +106,7 @@ export function buildPlan(input: PlanInput): DraftPlan {
       invoiceId: null,
       payeeId: p.id,
       payeeName: p.name,
-      forWhat: p.recurring.every === "week" ? "Weekly pay" : p.recurring.every === "two_weeks" ? "Pay (every 2 weeks)" : "Monthly pay",
+      forWhat: payWords(p.recurring),
       amountUsd: BigInt(p.recurring.amountUsd),
       payout: p.payout,
       due: `0000-${dueOn}`, // staff first

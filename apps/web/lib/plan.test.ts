@@ -142,11 +142,11 @@ describe("weekly plan", () => {
     expect(plan.items).toHaveLength(0);
   });
 
-  it("monthly pay (no day set) is due on the first payday of the month, and caught up once if missed", () => {
-    expect(placement(buildPlan(input({ payees: [cashier] })), "Monthly pay")).toMatchObject({ placement: "in", dueOn: "2026-11-06" });
+  it("monthly pay (no day set) is due on the business's monthly payday (the last working day of the month by default), and caught up once if missed", () => {
+    expect(placement(buildPlan(input({ payees: [cashier] })), "Monthly pay")).toMatchObject({ placement: "in", dueOn: "2026-10-30" });
     const week2 = new Date("2026-11-13T10:00:00Z");
-    expect(placement(buildPlan(input({ payees: [cashier], now: week2 })), "Monthly pay").dueOn).toBe("2026-11-06");
-    expect(buildPlan(input({ payees: [cashier], now: week2, handledKeys: new Set(["cashier@2026-11-06"]) })).items).toHaveLength(0);
+    expect(placement(buildPlan(input({ payees: [cashier], now: week2 })), "Monthly pay").dueOn).toBe("2026-10-30");
+    expect(buildPlan(input({ payees: [cashier], now: week2, handledKeys: new Set(["cashier@2026-10-30"]) })).items).toHaveLength(0);
   });
 
   it("the agent's run only takes what is due today; an invoice waits for the day before its due date", () => {

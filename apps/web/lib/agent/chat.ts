@@ -167,7 +167,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
         paid_in: isNairaPayout(p.payout)
           ? "naira to their Nigerian bank. Amounts are still set in US dollars; the owner pays them on Payments and they get naira at the day's rate"
           : `${p.payout.token.symbol} on ${chainName(p.payout.token.chain)}`,
-        regular_pay: p.recurring ? `${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules.paydayWeekday)}` : null,
+        regular_pay: p.recurring ? `${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules)}` : null,
         first_payment_needs_owner: !p.trustedAt,
       }));
     case "recent_payments": {

@@ -22,6 +22,7 @@ export function sampleRules(tokens: PayoutToken[]): Rules {
     treasury: t("USDC", "near"),
     payoutTokens: [t("USDC", "near"), t("USDT", "tron"), t("USDC", "base"), t("USDC", "sol")],
     paydayWeekday: 5, // Friday
+    monthlyPayday: 0,
     timeZone: "Africa/Lagos",
     frozen: false,
     autopilot: true,

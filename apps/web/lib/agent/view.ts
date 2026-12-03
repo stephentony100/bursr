@@ -3,7 +3,7 @@ import type { Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { listInvoices } from "../invoices";
-import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter } from "../schedule";
+import { addDays, invoiceDueOn, lastDueOn, localDay, nextDueOn, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
@@ -151,7 +151,7 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
     if (missed && !done.has(`${p.id}@${missed}`)) from = missed;
     for (let d = nextDueOn(p.recurring, rules, addedOn, from); d && d <= until; d = nextDueOn(p.recurring, rules, addedOn, addDays(d, 1))) {
       if (done.has(`${p.id}@${d}`)) continue;
-      const forWhat = p.recurring.every === "week" ? "Weekly pay" : p.recurring.every === "two_weeks" ? "Pay (every 2 weeks)" : "Monthly pay";
+      const forWhat = payWords(p.recurring);
       out.push({ dueOn: d, payeeName: p.name, forWhat, amountUsd: BigInt(p.recurring.amountUsd), payout: p.payout });
     }
   }

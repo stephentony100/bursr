@@ -165,7 +165,7 @@ function recurringFrom(f: FormData) {
   if (!amount) return null;
   const every = text(f, "recurringEvery");
   const amountUsd = dollars(f, "recurringAmount", "Regular pay");
-  if (every === "two_weeks") return { amountUsd, every: "two_weeks" as const };
+  if (every === "two_weeks") return { amountUsd, every: "week" as const };
   if (every === "month") {
     const day = text(f, "recurringDay");
     return day === "" ? { amountUsd, every: "month" as const } : { amountUsd, every: "month" as const, day: Math.min(28, Math.max(0, Number(day) || 0)) };

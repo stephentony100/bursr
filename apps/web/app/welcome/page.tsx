@@ -192,7 +192,7 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
                   <span className="font-medium">{p.name}</span>
                   <span className="text-muted">
                     {p.payout.token.symbol} on {chainName(p.payout.token.chain)}
-                    {p.recurring && ` · ${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules.paydayWeekday)}`}
+                    {p.recurring && ` · ${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules)}`}
                   </span>
                 </li>
               ))}

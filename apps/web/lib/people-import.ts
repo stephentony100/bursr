@@ -85,10 +85,9 @@ function categoryFrom(words: string): Payee["category"] | null {
   return null;
 }
 
-function everyFrom(words: string): "week" | "two_weeks" | "month" | null {
+function everyFrom(words: string): "week" | "month" | null {
   const w = norm(words);
   if (!w || w === "week" || w === "weekly") return "week";
-  if (w === "2weeks" || w === "twoweeks" || w === "fortnight" || w === "fortnightly" || w === "biweekly") return "two_weeks";
   if (w === "month" || w === "monthly") return "month";
   return null;
 }
@@ -139,7 +138,7 @@ export function readImport(text: string, tokens: PayoutToken[]): { rows: ImportR
       recurring = { amountUsd, every };
     }
     const input: PayeeInput = { name, category, payout: { token, address, memo: get(col.memo) || null }, prices: [], recurring };
-    const how = recurring ? `$${pay} every ${recurring.every === "two_weeks" ? "2 weeks" : recurring.every}` : "paid by invoice";
+    const how = recurring ? `$${pay} every ${recurring.every}` : "paid by invoice";
     return { line, name, input, problem: null, summary: `${category} · ${how} · ${token.symbol} on ${chainName(token.chain)}` };
   });
   return { rows, problem: null };

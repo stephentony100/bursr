@@ -32,6 +32,7 @@ export function rules(over: Partial<Rules> = {}): Rules {
     treasury: USDC_NEAR,
     payoutTokens: [USDC_NEAR, USDT_TRON, USDC_BASE],
     paydayWeekday: 5,
+    monthlyPayday: 0,
     timeZone: "Africa/Lagos",
     frozen: false,
     autopilot: true,
