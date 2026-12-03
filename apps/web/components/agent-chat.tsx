@@ -25,6 +25,7 @@ export function AgentChat({
   quickQuestions,
   privateModel,
   history = [],
+  waiting = null,
   personFields,
 }: {
   businessName: string;
@@ -32,6 +33,8 @@ export function AgentChat({
   privateModel: string | null;
   /** The saved conversation (lib/chat-log.ts), oldest first. */
   history?: SavedLine[];
+  /** Everything waiting for the owner's OK, server-rendered: approvals, naira payouts, money short for payday. Shown first in the pinned tray. */
+  waiting?: React.ReactNode;
   /** The People form's own fields (server components), for the add-person sheet over the chat. */
   personFields: React.ReactNode;
 }) {
@@ -161,7 +164,7 @@ export function AgentChat({
     );
   }
 
-  const waiting = lines.flatMap((l) => l.cards ?? []).filter((c) => !done[c.token]).reverse();
+  const waitingCards = lines.flatMap((l) => l.cards ?? []).filter((c) => !done[c.token]).reverse();
   // The card the sheet is open for may get superseded (a new chat turn, a refresh); if it's
   // gone (or already marked done), close the sheet instead of leaving it open over nothing.
   // Resolving straight to null during render, not in an effect: it settles in one step.
@@ -203,13 +206,14 @@ export function AgentChat({
         <div ref={end} />
       </div>
       <div className="border-t border-line px-4 py-3">
-        {waiting.length > 0 && (
+        {(waiting !== null || waitingCards.length > 0) && (
           <div className="mb-2 space-y-2" aria-label="Waiting for you">
             <p className="text-xs font-semibold text-muted">Waiting for you</p>
-            {waiting.slice(0, 3).map((c) => (
+            {waiting}
+            {waitingCards.slice(0, 3).map((c) => (
               <CardView key={`pin-${c.token}`} c={c} compact />
             ))}
-            {waiting.length > 3 && <p className="text-xs text-muted">+{waiting.length - 3} more above</p>}
+            {waitingCards.length > 3 && <p className="text-xs text-muted">+{waitingCards.length - 3} more above</p>}
           </div>
         )}
         <div className="mb-2 flex flex-wrap gap-1.5">
