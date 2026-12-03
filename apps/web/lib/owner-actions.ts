@@ -419,13 +419,21 @@ export async function approvePlan(db: PrismaClient, owner: OwnerSession, planId:
  * button) to someone already on their list. The owner's own confirmation is
  * the approval; the agent pays it at once, and the account's limits still apply.
  */
-export async function requestOneOffPayment(db: PrismaClient, owner: OwnerSession, input: { payeeId: string; amountUsd: bigint; note: string }) {
+export async function requestOneOffPayment(
+  db: PrismaClient,
+  owner: OwnerSession,
+  input: { payeeId: string; amountUsd: bigint; note: string; early?: { dueKey: string; dueOn: string; forWhat: string } },
+): Promise<{ planId: string; itemId: string }> {
   await assertOwner(db, owner);
   const payee = await getPayee(db, input.payeeId);
   if (!payee) throw new Error("That person isn't on your list. Only you can add someone, on the People page.");
   if (input.amountUsd <= 0n) throw new Error("The amount must be more than zero.");
-  const forWhat = input.note.trim().slice(0, 80) || "One-off payment";
+  const forWhat = input.early?.forWhat ?? (input.note.trim().slice(0, 80) || "One-off payment");
   const now = new Date();
+  if (input.early) {
+    const taken = await db.planItem.findFirst({ where: { dueKey: input.early.dueKey, placement: "in", payStatus: { notIn: ["failed", "refunded"] } } });
+    if (taken) throw new Error(`${payee.name}'s pay for that payday is already paid or on its way.`);
+  }
   const plan = await db.plan.create({
     data: {
       status: "approved",
@@ -435,7 +443,7 @@ export async function requestOneOffPayment(db: PrismaClient, owner: OwnerSession
       items: {
         create: [
           {
-            kind: "one_off",
+            kind: input.early ? "wages" : "one_off",
             payeeId: payee.id,
             payeeName: payee.name,
             forWhat,
@@ -443,18 +451,19 @@ export async function requestOneOffPayment(db: PrismaClient, owner: OwnerSession
             payout: JSON.stringify(payee.payout),
             placement: "in",
             needsOwnTap: false,
-            dueKey: `oneoff:${randomUUID()}`,
-            dueOn: now.toISOString().slice(0, 10),
+            dueKey: input.early?.dueKey ?? `oneoff:${randomUUID()}`,
+            dueOn: input.early?.dueOn ?? now.toISOString().slice(0, 10),
           },
         ],
       },
     },
+    include: { items: true },
   });
   // Practice mode: the owner's request is the approval. Live: the owner's wallet must have signed them in first
   // (the agent waits for that, and confirming in the wallet trusts them: lib/trust.ts).
   if (!isLiveBackend((await getAccountRecord(db))?.backend)) await trust(db, [payee.id]);
   await audit(db, owner, "plan_item_approved", `You asked the agent to pay ${payee.name} ${formatUsd(input.amountUsd)} (${forWhat})`, { planId: plan.id });
-  return plan.id;
+  return { planId: plan.id, itemId: plan.items[0].id };
 }
 
 /**

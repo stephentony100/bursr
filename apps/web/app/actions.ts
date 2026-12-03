@@ -57,7 +57,7 @@ import { trustSignedPayees } from "@/lib/trust";
 // lib/owner-actions.ts, which checks the owner again.
 
 /** `confirm`: saved, and the owner's wallet or passkey must now confirm it; the form asks straight away (components/forms.tsx). */
-export type FormResult = { ok: boolean; message: string; confirm?: "policy_update" } | null;
+export type FormResult = { ok: boolean; message: string; confirm?: "policy_update"; itemId?: string } | null;
 
 /** A saved change the owner confirms right where they made it (one tap, one wallet or passkey prompt). */
 type NeedsConfirm = { message: string; confirm: "policy_update" };
@@ -80,7 +80,7 @@ function monthlyPaydayFrom(f: FormData, existing: number | undefined): number {
   return Math.min(31, Math.max(0, Number.isFinite(value) ? value : 0));
 }
 
-async function run(fn: () => Promise<string | NeedsConfirm>): Promise<FormResult> {
+async function run(fn: () => Promise<string | NeedsConfirm | { message: string; itemId?: string }>): Promise<FormResult> {
   try {
     const out = await fn();
     revalidatePath("/", "layout");
@@ -530,13 +530,14 @@ export async function clearChatAction(): Promise<void> {
   revalidatePath("/agent");
 }
 
-export async function confirmCardAction(token: string): Promise<FormResult> {
+export async function confirmCardAction(token: string, sibling?: string): Promise<FormResult> {
   return run(async () => {
-    const message = await confirmCard((await appDb()), await requireOwner(), token);
-    await markCardDone(await appDb(), token, message);
+    const r = await confirmCard((await appDb()), await requireOwner(), token);
+    await markCardDone(await appDb(), token, r.message);
+    if (sibling) await markCardDone(await appDb(), sibling, r.message);
     followPayments();
     revalidatePath("/", "layout");
-    return message;
+    return r.itemId ? { message: r.message, itemId: r.itemId } : r.message;
   });
 }
 

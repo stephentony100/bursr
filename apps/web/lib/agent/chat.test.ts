@@ -4,7 +4,7 @@ import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } f
 import { createTestDb } from "../test-db";
 import type { quotePayout } from "../quotes";
 import { amountOutFor } from "../quotes";
-import { chat, confirmCard, ownerWords, ownerWroteAmount } from "./chat";
+import { chat, confirmCard, ownerWords, ownerWroteAmount, runToolForTest } from "./chat";
 
 const fakeQuote: typeof quotePayout = async (_t, payout, amountUsd) => {
   const out = amountOutFor(amountUsd, payout.token);
@@ -62,12 +62,31 @@ describe("chat with the agent", () => {
     await expect(confirmCard(t.db, stranger, r.cards[0].token, fakeQuote)).rejects.toThrow(/someone else/);
     await expect(confirmCard(t.db, owner, r.cards[0].token.replace(/.$/, "x"), fakeQuote)).rejects.toThrow(/expired/);
     const done = await confirmCard(t.db, owner, r.cards[0].token, fakeQuote);
-    expect(done).toMatch(/paying \d+ payment/);
+    expect(done.message).toMatch(/paying \d+ payment/);
     expect(await t.db.planItem.count({ where: { payStatus: "sent" } })).toBeGreaterThan(0);
   });
 
   it("a card is never accepted as a sign-in cookie", async () => {
     const r = await chat(t.db, owner, [{ role: "user", content: "Run payday now" }]);
     expect(sessionFromCookie(r.cards[0].token)).toBeNull();
+  });
+
+  it("someone not on the People list: no payment card, an Add button instead", async () => {
+    const { cards, out } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Tunde Nobody", amount_usd: "50" }, "Pay Tunde Nobody $50 for plumbing");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].addPerson).toBe("Tunde Nobody");
+    expect(JSON.stringify(out)).toMatch(/isn't on your People list/);
+  });
+
+  it("regular pay due within 3 days: the card asks extra or pay early; pay early skips that payday", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    await t.db.payee.update({ where: { id: p.id }, data: { trustedAt: new Date() } });
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`);
+    expect(cards[0].alt?.confirm).toBe("Pay early");
+    const r = await confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote);
+    const item = await t.db.planItem.findUniqueOrThrow({ where: { id: r.itemId! } });
+    expect(item.dueKey).toMatch(new RegExp(`^${p.id}@\\d{4}-\\d{2}-\\d{2}$`));
+    // The same pay date can't be paid early twice.
+    await expect(confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote)).rejects.toThrow(/already/i);
   });
 });

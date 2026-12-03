@@ -7,10 +7,10 @@ import { readEnv } from "../env";
 import { listInvoices } from "../invoices";
 import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "../money";
 import { openPayload, sealPayload, type OwnerSession } from "../owner";
-import { createInvite } from "../invites";
 import { requestOneOffPayment, setFrozen } from "../owner-actions";
+import { handledDueKeys } from "../plans";
 import type { quotePayout } from "../quotes";
-import { scheduleWords } from "../schedule";
+import { addDays, localDay, nextDueOn, payWords, scheduleWords } from "../schedule";
 import { getBusiness, listPayees } from "../store";
 import { chainName } from "../tokens";
 import { isNairaPayout } from "../naira-payee";
@@ -31,9 +31,8 @@ export interface ChatTurn {
 }
 
 export type CardAction =
-  | { kind: "pay"; payeeId: string; payeeName: string; amountUsd: string; note: string }
-  /** Someone not on the list yet: a link for them to fill in; the agent pays once the owner approves them. */
-  | { kind: "pay_new"; name: string; amountUsd: string; note: string }
+  | { kind: "pay"; payeeId: string; payeeName: string; amountUsd: string; note: string; early?: { dueKey: string; dueOn: string; forWhat: string } }
+  | { kind: "add_person"; name: string }
   | { kind: "run_payday" }
   | { kind: "pause"; pause: boolean };
 
@@ -42,6 +41,10 @@ export interface ActionCard {
   title: string;
   detail: string;
   confirm: string;
+  /** A second choice on the same card (e.g. "Pay early" next to "Extra on top"). Confirming either closes the card. */
+  alt?: { token: string; confirm: string };
+  /** "add_person": the button opens the add-person form over the chat instead of confirming on the server. */
+  addPerson?: string;
 }
 
 export interface ChatReply {
@@ -59,13 +62,8 @@ function card(action: CardAction, owner: OwnerSession): ActionCard {
   if (action.kind === "pay") {
     return { token, title: `Pay ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}`, detail: action.note || "One-off payment", confirm: "Yes, pay it" };
   }
-  if (action.kind === "pay_new") {
-    return {
-      token,
-      title: `Pay ${action.name} ${formatUsd(BigInt(action.amountUsd))} once`,
-      detail: `${action.note || "One-time job"}. ${action.name} isn't on your list yet: this makes a link for them to say where to be paid. You approve their details, then I pay them and take them off the list.`,
-      confirm: "Make their link",
-    };
+  if (action.kind === "add_person") {
+    return { token, title: `${action.name} isn't on your People list`, detail: "Add them first: type their details, or send them a link to fill in. Then ask me again.", confirm: `Add ${action.name}`, addPerson: action.name };
   }
   if (action.kind === "run_payday") return { token, title: "Run payday now", detail: "Pay everything due by the coming payday (routine payments go out at once).", confirm: "Run it" };
   return { token, title: action.pause ? "Pause all payments" : "Turn payments back on", detail: action.pause ? "Nothing goes out until you turn payments back on." : "The agent picks up anything that was waiting.", confirm: action.pause ? "Pause" : "Turn on" };
@@ -105,7 +103,7 @@ const TOOLS: ChatCompletionTool[] = [
     function: {
       name: "propose_payment",
       description:
-        "Propose a one-off payment to someone ALREADY on the owner's list, in US dollars, including people paid in naira to a bank (they receive naira at the day's rate). Only when the owner asked for it and wrote the amount in dollars themselves; if they gave an amount in naira, ask for it in dollars. Creates a confirmation card; nothing is paid until the owner confirms.",
+        "Propose a payment to someone ALREADY on the owner's People list, in US dollars, including people paid in naira to a bank (they receive naira at the day's rate). Only when the owner asked for it and wrote the amount in dollars themselves; if they gave an amount in naira, ask for it in dollars. If they aren't on the list, this shows the owner a button to add them; never offer to pay someone who isn't on the list. Creates a confirmation card; nothing is paid until the owner confirms.",
       parameters: {
         type: "object",
         properties: { payee_name: { type: "string" }, amount_usd: { type: "string", description: "Exactly as the owner wrote it, e.g. 20 or 20.50" }, note: { type: "string" } },
@@ -125,6 +123,7 @@ interface ToolContext {
   ownerWords: string;
   cards: ActionCard[];
   live: boolean;
+  now?: Date;
 }
 
 async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise<unknown> {
@@ -203,18 +202,29 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       }
       const wanted = String(args.payee_name ?? "").toLowerCase().trim();
       const people = await listPayees(db);
-      const matches = people.filter((p) => p.name.toLowerCase().includes(wanted) || wanted.includes(p.name.toLowerCase().split(" ")[0]));
+      const matches = people.filter((p) => p.name.toLowerCase().includes(wanted) || wanted === p.name.toLowerCase().split(" ")[0]);
       const amountUsd = parseUnits(amountText, USD_DECIMALS);
       if (matches.length > 1) return { error: `Several people match: ${matches.map((m) => m.name).join(", ")}. Ask which one.` };
       if (matches.length === 0) {
-        // Someone new: offer a one-time payment by link (the owner still approves them before anything is paid).
         const name = String(args.payee_name ?? "").trim().slice(0, 80);
         if (!name) return { error: "Ask the owner who to pay." };
-        ctx.cards.push(card({ kind: "pay_new", name, amountUsd: amountUsd.toString(), note: String(args.note ?? "").slice(0, 80) }, ctx.owner));
-        return { card: "shown to the owner", note: `${name} isn't on the list yet. The card makes a link for them to fill in; the owner approves their details, then the payment goes out and they come off the list.` };
+        ctx.cards.push(card({ kind: "add_person", name }, ctx.owner));
+        return { card: "shown to the owner", note: `${name} isn't on your People list. Only the owner can add people: tell them to add ${name} with the card, then ask again. Nothing is paid until then.` };
       }
-      ctx.cards.push(card({ kind: "pay", payeeId: matches[0].id, payeeName: matches[0].name, amountUsd: amountUsd.toString(), note: String(args.note ?? "").slice(0, 80) }, ctx.owner));
-      return { card: "shown to the owner", payee: matches[0].name, amount: formatUsd(amountUsd), note: "Tell the owner to confirm the card. Nothing is paid until they do." };
+      const p = matches[0];
+      const note = String(args.note ?? "").slice(0, 80);
+      const extra = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment") }, ctx.owner);
+      // Regular pay due within 3 days: extra on top, or their pay early (which skips that payday)?
+      const today = localDay(ctx.now ?? new Date(), rules.timeZone);
+      const due = p.recurring ? nextDueOn(p.recurring, rules, localDay(new Date(p.addedAt), rules.timeZone), today) : null;
+      const handled = due ? await handledDueKeys(db) : new Set<string>();
+      if (p.recurring && due && due <= addDays(today, 3) && !handled.has(`${p.id}@${due}`)) {
+        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey: `${p.id}@${due}`, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner);
+        ctx.cards.push({ ...extra, detail: `${p.name} gets paid ${DAY(due)}. Is this extra on top, or their pay early? Paying early means I skip them that day.`, confirm: "Extra on top", alt: { token: early.token, confirm: "Pay early" } });
+      } else {
+        ctx.cards.push(extra);
+      }
+      return { card: "shown to the owner", payee: p.name, amount: formatUsd(amountUsd), note: "Tell the owner to confirm the card. Nothing is paid until they do." };
     }
     case "propose_run_payday":
       ctx.cards.push(card({ kind: "run_payday" }, ctx.owner));
@@ -228,6 +238,12 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       return { error: `Unknown tool ${name}` };
   }
 }
+
+/** Test hook: run one tool as the model would. */
+export const runToolForTest = (db: PrismaClient, owner: OwnerSession, name: string, args: unknown, words: string, now?: Date) => {
+  const cards: ActionCard[] = [];
+  return runTool(name, JSON.stringify(args), { db, owner, lastUserMessage: words, ownerWords: words, cards, live: false, now }).then((out) => ({ out, cards }));
+};
 
 // --- the conversation --------------------------------------------------------
 
@@ -318,26 +334,22 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
 
 const CardPayload = z.object({ owner: z.string(), action: z.any() });
 
-export async function confirmCard(db: PrismaClient, owner: OwnerSession, token: string, quote?: typeof quotePayout): Promise<string> {
+export async function confirmCard(db: PrismaClient, owner: OwnerSession, token: string, quote?: typeof quotePayout): Promise<{ message: string; itemId?: string }> {
   const payload = CardPayload.safeParse(openPayload(token));
   if (!payload.success) throw new Error("This card has expired. Ask again.");
   if (payload.data.owner !== owner.accountId) throw new Error("This card was made for someone else.");
   const action = payload.data.action as CardAction;
   if (action.kind === "pay") {
-    await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment" });
-    const r = await runAgent(db, { quote });
-    return r.sent ? `Paying ${action.payeeName} now. You'll see it arrive in the feed.` : `Asked the agent to pay ${action.payeeName}. Watch the feed for how it goes.`;
+    const { itemId } = await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment", early: action.early });
+    await runAgent(db, { quote });
+    return { message: `Paying ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}.`, itemId };
   }
-  if (action.kind === "pay_new") {
-    const invite = await createInvite(db, owner, { name: action.name, category: "supplier", recurring: null, oneOff: { amountUsd: action.amountUsd, note: action.note || "One-time job", removeAfterPaid: true } });
-    const link = `${readEnv().NEXT_PUBLIC_APP_URL.replace(/\/$/, "")}/join/${invite.token}`;
-    return `Send ${invite.name} this link: ${link} When they've sent their details, approve them on People${readEnv().BURSAR_MODE === "live" ? " and confirm" : ""}, and I'll pay them ${formatUsd(BigInt(action.amountUsd))} straight away.`;
-  }
+  if (action.kind === "add_person") throw new Error("Add them with the form, then ask again.");
   if (action.kind === "run_payday") {
     const r = await runAgent(db, { dueBy: "payday", quote });
-    return r.newPayments || r.attempted ? `The agent is paying ${r.attempted} payment${r.attempted === 1 ? "" : "s"}; ${r.needsOwner} need your OK.` : "Nothing is due yet.";
+    return { message: r.newPayments || r.attempted ? `The agent is paying ${r.attempted} payment${r.attempted === 1 ? "" : "s"}; ${r.needsOwner} need your OK.` : "Nothing is due yet." };
   }
   if (readEnv().BURSAR_MODE === "live") throw new Error("In live mode, pause from Limits: you confirm it with your passkey or wallet.");
   await setFrozen(db, owner, action.pause);
-  return action.pause ? "All payments are paused." : "Payments are back on.";
+  return { message: action.pause ? "All payments are paused." : "Payments are back on." };
 }
