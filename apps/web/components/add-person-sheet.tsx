@@ -4,10 +4,11 @@ import { useRouter } from "next/navigation";
 import { useActionState, useEffect, useRef } from "react";
 import { addPersonFromChatAction } from "@/app/actions";
 import type { FormResult } from "@/app/actions";
+import { addPersonOutcome, type AddPersonOutcome } from "@/components/add-person-outcome";
 import { confirmIfNeeded } from "@/components/forms";
 
 // "Add Tunde" from a chat card: the People form, over the chat. Only the owner
-// adds people; once saved, the chat asks the agent again.
+// adds people; once saved, the sheet closes and (once confirmed) the chat asks the agent again.
 
 export function AddPersonSheet({
   name,
@@ -20,7 +21,8 @@ export function AddPersonSheet({
   /** The add-person card's token, so saving can mark that card done. */
   token: string;
   fields: React.ReactNode;
-  onDone: () => void;
+  /** Called once the person is saved: re-ask the payment, or (wallet confirm dismissed) show `note` in the chat. */
+  onDone: (outcome: Extract<AddPersonOutcome, { kind: "added" }>) => void;
   onClose: () => void;
 }) {
   const router = useRouter();
@@ -28,9 +30,11 @@ export function AddPersonSheet({
   const [state, action, pending] = useActionState(async (prev: FormResult, f: FormData) => {
     const saved = await addPersonFromChatAction(prev, f);
     // Live mode: a new payee may need the owner's wallet or passkey to confirm, same tap as
-    // the People page. Only once that confirms (or none was needed) do we close and re-ask.
+    // the People page. Saved means they're on the list: the sheet closes either way (a second
+    // Add would make them twice); the payment is asked again only once the confirm went through.
     const r = await confirmIfNeeded(saved, router);
-    if (r?.ok) onDone();
+    const outcome = addPersonOutcome(saved, r);
+    if (outcome.kind === "added") onDone(outcome);
     return r;
   }, null);
 

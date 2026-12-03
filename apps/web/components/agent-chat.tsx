@@ -251,10 +251,12 @@ export function AgentChat({
           token={adding.token}
           fields={personFields}
           onClose={() => setAdding(null)}
-          onDone={() => {
+          onDone={(outcome) => {
             const a = adding;
             setDone((d) => ({ ...d, [a.token]: { message: `${a.name} is on your People list.`, ok: true } }));
             setAdding(null);
+            // Saved, but the wallet didn't confirm them yet: say so here; they can't be paid until it does.
+            if (outcome.note) return setLines((l) => [...l, { role: "assistant", content: outcome.note! }]);
             const last = [...lines].reverse().find((l) => l.role === "user");
             if (last) void ask(last.content);
             else void ask(`Pay ${a.name}`);

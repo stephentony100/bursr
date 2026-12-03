@@ -559,7 +559,11 @@ export async function paymentStatusAction(itemId: string): Promise<{ status: "se
   return { status: "sending", text: "Sending…", receipt: null };
 }
 
-/** "Add <name>" from a chat card: same fields and rules as the People page's add form, without redirecting. Marks the add-person card done when it came from one. */
+/**
+ * "Add <name>" from a chat card: same fields and rules as the People page's add form, without redirecting.
+ * Marks the add-person card done once saved, before any wallet confirm: the sheet closes on save too
+ * (components/add-person-outcome.ts), so the person can never be added twice from one card.
+ */
 export async function addPersonFromChatAction(_prev: FormResult, f: FormData): Promise<FormResult> {
   return run(async () => {
     const name = text(f, "name");
