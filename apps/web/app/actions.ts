@@ -209,7 +209,9 @@ export async function updatePayeeAction(_prev: FormResult, f: FormData): Promise
       name: text(f, "name"),
       category: PayeeCategory.parse(text(f, "category")),
       prices: parsePrices(text(f, "prices")),
-      ...payKindFrom((n) => text(f, n)),
+      // The edit form shows their current regular pay in the amount box: switching them to one-time or
+      // invoice ends that regular pay, so the box's old figure is not an amount the owner typed for it.
+      ...payKindFrom((n) => (n === "payAmount" && !["week", "month"].includes(text(f, "payKind")) ? "" : text(f, n))),
     });
     return "Saved.";
   });

@@ -12,8 +12,17 @@ describe("how a person is paid, from the form", () => {
   });
 
   it("one-time and by invoice have no regular pay", () => {
-    expect(payKindFrom(form({ payKind: "once", payAmount: "50" }))).toEqual({ recurring: null, oneTime: true });
+    expect(payKindFrom(form({ payKind: "once" }))).toEqual({ recurring: null, oneTime: true });
     expect(payKindFrom(form({ payKind: "invoice" }))).toEqual({ recurring: null, oneTime: false });
+    expect(payKindFrom(form({}))).toEqual({ recurring: null, oneTime: false }); // the form's default: by invoice
+  });
+
+  it("an amount typed for one-time or by invoice is never dropped silently", () => {
+    const message = "Choose Every week or Every month to set regular pay.";
+    expect(() => payKindFrom(form({ payKind: "once", payAmount: "50" }))).toThrow(message);
+    expect(() => payKindFrom(form({ payKind: "invoice", payAmount: "80" }))).toThrow(message);
+    expect(() => payKindFrom(form({ payAmount: "80" }))).toThrow(message);
+    expect(payKindFrom(form({ payKind: "invoice", payAmount: " " }))).toEqual({ recurring: null, oneTime: false });
   });
 
   it("asks for an amount and a sensible day", () => {
