@@ -11,7 +11,7 @@ import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "..
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
 import { say, sayOnce } from "./say";
-import { paydayNeed } from "./view";
+import { soonNeed } from "./view";
 import { pendingChanges } from "../pending-changes";
 import { trustSignedPayees } from "../trust";
 import { applyPlatformFee } from "../platform-fee";
@@ -150,15 +150,18 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     if (woke.count) await say(db, "agent_run", `Trying the ${woke.count} payment${woke.count === 1 ? "" : "s"} that ${woke.count === 1 ? "was" : "were"} waiting for money now.`);
   }
   await db.setting.upsert({ where: { key: "agent_last_balance" }, update: { value: held.toString() }, create: { key: "agent_last_balance", value: held.toString() } });
-  const need = await paydayNeed(db, held, now);
+  // What the next 2 days need (a missed day counts as due today).
+  const need = await soonNeed(db, held, now);
+  const today = localDay(now, rules.timeZone);
   // Money just moved into the private balance shows on the next check: no "add money" warning in this run.
-  if (!shieldedNow && need && need.short > 0n && daysUntil(localDay(now, rules.timeZone), need.payday) <= 2) {
+  if (!shieldedNow && need && need.short > 0n && daysUntil(today, need.payday) <= 2) {
+    const when = need.payday === today ? "Today's pay" : `Payday (${dayWords(need.payday)})`;
     await sayOnce(
       db,
       `short:${need.payday}`,
       20 * HOUR,
       "needs_money",
-      `Payday (${dayWords(need.payday)}) needs ${formatUsd(need.due)} and your Bursr wallet holds ${formatUsd(held)}. Please add ${formatUsd(need.short)} so nobody waits.`,
+      `${when} needs ${formatUsd(need.due)} and your Bursr wallet holds ${formatUsd(held)}. Please add ${formatUsd(need.short)} so nobody waits.`,
     );
   }
 
@@ -182,7 +185,6 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
 
   // 4. What is due: a new run of payments (autopilot), approved by the agent for routine ones.
   if (rules.autopilot) {
-    const today = localDay(now, rules.timeZone);
     // On a payday the agent pays from 08:00 business time; before that, only catch-ups from earlier days.
     const dueBy = options.dueBy === "payday" ? paydayOnOrAfter(today, rules.paydayWeekday) : localHour(now, rules.timeZone) >= PAY_FROM_HOUR ? today : addDays(today, -1);
     const run = await prepareAgentRun(db, now, dueBy, quote);
@@ -216,11 +218,12 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       payStatus: { in: ["planned", "waiting"] },
       OR: [{ retryAt: null }, { retryAt: { lte: now } }],
     },
-    orderBy: [{ dueOn: "asc" }, { id: "asc" }],
+    // Longest-due first, then in People-list order (by name).
+    orderBy: [{ dueOn: "asc" }, { payeeName: "asc" }, { id: "asc" }],
   });
   // Pay whoever fits, in full: longest-due first; the rest wait for money (no partial payments).
-  const t0 = rules.treasury;
-  let left = rescale((await account.status()).balances[t0.assetId] ?? 0n, t0.decimals, USD_DECIMALS);
+  // Nothing between step 2 and here spends (plan building only asks for prices), so step 2's balance still holds.
+  let left = held;
   const heldForMoney: { name: string; amount: bigint }[] = [];
   for (const row of ready) {
     // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
@@ -241,12 +244,17 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       }
     }
     const amount = BigInt(row.amountUsd);
-    if (amount > left) {
-      heldForMoney.push({ name: row.payeeName, amount });
-      await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
-      continue;
+    // Only payments not tried yet (or last refused for money) need the wallet's money now. One already under
+    // way (e.g. its exchange ran) may send what it already holds: payItem decides, and handles a shortfall itself.
+    const fresh = row.payStatus === "planned" || row.payCode === "funds";
+    if (fresh) {
+      if (amount > left) {
+        heldForMoney.push({ name: row.payeeName, amount });
+        await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
+        continue;
+      }
+      left -= amount;
     }
-    left -= amount;
     const plan = await getPlan(db, row.planId);
     const item = plan?.items.find((i) => i.id === row.id);
     if (!item) continue;
@@ -257,13 +265,35 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     if (status === "sent") report.sent++;
     else if (status === "waiting") report.waiting++;
     else if (status === "failed") report.failed++;
+    if (status === "waiting") {
+      // Refused for money (the exchange costs a little more than the face amount): the wallet can't cover
+      // more this run. It waits for money; new money wakes it at once (step 2), so no retry every 2 minutes.
+      const after = await db.planItem.findUnique({ where: { id: row.id }, select: { payCode: true } });
+      if (after?.payCode === "funds") {
+        heldForMoney.push({ name: row.payeeName, amount });
+        left = 0n;
+        await db.planItem.update({ where: { id: row.id }, data: { retryAt: new Date(now.getTime() + 30 * 60_000) } });
+      }
+    }
   }
 
   if (heldForMoney.length) {
     const owed = heldForMoney.reduce((a, h) => a + h.amount, 0n);
-    const names = heldForMoney.map((h) => h.name).join(", ");
-    await sayOnce(db, `held:${localDay(now, rules.timeZone)}:${heldForMoney.length}`, 20 * HOUR, "needs_money",
-      `Your Bursr wallet is short, so I paid who I could. Add ${formatUsd(owed - left)} to pay ${names}. I'll pay them as soon as it arrives.`);
+    const names = [...new Set(heldForMoney.map((h) => h.name))].join(", ");
+    // What is really left: payments sent this run also paid exchange fees that `left` doesn't count.
+    let avail = left;
+    try {
+      const balanceNow = rescale((await account.status()).balances[treasury.assetId] ?? 0n, treasury.decimals, USD_DECIMALS);
+      if (balanceNow < avail) avail = balanceNow;
+    } catch {
+      // Keep the estimate.
+    }
+    // Enough to pay them: what they're owed plus 2% for cross-chain fees, rounded up to the cent; never $0.
+    const CENT = 10_000n;
+    let toAdd = (owed * 102n) / 100n - avail;
+    toAdd = toAdd <= 0n ? CENT : ((toAdd + CENT - 1n) / CENT) * CENT;
+    await sayOnce(db, `held:${today}:${toAdd}`, 20 * HOUR, "needs_money",
+      `Your Bursr wallet is short, so I paid who I could. Add ${formatUsd(toAdd)} to pay ${names}. I'll pay them as soon as it arrives.`);
   }
 
   await closeFinishedPlans(db);

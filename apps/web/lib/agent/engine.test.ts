@@ -8,6 +8,7 @@ import { addPracticeMoney } from "../funding";
 import { getBusiness } from "../store";
 import { createTestDb } from "../test-db";
 import { runAgent } from "./engine";
+import { paydayNeed, soonNeed } from "./view";
 
 // The agent on its own, in practice mode: it pays routine payments, hands
 // exceptions to the owner, waits out problems and never pays twice.
@@ -117,7 +118,9 @@ describe("the agent on autopilot", () => {
     const wednesday = new Date("2026-11-11T09:00:00Z"); // payday is Friday 13 Nov, but last Friday (6 Nov) is still unpaid in this fresh test
     await runAgent(t.db, { now: wednesday, quote: fakeQuote });
     const warn = (await agentLog()).find((e) => e.kind === "needs_money");
-    expect(warn?.message).toMatch(/Payday \(Fri 6 Nov\) needs \$\d.* holds \$1\.00\. Please add/);
+    // The missed Friday is due now: the warning speaks of today, never of a date already past.
+    expect(warn?.message).toMatch(/^Today's pay needs \$\d.* holds \$1\.00\. Please add/);
+    expect(warn?.message).not.toMatch(/6 Nov/);
 
     await addPracticeMoney(t.db, "500");
     await runAgent(t.db, { now: wednesday, quote: fakeQuote });
@@ -149,22 +152,66 @@ describe("the agent on autopilot", () => {
   });
 
   it("short on payday: pays whoever fits in full, longest-due first, holds the rest and says how much to add", async () => {
-    await setBalanceUsd(t.db, 0n); // empty the practice wallet (helper below)
-    await run(); // creates the run; nothing fits
-    // Isolate the wages scenario from the sample business's own invoices and platform fee, which
-    // would otherwise also compete for the same short balance. Marking them "sent" (not deleting
-    // them) keeps their dueKey marked handled, so the next run doesn't recreate them.
+    const friday = new Date("2026-11-13T07:05:00Z"); // 08:05 in Lagos, payday
+    await setBalanceUsd(t.db, 0n);
+    await runAgent(t.db, { now: friday, quote: fakeQuote }); // creates the run; nothing fits
+    // Only Bisi (older, a catch-up) and Amaka (due today, twice) are left to pay.
+    await t.db.planItem.updateMany({ where: { NOT: { payeeName: { in: ["Bisi Adeyemi (head chef)", "Amaka Eze (cashier)"] } } }, data: { payStatus: "sent" } });
+    const bisi = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Bisi Adeyemi (head chef)" } });
+    await t.db.planItem.update({ where: { id: bisi.id }, data: { dueOn: "2026-11-06" } });
+    const amaka = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Amaka Eze (cashier)" } });
+    await t.db.planItem.create({ data: { ...amaka, id: undefined, dueKey: `${amaka.dueKey}:extra`, forWhat: "Extra shift" } });
+    // $225: Bisi ($220 + the 1% exchange) fits; by name Amaka would come first, but Bisi has waited longer.
+    await setBalanceUsd(t.db, 225_000_000n);
+    await runAgent(t.db, { now: new Date(friday.getTime() + 3 * 60_000), quote: fakeQuote });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: bisi.id } })).toMatchObject({ payStatus: "sent" });
+    const amakas = await t.db.planItem.findMany({ where: { payeeName: "Amaka Eze (cashier)" } });
+    expect(amakas).toHaveLength(2);
+    expect(amakas.every((i) => i.payStatus === "waiting" && i.payCode === "funds")).toBe(true);
+    const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1)!;
+    // $240 owed + 2% for exchange fees, less the $2.80 left after Bisi's $222.20 exchange.
+    expect(asked).toMatch(/Add \$242\.00 to pay Amaka Eze \(cashier\)\. /);
+    expect(asked.match(/Amaka/g)).toHaveLength(1);
+  });
+
+  it("a payment whose exchange already ran is tried again, not held for money", async () => {
+    const friday = new Date("2026-11-13T07:05:00Z");
+    await setBalanceUsd(t.db, 0n);
+    await runAgent(t.db, { now: friday, quote: fakeQuote });
+    await t.db.planItem.updateMany({ where: { NOT: { payeeName: "Tunde Okafor (server)" } }, data: { payStatus: "sent" } });
+    const tunde = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } });
+    await t.db.planItem.update({ where: { id: tunde.id }, data: { payStatus: "waiting", payCode: "transient", attempts: 1, retryAt: null, payReason: "The send didn't go through." } });
+    await setBalanceUsd(t.db, 50_000_000n); // less than Tunde's $110: an untried payment would wait for money
+    const r = await runAgent(t.db, { now: new Date(friday.getTime() + 3 * 60_000), quote: fakeQuote });
+    expect(r.attempted).toBe(1);
+    expect((await agentLog()).some((e) => e.message.startsWith("Started again: paying Tunde Okafor (server)"))).toBe(true);
+    expect((await t.db.planItem.findUniqueOrThrow({ where: { id: tunde.id } })).attempts).toBe(2); // payItem ran
+  });
+
+  it("a payment the wallet can't cover once fees are added waits for money, is named in 'add money', and isn't retried every 2 minutes", async () => {
+    const friday = new Date("2026-11-13T07:05:00Z");
+    await setBalanceUsd(t.db, 0n);
+    await runAgent(t.db, { now: friday, quote: fakeQuote });
     await t.db.planItem.updateMany({ where: { kind: { not: "wages" } }, data: { payStatus: "sent" } });
-    // Exactly one person's pay, plus the cross-chain quote's own small buffer (the fake quote in
-    // this file adds 1%) so the single payment that fits isn't refused a cent short.
-    const sw = await smallestWageUsd();
-    await setBalanceUsd(t.db, (sw * 101n) / 100n + 1n);
-    await run(new Date(Date.now() + 3 * 60_000));
-    const items = await t.db.planItem.findMany({ where: { kind: "wages" } });
-    expect(items.filter((i) => ["sent", "delivered"].includes(i.payStatus))).toHaveLength(1);
-    expect(items.filter((i) => i.payStatus === "waiting" && i.payCode === "funds").length).toBe(items.length - 1);
-    const said = (await agentLog()).map((e) => e.message).join("\n");
-    expect(said).toMatch(/Add \$[\d,.]+ to pay /);
+    // Wages are $450 at face value but $454.50 once exchanged: $452 passes the face-value check for all three.
+    await setBalanceUsd(t.db, 452_000_000n);
+    const at = new Date(friday.getTime() + 3 * 60_000);
+    await runAgent(t.db, { now: at, quote: fakeQuote });
+    const tunde = await t.db.planItem.findFirstOrThrow({ where: { payeeName: "Tunde Okafor (server)" } }); // last by name
+    expect(tunde).toMatchObject({ payStatus: "waiting", payCode: "funds" });
+    expect(Math.abs(tunde.retryAt!.getTime() - (at.getTime() + 30 * 60_000))).toBeLessThan(60_000);
+    const asked = (await agentLog()).map((e) => e.message).filter((m) => /^Your Bursr wallet is short/.test(m)).at(-1)!;
+    expect(asked).toMatch(/Add \$[\d,.]+ to pay Tunde Okafor \(server\)\. /);
+  });
+
+  it("the Wallet page's figure covers everything due by the coming payday; the agent's 2-day check covers the next 2 days", async () => {
+    const monday = new Date("2026-11-09T09:00:00Z");
+    const week = (await paydayNeed(t.db, 0n, monday))!;
+    const soon = (await soonNeed(t.db, 0n, monday))!;
+    expect(week.payday).toBe("2026-11-13");
+    expect(week.due).toBeGreaterThanOrEqual(soon.due + 450_000_000n); // includes Friday's $450 of wages
+    expect(soon.payday).toBe("2026-11-09"); // last Friday's missed pay is due today, not "Fri 6 Nov"
+    expect(soon.short).toBe(soon.due);
   });
 
   it("never takes anyone off the list after paying them", async () => {
