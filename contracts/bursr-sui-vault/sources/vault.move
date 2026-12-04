@@ -361,18 +361,19 @@ public fun owner_pay<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amou
     send(vault, key, to, amount, BY_OWNER, b"", 0, NO_KIND, ctx);
 }
 
-/// An owner pays a person's standing-order period: any period (also a past one
-/// the agent may no longer pay), any amount, to any address, not bound by the
-/// agent's caps, the pause, the order's amount or the period window, but each
-/// key only once. The person must have an order record, else `ENoOrder`; a
+/// An owner pays a person's standing-order period: any past period (also one
+/// the agent may no longer pay), this period or the next one, but never
+/// further ahead (`EPeriodTooFar`, as for the agent). Any amount, to any
+/// address, not bound by the agent's caps, the pause or the order's amount,
+/// but each key only once. The person must have an order record, else `ENoOrder`; a
 /// removed order (amount 0) still has one, and an owner may mark it, so adding
 /// it again can't let the agent pay that period. The period is marked as paid
 /// and never moves back: `last_period` and `paid_through_day` only go up, so
-/// the agent can't pay a period an owner already paid. `clock` is unused today;
-/// it is in the signature so later rules can use it without a new function.
+/// the agent can't pay a period an owner already paid; the one-period-ahead
+/// limit keeps a mistaken period from blocking the order for long.
 public fun owner_pay_order<T>(
     vault: &mut Vault<T>,
-    _clock: &Clock,
+    clock: &Clock,
     key: vector<u8>,
     person: vector<u8>,
     period: u64,
@@ -386,8 +387,12 @@ public fun owner_pay_order<T>(
     assert!(!table::contains(&vault.used_keys, key), EAlreadyPaid);
     assert!(balance::value(&vault.balance) >= amount, ELowBalance);
     assert!(table::contains(&vault.orders, person), ENoOrder);
+    let now = clock::timestamp_ms(clock);
+    let tz = vault.tz_shifted_min;
     let kind = {
         let order = table::borrow_mut(&mut vault.orders, person);
+        let current = periods::period_of(order.kind, now, tz);
+        assert!(period <= current + 1, EPeriodTooFar);
         let through = periods::last_day_of(order.kind, period);
         if (!order.paid || period > order.last_period) { order.last_period = period };
         if (!order.paid || through > order.paid_through_day) { order.paid_through_day = through };

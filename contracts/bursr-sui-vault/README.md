@@ -43,11 +43,11 @@ The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred
 `owner_pay_order(vault, clock, key, person, period, to, amount)` is how an owner pays a person's week or month: a catch-up for a past period, or a period paid by hand.
 
 - Owner-only, with the version check. The key is single-use and shared with every other payment and withdrawal (`EAlreadyPaid`).
-- Not bound by the agent's caps, the pause, the order's amount or the period window: any period, also a past one, any amount up to the balance (`ELowBalance`), to any address. It doesn't count toward the 7-day cap.
+- Not bound by the agent's caps, the pause or the order's amount: any amount up to the balance (`ELowBalance`), to any address. It doesn't count toward the 7-day cap.
+- Any past period, this period or the next one; further ahead aborts `EPeriodTooFar` (15), worked out as for `pay_order` (the order's kind, the vault's time zone).
 - The person needs an order record, else `ENoOrder` (12). A removed order (amount 0) still has its record, and an owner may still pay and mark it: re-adding the order then can't let the agent pay that period again. (Paying it with plain `owner_pay` would leave no mark.)
 - It marks the order: `paid = true`, `last_period = max(last_period, period)`, `paid_through_day = max(paid_through_day, last day of period)`. Neither ever moves back, so paying an old period after a later one is harmless, and the agent's `pay_order` for any period up to `last_period` aborts `EPeriodPaid` (14).
-- Careful with the period: the mark only goes up and an owner can't undo it. A period far in the future stops the agent paying that order until then; the way out is a new order under a new person id. The app must only send periods it means.
-- `clock` is unused today; it is in the signature so later rules can use it.
+- The mark only goes up and an owner can't undo it, which is why an owner can pay at most one period ahead: a mistaken period can mark at most the next period as paid (and, as with the agent paying ahead, the agent then can't pay this period either).
 - Emits `Paid` with `by` = `BY_OWNER_ORDER` (3).
 
 ## Events
@@ -109,7 +109,7 @@ These are an interface the web app depends on; they are never renumbered.
 | 12 | `ENoOrder` | No standing order for this person (or it was removed) |
 | 13 | `EOverOrder` | Over the person's standing-order amount |
 | 14 | `EPeriodPaid` | This week or month is already paid |
-| 15 | `EPeriodTooFar` | More than one period ahead |
+| 15 | `EPeriodTooFar` | More than one period ahead (agent or owner) |
 | 16 | `ELastOwner` | The last owner can't be removed |
 | 17 | `EBadKind` | Standing order must be weekly (0) or monthly (1) |
 | 18 | `EAgentIsOwner` | The agent can't be an owner |

@@ -1029,7 +1029,7 @@ fun an_owner_paying_an_old_week_never_moves_the_record_back() {
 }
 
 #[test]
-fun an_owner_order_payment_ignores_caps_pause_amount_and_window() {
+fun an_owner_order_payment_ignores_caps_pause_and_amount() {
     let (mut s, clock) = start();
     with_weekly_order(&mut s); // $80 a week; caps are $100 / $300
     ts::next_tx(&mut s, OWNER);
@@ -1038,8 +1038,8 @@ fun an_owner_order_payment_ignores_caps_pause_amount_and_window() {
         vault::freeze_payments(&mut v, ts::ctx(&mut s));
         ts::return_shared(v);
     };
-    let far = this_week(&clock) + 5;
-    owner_pays_order(&mut s, &clock, b"own-1", far, 150 * USD); // over $80, over $100, paused, 5 weeks ahead
+    let far = this_week(&clock) + 1;
+    owner_pays_order(&mut s, &clock, b"own-1", far, 150 * USD); // over $80, over $100, paused, next week
     ts::next_tx(&mut s, OWNER);
     {
         let v = ts::take_shared<Vault<USDC>>(&s);
@@ -1325,5 +1325,40 @@ fun paid_through_day_aborts_without_an_order_record() {
     let v = ts::take_shared<Vault<USDC>>(&s);
     vault::order_paid_through_day(&v, b"nobody");
     ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodTooFar)]
+fun an_owner_cant_pay_an_order_two_periods_ahead() {
+    let (mut s, clock) = start();
+    with_weekly_order(&mut s);
+    owner_pays_order(&mut s, &clock, b"own-1", this_week(&clock) + 2, 80 * USD);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodTooFar)]
+fun an_owner_cant_pay_a_monthly_order_two_months_ahead() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::month());
+    owner_pays_order(&mut s, &clock, b"own-1", this_month(&clock) + 2, 50 * USD);
+    finish(s, clock);
+}
+
+#[test]
+fun an_owner_may_pay_an_order_one_period_ahead() {
+    let (mut s, clock) = start();
+    with_weekly_order(&mut s);
+    let next = this_week(&clock) + 1;
+    owner_pays_order(&mut s, &clock, b"own-1", next, 80 * USD);
+    ts::next_tx(&mut s, OWNER);
+    {
+        let v = ts::take_shared<Vault<USDC>>(&s);
+        let (_, _, paid, last) = vault::order(&v, b"tunde");
+        assert!(paid && last == next, 0);
+        assert!(vault::order_paid_through_day(&v, b"tunde") == periods::last_day_of(periods::week(), next), 1);
+        ts::return_shared(v);
+    };
     finish(s, clock);
 }
