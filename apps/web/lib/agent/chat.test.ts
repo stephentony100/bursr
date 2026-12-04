@@ -123,6 +123,18 @@ describe("chat with the agent", () => {
     expect(await t.db.planItem.findMany({ where: { dueKey: `${p.id}@${friday}` } })).toHaveLength(1);
   });
 
+  it("pay early is offered only for a payday the agent would pay: not one in a week already paid", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    // Paid Monday 16 Nov (the payday was Monday); the business is back on Friday, so Friday 20th's week is paid.
+    const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
+    await t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: p.id, payeeName: p.name, forWhat: "Weekly pay", amountUsd: "1000000", payout: p.payout, placement: "in", payStatus: "delivered", dueKey: `${p.id}@2026-11-16`, dueOn: "2026-11-16" },
+    });
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, new Date("2026-11-18T10:00:00Z"));
+    expect(cards[0].alt).toBeUndefined(); // Fri 20 Nov won't be paid; Fri 27 Nov is more than 3 days away
+    expect(cards[0].confirm).toBe("Yes, pay it");
+  });
+
   it("a card works once: confirming an already-used token is refused", async () => {
     const r = await chat(t.db, owner, [{ role: "user", content: "Run payday now" }]);
     const token = r.cards[0].token;

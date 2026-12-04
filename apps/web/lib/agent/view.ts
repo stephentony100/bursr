@@ -3,7 +3,7 @@ import type { Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { listInvoices } from "../invoices";
-import { addDays, clearOfLastPay, invoiceDueOn, lastDueOn, latestPaidDates, localDay, nextDueOn, paydayOnOrAfter, payWords } from "../schedule";
+import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
@@ -142,8 +142,8 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
     db.planItem.findMany({ where: { dueKey: { not: null }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { dueKey: true } }),
   ]);
   const done = new Set(handled.map((h) => h.dueKey!));
-  // As the plan does (lib/plan.ts): after a payday change, nothing on or before the last pay, nor within the minimum gap after it.
-  const latestPaid = latestPaidDates(done);
+  // As the plan does (lib/plan.ts): after a payday change, nothing on or before the last pay, and once per week or month.
+  const paidDates = paidDatesByPayee(done);
   const out: Upcoming[] = [];
   for (const p of payees) {
     if (!p.recurring) continue;
@@ -152,7 +152,7 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
     const missed = lastDueOn(p.recurring, rules, addedOn, addDays(today, -1));
     if (missed && !done.has(`${p.id}@${missed}`)) from = missed;
     for (let d = nextDueOn(p.recurring, rules, addedOn, from); d && d <= until; d = nextDueOn(p.recurring, rules, addedOn, addDays(d, 1))) {
-      if (done.has(`${p.id}@${d}`) || !clearOfLastPay(p.recurring, latestPaid.get(p.id), d)) continue;
+      if (done.has(`${p.id}@${d}`) || !mayPayOn(p.recurring, rules, paidDates.get(p.id), d)) continue;
       const forWhat = payWords(p.recurring);
       out.push({ dueOn: d, payeeName: p.name, forWhat, amountUsd: BigInt(p.recurring.amountUsd), payout: p.payout });
     }

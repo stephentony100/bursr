@@ -80,32 +80,47 @@ export function nextDueOn(r: Recurring, rules: PaydayRules, addedOn: Day, from: 
   return null;
 }
 
-/**
- * The fewest days between two regular payments to one person. A changed payday
- * never pays a period twice: no pay date within this gap after the latest one
- * paid. The Sui vault's standing orders enforce the same gap.
- */
-export const MIN_GAP_DAYS = { week: 6, month: 27 } as const;
-
 const REGULAR_KEY = /^(.+)@(\d{4}-\d{2}-\d{2})$/;
 
-/** Each person's latest regular pay date already handled, from dueKeys ("<payeeId>@YYYY-MM-DD"; "inv:" and "oneoff:" keys don't count). */
-export function latestPaidDates(keys: Iterable<string>): Map<string, Day> {
-  const latest = new Map<string, Day>();
+/** Each person's regular pay dates already handled, oldest first, from dueKeys ("<payeeId>@YYYY-MM-DD"; "inv:" and "oneoff:" keys don't count). */
+export function paidDatesByPayee(keys: Iterable<string>): Map<string, Day[]> {
+  const paid = new Map<string, Day[]>();
   for (const key of keys) {
     if (key.startsWith("inv:") || key.startsWith("oneoff:")) continue;
     const m = REGULAR_KEY.exec(key);
     if (!m) continue;
     const [, payeeId, d] = m;
-    const before = latest.get(payeeId);
-    if (!before || d > before) latest.set(payeeId, d);
+    paid.set(payeeId, [...(paid.get(payeeId) ?? []), d]);
   }
-  return latest;
+  for (const days of paid.values()) days.sort();
+  return paid;
 }
 
-/** True when `d` may be paid to someone whose latest handled pay date is `latest`: never on or before it, never within the minimum gap after it. */
-export function clearOfLastPay(r: Recurring, latest: Day | null | undefined, d: Day): boolean {
-  return !latest || d >= addDays(latest, MIN_GAP_DAYS[r.every]);
+/**
+ * The pay period a due date belongs to: its Monday-to-Sunday week ("YYYY-MM-DD"
+ * of the Monday) for weekly people; for monthly people the month the date is
+ * for ("YYYY-MM"), which is next month when a weekend move pulled next month's
+ * pay date back (a Saturday 1st paid on Friday the 31st). A date their current
+ * rule doesn't produce (an old rule's date) counts for its own month.
+ */
+export function payPeriodOf(r: Recurring, rules: PaydayRules, d: Day): string {
+  if (r.every === "week") return addDays(d, -((weekday(d) + 6) % 7));
+  const next = nextMonthStart(d);
+  if (d !== monthlyPayDate(d, monthlyDay(r, rules)) && d === monthlyPayDate(next, monthlyDay(r, rules))) return next.slice(0, 7);
+  return d.slice(0, 7);
+}
+
+/**
+ * True when the agent may pay `d` to someone whose handled regular pay dates are
+ * `paid`: after the latest of them (never a catch-up on or before it), and in a
+ * pay period none of them is in. Each person is paid once per week or month, so
+ * changing a payday neither pays a period twice nor skips one.
+ */
+export function mayPayOn(r: Recurring, rules: PaydayRules, paid: readonly Day[] | undefined, d: Day): boolean {
+  if (!paid?.length) return true;
+  if (paid.some((p) => p >= d)) return false;
+  const period = payPeriodOf(r, rules, d);
+  return !paid.some((p) => payPeriodOf(r, rules, p) === period);
 }
 
 /** What a regular payment is for, as the feed and the chat say it. */

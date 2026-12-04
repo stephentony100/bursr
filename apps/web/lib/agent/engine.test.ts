@@ -269,17 +269,15 @@ describe("the agent on autopilot", () => {
     expect(soon.short).toBe(soon.due);
   });
 
-  it("Coming up agrees with the plan after a payday change: no catch-up of a date that was never a pay date, nothing within 6 days of the last pay", async () => {
+  it("Coming up agrees with the plan after a payday change: no catch-up before the last pay, no week paid twice", async () => {
     const bisi = await t.db.payee.findFirstOrThrow({ where: { name: "Bisi Adeyemi (head chef)" } });
     const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
     await t.db.planItem.create({
-      data: { planId: plan.id, kind: "wages", payeeId: bisi.id, payeeName: bisi.name, forWhat: "Weekly pay", amountUsd: "220000000", payout: bisi.payout, placement: "in", payStatus: "sent", dueKey: `${bisi.id}@2026-11-13`, dueOn: "2026-11-13" },
+      data: { planId: plan.id, kind: "wages", payeeId: bisi.id, payeeName: bisi.name, forWhat: "Weekly pay", amountUsd: "220000000", payout: bisi.payout, placement: "in", payStatus: "sent", dueKey: `${bisi.id}@2026-11-16`, dueOn: "2026-11-16" },
     });
-    // Paid Friday 13 Nov; on Saturday the business moves its weekly payday to Monday.
-    const row = await t.db.business.findUniqueOrThrow({ where: { id: "main" } });
-    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...JSON.parse(row.rules), paydayWeekday: 1 }) } });
-    const upcoming = (await comingUp(t.db, new Date("2026-11-14T10:00:00Z"))).filter((u) => u.payeeName === bisi.name).map((u) => u.dueOn);
-    expect(upcoming).toEqual(["2026-11-23"]); // not Mon 9 Nov, not Mon 16 Nov
+    // Paid Monday 16 Nov (the payday was Monday); on Tuesday the business moves its weekly payday back to Friday (the sample's).
+    const upcoming = (await comingUp(t.db, new Date("2026-11-17T10:00:00Z"))).filter((u) => u.payeeName === bisi.name).map((u) => u.dueOn);
+    expect(upcoming).toEqual(["2026-11-27"]); // not Fri 13 Nov (before the last pay), not Fri 20 Nov (that week is paid)
   });
 
   it("never pays twice for the same pay date, even if two approved items somehow share a dueKey", async () => {

@@ -149,23 +149,42 @@ describe("weekly plan", () => {
     expect(buildPlan(input({ payees: [cashier], now: week2, handledKeys: new Set(["cashier@2026-10-30"]) })).items).toHaveLength(0);
   });
 
-  it("changing the monthly payday never pays the same month twice", () => {
+  it("monthly payday moved later in the month: November, already paid, isn't paid again", () => {
     // Paid on the 25th; on 26 Nov the business moves its monthly payday to the last working day.
     const handledKeys = new Set(["cashier@2026-11-25", "oneoff:x", "inv:a"]);
     const at = (iso: string) => buildPlan(input({ payees: [cashier], handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
     expect(at("2026-11-26")).toHaveLength(0); // 30 Oct was never a pay date for them: no catch-up
-    expect(at("2026-11-30")).toHaveLength(0); // November is already paid (within 27 days of the 25th)
+    expect(at("2026-11-30")).toHaveLength(0); // November is already paid
     expect(at("2026-12-31")).toMatchObject([{ dueOn: "2026-12-31", dueKey: "cashier@2026-12-31" }]);
   });
 
-  it("changing the weekly payday never pays the same week twice", () => {
+  it("monthly payday moved earlier in the month: November is still paid, not skipped", () => {
+    // Paid on the last working day (Fri 30 Oct); then the business moves its monthly payday to the 25th.
+    const on25 = rules({ monthlyPayday: 25 });
+    const handledKeys = new Set(["cashier@2026-10-30"]);
+    const at = (iso: string) => buildPlan(input({ payees: [cashier], rules: on25, handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
+    expect(at("2026-11-02")).toHaveLength(0); // Fri 23 Oct (25 Oct is a Sunday) is not caught up
+    expect(at("2026-11-25")).toMatchObject([{ dueOn: "2026-11-25", dueKey: "cashier@2026-11-25" }]);
+  });
+
+  it("weekly payday moved from Friday to Monday: the new week's Monday is paid, the old week isn't caught up", () => {
     // Paid Friday 13 Nov; on Saturday the business moves its weekly payday to Monday.
     const monday = rules({ paydayWeekday: 1 });
     const handledKeys = new Set(["chef@2026-11-13"]);
     const at = (iso: string) => buildPlan(input({ payees: [chef], rules: monday, handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
     expect(at("2026-11-14")).toHaveLength(0); // Mon 9 Nov is not caught up
-    expect(at("2026-11-16")).toHaveLength(0); // within 6 days of the last pay
-    expect(at("2026-11-23")).toMatchObject([{ dueOn: "2026-11-23", dueKey: "chef@2026-11-23" }]);
+    expect(at("2026-11-16")).toMatchObject([{ dueOn: "2026-11-16", dueKey: "chef@2026-11-16" }]);
+  });
+
+  it("weekly payday moved from Friday to Wednesday: Wednesday of the new week is paid, no week twice", () => {
+    // Paid Friday 13 Nov; on Monday 16 Nov the business moves its weekly payday to Wednesday.
+    const wednesday = rules({ paydayWeekday: 3 });
+    const at = (iso: string, keys: string[]) => buildPlan(input({ payees: [chef], rules: wednesday, handledKeys: new Set(keys), now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
+    expect(at("2026-11-16", ["chef@2026-11-13"])).toHaveLength(0); // Wed 11 Nov is not caught up
+    expect(at("2026-11-18", ["chef@2026-11-13"])).toMatchObject([{ dueOn: "2026-11-18" }]);
+    expect(at("2026-11-25", ["chef@2026-11-13", "chef@2026-11-18"])).toMatchObject([{ dueOn: "2026-11-25" }]);
+    // Moved back to Friday after paying Wednesday 18th: Friday 20th is in a week already paid.
+    expect(buildPlan(input({ payees: [chef], handledKeys: new Set(["chef@2026-11-13", "chef@2026-11-18"]), now: new Date("2026-11-20T10:00:00Z"), dueBy: "2026-11-20" })).items).toHaveLength(0);
   });
 
   it("pay early counts as that payday: the payday skips them and the next one pays", () => {

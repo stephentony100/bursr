@@ -11,9 +11,9 @@ import { CARD_TTL_MS } from "../chat-cards";
 import { claimCard, isCardDone } from "../chat-log";
 import { openPayload, sealPayload, type OwnerSession } from "../owner";
 import { requestOneOffPayment, setFrozen } from "../owner-actions";
-import { dueKeyTaken } from "../plans";
+import { dueKeyTaken, handledDueKeys } from "../plans";
 import type { quotePayout } from "../quotes";
-import { addDays, localDay, nextDueOn, payWords, scheduleWords } from "../schedule";
+import { addDays, localDay, mayPayOn, nextDueOn, paidDatesByPayee, payWords, scheduleWords } from "../schedule";
 import { getBusiness, listPayees } from "../store";
 import { chainName } from "../tokens";
 import { isNairaPayout } from "../naira-payee";
@@ -222,8 +222,19 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       const note = String(args.note ?? "").slice(0, 80);
       const extraAction: CardAction = { kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment") };
       // Regular pay due within 3 days: extra on top, or their pay early (which skips that payday)?
+      // Only a payday the agent would pay: the first one after their last pay, in a week or month not paid yet.
       const today = localDay(ctx.now ?? new Date(), rules.timeZone);
-      const due = p.recurring ? nextDueOn(p.recurring, rules, localDay(new Date(p.addedAt), rules.timeZone), today) : null;
+      let due: string | null = null;
+      if (p.recurring) {
+        const addedOn = localDay(new Date(p.addedAt), rules.timeZone);
+        const paid = paidDatesByPayee(await handledDueKeys(db)).get(p.id);
+        for (let d = nextDueOn(p.recurring, rules, addedOn, today); d && d <= addDays(today, 3); d = nextDueOn(p.recurring, rules, addedOn, addDays(d, 1))) {
+          if (mayPayOn(p.recurring, rules, paid, d)) {
+            due = d;
+            break;
+          }
+        }
+      }
       const dueKey = due ? `${p.id}@${due}` : null;
       if (p.recurring && due && dueKey && due <= addDays(today, 3) && !(await dueKeyTaken(db, dueKey))) {
         const pair = randomUUID();
