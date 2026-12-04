@@ -1,0 +1,86 @@
+# bursr-sui-vault
+
+The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its money (USDC on mainnet; any coin type `T`). The rules are enforced by the vault itself, not by the AI: the agent's address can only pay inside them.
+
+## What the vault enforces
+
+- **The agent pays only two ways.** `pay` sends to an address on the owner's approved list. `pay_order` sends against a person's standing order, to any address the payout needs (for example a fresh deposit address).
+- **Per-payment cap and 7-day cap** on every agent payment. The 7-day window is fixed, not rolling: it starts at the first agent payment after the previous window ended and lasts 7 days.
+- **Each payment key is used once.** Agent payments, owner payments and withdrawals share one set of keys, so a retry can never pay twice.
+- **Standing orders** (weekly or monthly, in the business's time zone): at most one payment per period, up to the person's amount, and only for this period or the next one. The agent can never pay an earlier period; an owner pays it with `owner_pay`. Switching between weekly and monthly, or removing and re-adding an order, can't pay the same days twice.
+- **Emergency stop.** An owner or the agent can pause agent payments; only an owner can turn them back on.
+- **Only owners change rules.** Limits, the approved list, standing orders, the agent, owners, the time zone, the balance ceiling, withdrawals and recoveries all need an owner. The agent is never an owner.
+- **Balance ceiling while in beta.** `deposit` won't take the vault above `max_balance` (500 USDC by default). Refunds come back in even above it.
+- **Refunds and stray objects.** Coins sent to the vault's object id come back into the balance with `receive_refund` (anyone may call it; it never sends money out). Any other object sent there by mistake is passed on by an owner with `recover`.
+- **Version check.** Each vault records the version of the rules it was made for; this package changes only vaults of its own version. After an upgrade that raises the version, an owner calls `migrate`.
+
+## Who can call what
+
+| Who | Functions |
+|---|---|
+| Anyone | `create` (the sender becomes the first owner), `deposit`, `receive_refund`, the read functions |
+| Owner | `set_limits`, `set_max_balance`, `set_time_zone`, `set_agent`, `add_owner`, `remove_owner`, `add_payee`, `remove_payee`, `set_order`, `remove_order`, `unfreeze_payments`, `withdraw`, `owner_pay`, `recover`, `migrate` |
+| Agent | `pay`, `pay_order` |
+| Owner or agent | `freeze_payments` |
+
+## Error codes
+
+These are an interface the web app depends on; they are never renumbered.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1 | `ENotOwner` | Only an owner can do this |
+| 2 | `ENotAgent` | Only the agent can do this |
+| 3 | `EFrozen` | Payments are paused |
+| 4 | `EBadAmount` | Amount must be more than 0 |
+| 5 | `EAlreadyPaid` | This key was already used |
+| 6 | `ENotPayee` | Address is not on the approved list |
+| 7 | `EOverPaymentCap` | Over the per-payment cap |
+| 8 | `EOverWeeklyCap` | Over the 7-day cap |
+| 9 | `ELowBalance` | Not enough money in the vault |
+| 10 | `EBadLimits` | Caps must be above 0, and the per-payment cap no more than the 7-day cap |
+| 11 | `EOverMaxBalance` | Deposit would go over the balance ceiling |
+| 12 | `ENoOrder` | No standing order for this person (or it was removed) |
+| 13 | `EOverOrder` | Over the person's standing-order amount |
+| 14 | `EPeriodPaid` | This week or month is already paid |
+| 15 | `EPeriodTooFar` | More than one period ahead |
+| 16 | `ELastOwner` | The last owner can't be removed |
+| 17 | `EBadKind` | Standing order must be weekly (0) or monthly (1) |
+| 18 | `EAgentIsOwner` | The agent can't be an owner |
+| 19 | `EWrongVersion` | The vault is on a different version of the rules |
+| 20 | `EPeriodPast` | An earlier period: an owner pays it with `owner_pay` |
+| 100 | `periods::EBadTimeZone` | Time zone out of range (stored shifted by 840 minutes: 0 = UTC-14:00, 840 = UTC, 900 = UTC+01:00) |
+| 101 | `periods::EBadKind` | Period kind must be weekly (0) or monthly (1) |
+
+## Commands
+
+Run from the repo root. They need the Sui CLI (`sui`) on PATH.
+
+```
+npm run vault:sui:build            # compile
+npm run vault:sui:test             # Move unit tests
+npm run vault:sui:e2e              # live check on Sui testnet, reusing testnet.json
+npm run vault:sui:e2e -- --publish # publish a new package first, then the live check
+```
+
+`vault:sui:e2e` uses the `sui` on PATH, or the CLI named in `SUI_BIN`. Testnet SUI from the faucet can land in the address balance, which only newer CLIs spend (the testnet run used Sui CLI 1.85.2):
+
+```
+SUI_BIN=/path/to/sui-1.85.2/sui npm run vault:sui:e2e
+```
+
+Gas is paid from one coin or from the address balance, not both, so publishing needs about 1.1 SUI in one of them (`sui client send-funds --to <owner> --amount <mist>` moves coins into the address balance).
+
+`vault:sui:e2e` refuses to run unless `sui client active-env` is `testnet`. The CLI's active address is the owner. It needs testnet SUI: about 1.1 SUI to publish, and about 0.2 SUI tied up during a run, of which about 0.04 SUI is spent on gas (the agent spends about 0.02 SUI more). It turns 0.3 SUI of the address balance into a coin if the owner has no coin of at least 0.2 SUI, makes a second CLI address `bursr-test-agent` for the agent if there isn't one, and sends it 0.05 SUI for gas when it runs low. It makes a fresh `Vault<0x2::sui::SUI>` and checks the rules on chain: payments, a reused key, both caps, the approved list, the agent trying owner actions, standing orders (this week, the same week again, two weeks ahead, last week), the emergency stop, a refund received through `Receiving`, a stray coin recovered, and a withdrawal with a key. It switches the CLI back to the owner's address at the end, whatever happens. Keys stay in the CLI's keystore; the script never reads or prints one.
+
+## Testnet
+
+`testnet.json` holds the published package's public ids:
+
+- Package: `0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628`
+- UpgradeCap: `0x401e99acaa2d63cc69eb44b065c3c4291101827a52c6688281b811ea5e9eecbb`
+- Explorer: https://suiscan.xyz/testnet/object/0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628
+
+`Published.toml` is the Sui CLI's own record of the same publish.
+
+The `UpgradeCap` is kept on testnet, so the package can be upgraded while we build. It will be destroyed before mainnet, making the mainnet package immutable (owner's decision, 4 Dec 2026).

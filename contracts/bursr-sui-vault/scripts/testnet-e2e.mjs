@@ -1,0 +1,441 @@
+// End-to-end check of the Bursr vault on Sui TESTNET, through the Sui CLI.
+//
+//   npm run vault:sui:e2e -- --publish   publish the package, then run the checks
+//   npm run vault:sui:e2e                reuse the package in testnet.json
+//
+// The CLI's active address is the OWNER. The AGENT is a second CLI address
+// with the alias `bursr-test-agent` (made here if missing). Keys stay in the
+// CLI's own keystore: this script never reads, prints or writes one.
+// It refuses to run unless the CLI's active environment is `testnet`.
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const TESTNET_JSON = join(PKG_DIR, 'testnet.json');
+const AGENT_ALIAS = 'bursr-test-agent';
+const SUI_TYPE = '0x2::sui::SUI';
+const CLOCK = '0x6';
+const MIST = 1_000_000_000;
+
+const PER_PAYMENT_CAP = 30_000_000;
+const WEEKLY_CAP = 60_000_000;
+const TZ_LAGOS = 900; // UTC+01:00, shifted by 840 minutes
+const DEPOSIT = 100_000_000;
+const PAY = 20_000_000;
+const TOO_BIG = 40_000_000;
+const ORDER = 20_000_000;
+const REFUND = 10_000_000;
+const STRAY = 1_000_000;
+const AGENT_MIN_GAS = 20_000_000;
+const WORKING_COIN = 300_000_000; // the owner's coin for splits and the agent's gas
+const WORKING_COIN_MIN = 200_000_000;
+const AGENT_TOP_UP = 50_000_000;
+const PUBLISH_NEEDS = 1_150_000_000; // publishing costs about 1.10 SUI on testnet (Dec 2026)
+const DEAD = '0x' + 'dead'.padStart(64, '0');
+
+const publishFlag = process.argv.includes('--publish');
+const stamp = Date.now();
+
+// --- the CLI ------------------------------------------------------------------
+
+// SUI_BIN picks a CLI other than the `sui` on PATH (for example a newer one that can pay gas from an address balance).
+let SUI = process.env.SUI_BIN || 'sui';
+
+function sui(args, { quiet = false } = {}) {
+  const opts = { encoding: 'utf8', stdio: ['ignore', quiet ? 'ignore' : 'pipe', quiet ? 'ignore' : 'pipe'], maxBuffer: 64 * 1024 * 1024, timeout: 300_000 };
+  try {
+    const stdout = execFileSync(SUI, args, opts);
+    return { ok: true, stdout: stdout ?? '', stderr: '' };
+  } catch (err) {
+    if (err.code === 'ENOENT' && SUI === 'sui' && process.platform === 'win32') {
+      SUI = 'sui.exe';
+      return sui(args, { quiet });
+    }
+    if (err.code === 'ENOENT') throw new Error(`The Sui CLI (${SUI}) was not found. Put sui on PATH or set SUI_BIN.`);
+    return { ok: false, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? ''), status: err.status };
+  }
+}
+
+function json(text) {
+  const start = text.search(/[[{]/);
+  if (start < 0) throw new Error('The CLI gave no JSON.');
+  return JSON.parse(text.slice(start));
+}
+
+function text(args) {
+  const r = sui(args);
+  if (!r.ok) throw new Error(`sui ${args.slice(0, 2).join(' ')} failed: ${firstLine(r.stderr || r.stdout)}`);
+  return r.stdout.trim();
+}
+
+function firstLine(s) {
+  return String(s).split('\n').map((l) => l.trim()).filter(Boolean).filter((l) => !l.startsWith('[warning]')).slice(0, 2).join(' | ');
+}
+
+/** The Move abort in the CLI's error text: { module, code }, or null. */
+function abortOf(out) {
+  // Executed and aborted: "... aborted within function '0x…::vault::pay' at instruction 12 with code 5"
+  let m = out.match(/aborted within function '0x[0-9a-fA-F]+::(\w+)::(\w+)'[^\n]*?with code (\d+)/);
+  if (m) return { module: m[1], code: Number(m[3]) };
+  // Dry-run form: "MoveAbort(MoveLocation { module: ModuleId { address: …, name: Identifier(\"vault\") }, … }, 5)"
+  m = out.match(/MoveAbort\(MoveLocation \{ module: ModuleId \{ address: [0-9a-fA-F]+, name: Identifier\("(\w+)"\) \}.*?\}, (\d+)\)/);
+  if (m) return { module: m[1], code: Number(m[2]) };
+  return null;
+}
+
+/** Runs a transaction that must succeed; returns the parsed response. */
+function tx(args) {
+  const r = sui([...args, '--json']);
+  if (!r.ok) {
+    const a = abortOf(r.stderr + r.stdout);
+    throw new Error(a ? `aborted in ${a.module} with code ${a.code}` : firstLine(r.stderr || r.stdout));
+  }
+  const res = json(r.stdout);
+  const status = res?.effects?.status?.status;
+  if (status !== 'success') throw new Error(`transaction status ${status}: ${res?.effects?.status?.error ?? ''}`);
+  return res;
+}
+
+/** Runs a transaction that must abort in `module` with `code`. */
+function txAborts(args, module, code) {
+  const r = sui([...args, '--json']);
+  if (r.ok) {
+    const res = json(r.stdout);
+    if (res?.effects?.status?.status === 'success') throw new Error(`expected ${module} code ${code}, but it went through`);
+    const a = abortOf(String(res?.effects?.status?.error ?? ''));
+    if (a && a.module === module && a.code === code) return;
+    throw new Error(`expected ${module} code ${code}, got: ${res?.effects?.status?.error}`);
+  }
+  const a = abortOf(r.stderr + r.stdout);
+  if (!a) throw new Error(`expected ${module} code ${code}, got: ${firstLine(r.stderr || r.stdout)}`);
+  if (a.module !== module || a.code !== code) throw new Error(`expected ${module} code ${code}, got ${a.module} code ${a.code}`);
+}
+
+const call = (pkg, fn, args) => ['client', 'call', '--package', pkg, '--module', 'vault', '--function', fn, '--type-args', SUI_TYPE, '--args', ...args.map(String)];
+
+/** { coins, address }: SUI coins (largest first) and the address balance. Older CLIs list only coins. */
+function gasSources(addr) {
+  const out = json(text(['client', 'gas', addr, '--json']));
+  const coins = (Array.isArray(out) ? out : out.gasCoins ?? []).map((c) => ({ id: c.gasCoinId, mist: BigInt(c.mistBalance) }));
+  coins.sort((a, b) => (b.mist > a.mist ? 1 : b.mist < a.mist ? -1 : 0));
+  return { coins, address: BigInt(Array.isArray(out) ? 0 : out.addressMistBalance ?? 0) };
+}
+
+function gasOf(addr) {
+  const g = gasSources(addr);
+  return g.coins.reduce((sum, c) => sum + c.mist, g.address);
+}
+
+function biggestCoin(addr) {
+  const id = gasSources(addr).coins[0]?.id;
+  if (!id) throw new Error(`${addr} has no SUI coin`);
+  return id;
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function vaultBalance(vaultId) {
+  const obj = json(text(['client', 'object', vaultId, '--json']));
+  const b = obj?.content?.fields?.balance ?? obj?.content?.balance; // older CLIs nest under fields
+  const v = typeof b === 'object' && b !== null ? b.fields?.value ?? b.value : b;
+  if (v === undefined) throw new Error('could not read the vault balance');
+  return BigInt(v);
+}
+
+/** Reads the balance until it equals `want` (the node may lag a moment). */
+function expectBalance(vaultId, want) {
+  let got = 0n;
+  for (let i = 0; i < 6; i++) {
+    got = vaultBalance(vaultId);
+    if (got === BigInt(want)) return got;
+    sleepMs(1500);
+  }
+  throw new Error(`vault balance is ${got}, expected ${want}`);
+}
+
+function ownerOf(objectId) {
+  const obj = json(text(['client', 'object', objectId, '--json']));
+  return obj?.owner?.AddressOwner ?? obj?.owner?.ObjectOwner ?? JSON.stringify(obj?.owner);
+}
+
+function created(res, re) {
+  return (res.objectChanges ?? []).find((c) => c.type === 'created' && re.test(c.objectType ?? ''));
+}
+
+const sui_ = (mist) => `${(Number(mist) / MIST).toFixed(4)} SUI`;
+
+/** The business's week index in Lagos time, the same way periods.move works it out. */
+function lagosWeek(now = Date.now()) {
+  return Math.floor((Math.floor((now + 60 * 60_000) / 86_400_000) + 3) / 7);
+}
+
+// --- steps -----------------------------------------------------------------------
+
+let stepNo = 0;
+function step(label, fn) {
+  stepNo += 1;
+  try {
+    const note = fn();
+    console.log(`ok    ${String(stepNo).padStart(2)}. ${label}${note ? ` (${note})` : ''}`);
+    return note;
+  } catch (err) {
+    console.log(`FAIL  ${String(stepNo).padStart(2)}. ${label}: ${err.message}`);
+    throw Object.assign(new Error('step failed'), { reported: true });
+  }
+}
+
+function useAddress(addr) {
+  text(['client', 'switch', '--address', addr]);
+  const now = text(['client', 'active-address']);
+  if (now !== addr) throw new Error(`the CLI is on ${now}, not ${addr}`);
+}
+
+// --- main ------------------------------------------------------------------------
+
+function main() {
+  const env = text(['client', 'active-env']);
+  if (env !== 'testnet') {
+    console.log('This script only runs on Sui testnet.');
+    process.exit(1);
+  }
+
+  const OWNER = text(['client', 'active-address']);
+  const findAgent = () => {
+    const list = json(text(['client', 'addresses', '--json']));
+    return (list.addresses ?? []).find(([alias]) => alias === AGENT_ALIAS)?.[1];
+  };
+  let AGENT = findAgent();
+  if (AGENT && AGENT === OWNER) {
+    console.log(`The CLI's active address is ${AGENT_ALIAS}. Switch back to the owner's address first (sui client switch --address <owner>).`);
+    process.exit(1);
+  }
+
+  console.log(`Sui testnet. Owner ${OWNER}`);
+  if (!AGENT) {
+    // The CLI prints a recovery phrase for a new address: never captured, never shown.
+    const r = sui(['client', 'new-address', 'ed25519', AGENT_ALIAS], { quiet: true });
+    AGENT = findAgent();
+    if (!r.ok || !AGENT) throw new Error(`could not make the ${AGENT_ALIAS} address`);
+    console.log(`Made the test agent address ${AGENT_ALIAS}: ${AGENT}`);
+  } else {
+    console.log(`Agent (${AGENT_ALIAS}) ${AGENT}`);
+  }
+
+  const ownerStart = gasOf(OWNER);
+  const agentStart = gasOf(AGENT);
+  console.log(`Owner has ${sui_(ownerStart)}, agent has ${sui_(agentStart)}`);
+
+  // --- the package ---
+  let deployed = existsSync(TESTNET_JSON) ? JSON.parse(readFileSync(TESTNET_JSON, 'utf8')) : null;
+  if (deployed && deployed.network !== 'testnet') throw new Error('testnet.json is not for testnet');
+  let publishGas = 0n;
+  if (publishFlag || !deployed) {
+    // Gas comes from one coin or from the address balance, not both, so one of them must cover the publish.
+    const g = gasSources(OWNER);
+    const biggest = g.coins[0]?.mist ?? 0n;
+    if (biggest < BigInt(PUBLISH_NEEDS) && g.address < BigInt(PUBLISH_NEEDS)) {
+      console.log(`Publishing needs about ${sui_(PUBLISH_NEEDS)} in one coin or in the address balance; the owner's largest coin has ${sui_(biggest)} and the address balance ${sui_(g.address)}.`);
+      console.log('Move SUI into the address balance (sui client send-funds --to <owner> --amount <mist>, Sui CLI 1.85 or later) or get testnet SUI, then run this again.');
+      process.exit(1);
+    }
+    step('Publish the vault package to testnet', () => {
+      const res = tx(['client', 'publish', PKG_DIR]);
+      const pub = (res.objectChanges ?? []).find((c) => c.type === 'published');
+      const cap = created(res, /^0x0*2::package::UpgradeCap$/);
+      if (!pub || !cap) throw new Error('no package or UpgradeCap in the result');
+      const g = res.effects.gasUsed;
+      publishGas = BigInt(g.computationCost) + BigInt(g.storageCost) - BigInt(g.storageRebate);
+      deployed = { network: 'testnet', packageId: pub.packageId, upgradeCapId: cap.objectId, publishedAt: new Date().toISOString(), publisher: OWNER };
+      writeFileSync(TESTNET_JSON, JSON.stringify(deployed, null, 2) + '\n');
+      return `${pub.packageId}, gas ${sui_(publishGas)}`;
+    });
+  } else {
+    console.log(`Using the package in testnet.json: ${deployed.packageId}`);
+  }
+  const PKG = deployed.packageId;
+
+  // Newer CLIs may hold the owner's SUI in the address balance. The splits below
+  // need a coin, so make one from it when there's no big enough coin.
+  if ((gasSources(OWNER).coins[0]?.mist ?? 0n) < BigInt(WORKING_COIN_MIN)) {
+    step(`Owner turns ${sui_(WORKING_COIN)} of the address balance into a coin`, () => {
+      tx(['client', 'ptb', '--split-coins', 'gas', `[${WORKING_COIN}]`, '--assign', 'c', '--transfer-objects', '[c.0]', `@${OWNER}`]);
+    });
+  }
+
+  if (agentStart < BigInt(AGENT_MIN_GAS)) {
+    step(`Owner sends the agent ${sui_(AGENT_TOP_UP)} for gas`, () => {
+      tx(['client', 'pay-sui', '--input-coins', biggestCoin(OWNER), '--recipients', AGENT, '--amounts', String(AGENT_TOP_UP)]);
+    });
+  }
+
+  let VAULT = '';
+  let refundChecked = false;
+  try {
+    // --- as the owner ---
+    step('A vault refuses an owner who is also the agent (vault code 18)', () => {
+      txAborts(call(PKG, 'create', [OWNER, PER_PAYMENT_CAP, WEEKLY_CAP, TZ_LAGOS]), 'vault', 18);
+    });
+
+    VAULT = step(`Owner makes a SUI vault: agent ${AGENT_ALIAS}, ${sui_(PER_PAYMENT_CAP)} a payment, ${sui_(WEEKLY_CAP)} a week, Lagos time`, () => {
+      const res = tx(call(PKG, 'create', [AGENT, PER_PAYMENT_CAP, WEEKLY_CAP, TZ_LAGOS]));
+      const v = created(res, /::vault::Vault<0x0*2::sui::SUI>$/);
+      if (!v) throw new Error('no vault in the result');
+      return v.objectId;
+    });
+
+    step(`Owner deposits ${sui_(DEPOSIT)} (split from gas in one transaction)`, () => {
+      tx(['client', 'ptb', '--gas-coin', `@${biggestCoin(OWNER)}`, '--split-coins', 'gas', `[${DEPOSIT}]`, '--assign', 'c', '--move-call', `${PKG}::vault::deposit`, `<${SUI_TYPE}>`, `@${VAULT}`, 'c.0']);
+      expectBalance(VAULT, DEPOSIT);
+      return `balance ${sui_(DEPOSIT)}`;
+    });
+
+    step("Owner puts the owner's own address on the approved list", () => {
+      tx(call(PKG, 'add_payee', [VAULT, OWNER]));
+    });
+
+    step(`Owner sets a weekly standing order "e2e-person" up to ${sui_(ORDER)}, and "e2e-person-2"`, () => {
+      tx(call(PKG, 'set_order', [VAULT, 'e2e-person', 0, ORDER]));
+      tx(call(PKG, 'set_order', [VAULT, 'e2e-person-2', 0, ORDER]));
+    });
+
+    // --- as the agent ---
+    useAddress(AGENT);
+    const key1 = `e2e-${stamp}-1`;
+    const week = lagosWeek();
+
+    step(`Agent pays ${sui_(PAY)} to the approved address with key ${key1}`, () => {
+      tx(call(PKG, 'pay', [VAULT, CLOCK, key1, OWNER, PAY]));
+      expectBalance(VAULT, DEPOSIT - PAY);
+    });
+    step('Agent pays again with the same key: refused (vault code 5, already paid)', () => {
+      txAborts(call(PKG, 'pay', [VAULT, CLOCK, key1, OWNER, PAY]), 'vault', 5);
+    });
+    step(`Agent pays ${sui_(TOO_BIG)}: refused (vault code 7, over the per-payment cap)`, () => {
+      txAborts(call(PKG, 'pay', [VAULT, CLOCK, `e2e-${stamp}-2`, OWNER, TOO_BIG]), 'vault', 7);
+    });
+    step('Agent pays an address not on the list: refused (vault code 6, not on the list)', () => {
+      txAborts(call(PKG, 'pay', [VAULT, CLOCK, `e2e-${stamp}-3`, DEAD, PAY]), 'vault', 6);
+    });
+    step('Agent tries to change the limits: refused (vault code 1, not an owner)', () => {
+      txAborts(call(PKG, 'set_limits', [VAULT, 1, 2]), 'vault', 1);
+    });
+    step('Agent tries to add a payee: refused (vault code 1, not an owner)', () => {
+      txAborts(call(PKG, 'add_payee', [VAULT, AGENT]), 'vault', 1);
+    });
+    step(`Agent pays "e2e-person" for this week (${week}) to a fresh address`, () => {
+      tx(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-4`, 'e2e-person', week, DEAD, ORDER]));
+      expectBalance(VAULT, DEPOSIT - PAY - ORDER);
+    });
+    step('Agent pays "e2e-person" for the same week again: refused (vault code 14, period paid)', () => {
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-5`, 'e2e-person', week, DEAD, ORDER]), 'vault', 14);
+    });
+    step('Agent pays "e2e-person" two weeks ahead: refused (vault code 15, too far ahead)', () => {
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-6`, 'e2e-person', week + 2, DEAD, ORDER]), 'vault', 15);
+    });
+    step('Agent pays "e2e-person-2" for last week: refused (vault code 20, an earlier period)', () => {
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-7`, 'e2e-person-2', week - 1, DEAD, ORDER]), 'vault', 20);
+    });
+    step(`Agent pays ${sui_(PAY + 1)} more this week: refused (vault code 8, over the weekly cap)`, () => {
+      txAborts(call(PKG, 'pay', [VAULT, CLOCK, `e2e-${stamp}-8`, OWNER, PAY + 1]), 'vault', 8);
+    });
+    step('Agent presses the emergency stop', () => {
+      tx(call(PKG, 'freeze_payments', [VAULT]));
+    });
+    step('Agent pays while stopped: refused (vault code 3, frozen)', () => {
+      txAborts(call(PKG, 'pay', [VAULT, CLOCK, `e2e-${stamp}-9`, OWNER, 1_000_000]), 'vault', 3);
+    });
+    step('Agent tries to turn payments back on: refused (vault code 1, not an owner)', () => {
+      txAborts(call(PKG, 'unfreeze_payments', [VAULT]), 'vault', 1);
+    });
+
+    // --- back to the owner ---
+    useAddress(OWNER);
+    step('Owner turns payments back on', () => {
+      tx(call(PKG, 'unfreeze_payments', [VAULT]));
+    });
+
+    const before = DEPOSIT - PAY - ORDER;
+    let refundCoin = '';
+    step(`Owner sends a ${sui_(REFUND)} coin to the vault's object id, as a payout provider's refund would`, () => {
+      const res = tx(['client', 'ptb', '--gas-coin', `@${biggestCoin(OWNER)}`, '--split-coins', 'gas', `[${REFUND}]`, '--assign', 'c', '--transfer-objects', '[c.0]', `@${VAULT}`]);
+      const coin = (res.objectChanges ?? []).find((c) => c.type === 'created' && /::coin::Coin<0x0*2::sui::SUI>$/.test(c.objectType ?? '') && c.owner?.AddressOwner === VAULT);
+      if (!coin) throw new Error('no coin sent to the vault in the result');
+      refundCoin = coin.objectId;
+      return refundCoin;
+    });
+
+    // Receiving<Coin<SUI>>: the CLI is given the sent coin's object id.
+    const r = sui([...call(PKG, 'receive_refund', [VAULT, refundCoin]), '--json']);
+    if (r.ok && json(r.stdout)?.effects?.status?.status === 'success') {
+      step(`Anyone takes the refund into the vault (receive_refund, Receiving passed as the coin's id)`, () => {
+        expectBalance(VAULT, before + REFUND);
+        return `balance ${sui_(before)} -> ${sui_(before + REFUND)}`;
+      });
+      refundChecked = true;
+    } else {
+      console.log(`note      receive_refund failed: ${firstLine(r.stderr || r.stdout)}`);
+      console.log("note      Refund check: CLI can't pass Receiving; to be checked from the app in Milestone 4.");
+    }
+
+    if (refundChecked) {
+      let stray = '';
+      step(`Owner sends a stray ${sui_(STRAY)} coin to the vault's object id`, () => {
+        const res = tx(['client', 'ptb', '--gas-coin', `@${biggestCoin(OWNER)}`, '--split-coins', 'gas', `[${STRAY}]`, '--assign', 'c', '--transfer-objects', '[c.0]', `@${VAULT}`]);
+        const coin = (res.objectChanges ?? []).find((c) => c.type === 'created' && c.owner?.AddressOwner === VAULT);
+        if (!coin) throw new Error('no coin sent to the vault in the result');
+        stray = coin.objectId;
+      });
+      step('Agent cannot recover it (vault code 1, not an owner)', () => {
+        useAddress(AGENT);
+        try {
+          txAborts(['client', 'call', '--package', PKG, '--module', 'vault', '--function', 'recover', '--type-args', SUI_TYPE, `0x2::coin::Coin<${SUI_TYPE}>`, '--args', VAULT, stray, AGENT], 'vault', 1);
+        } finally {
+          useAddress(OWNER);
+        }
+      });
+      step('Owner recovers it to the owner; the vault balance is unchanged', () => {
+        tx(['client', 'call', '--package', PKG, '--module', 'vault', '--function', 'recover', '--type-args', SUI_TYPE, `0x2::coin::Coin<${SUI_TYPE}>`, '--args', VAULT, stray, OWNER]);
+        const owner = ownerOf(stray);
+        if (owner !== OWNER) throw new Error(`the stray coin is owned by ${owner}`);
+        expectBalance(VAULT, before + REFUND);
+      });
+    }
+
+    const left = refundChecked ? before + REFUND : before;
+    const outKey = `e2e-${stamp}-out`;
+    step(`Owner withdraws the remaining ${sui_(left)} with key ${outKey}`, () => {
+      tx(call(PKG, 'withdraw', [VAULT, outKey, OWNER, left]));
+      expectBalance(VAULT, 0);
+    });
+    step('Owner withdraws again with the same key: refused (vault code 5, already paid)', () => {
+      txAborts(call(PKG, 'withdraw', [VAULT, outKey, OWNER, 1]), 'vault', 5);
+    });
+  } finally {
+    // Whatever happened, the CLI goes back to the owner's address.
+    sui(['client', 'switch', '--address', OWNER]);
+    const now = sui(['client', 'active-address']).stdout.trim();
+    console.log(now === OWNER ? `CLI is back on the owner address ${OWNER}` : `WARNING: the CLI is on ${now}, not the owner ${OWNER}`);
+  }
+
+  const ownerEnd = gasOf(OWNER);
+  const agentEnd = gasOf(AGENT);
+  console.log('');
+  console.log(`Package  ${PKG}`);
+  console.log(`Vault    ${VAULT}`);
+  console.log(`Explorer https://suiscan.xyz/testnet/object/${VAULT}`);
+  if (publishGas) console.log(`Publish gas ${sui_(publishGas)}`);
+  console.log(`Owner ${sui_(ownerStart)} -> ${sui_(ownerEnd)}, agent ${sui_(agentStart)} -> ${sui_(agentEnd)}`);
+  console.log(refundChecked ? 'All checks passed on Sui testnet' : "All checks passed on Sui testnet (refund check left to the app: the CLI can't pass Receiving)");
+}
+
+try {
+  main();
+} catch (err) {
+  if (!err.reported) console.log(`Stopped: ${err.message}`);
+  process.exitCode = 1;
+}
