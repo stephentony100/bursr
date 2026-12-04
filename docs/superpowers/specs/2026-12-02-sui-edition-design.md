@@ -84,7 +84,7 @@ The chain-specific modules are replaced: the Stellar vault, the Stellar passkey 
 **Paying each pay date once:**
 - Every regular payment is keyed by person + pay date.
 - A restart, a retry or a missed day can never pay anyone twice.
-- After downtime the agent catches up (lookback as today, 62 days) and tells the owner in the chat ("Paid 3 people late, the server was down Friday").
+- After downtime the agent catches up (lookback as today, 62 days) and tells the owner in the chat ("Paid 3 people late, the server was down Friday"). For standing-order payments the vault only lets the agent pay the current or next period; a missed earlier period is sent to the owner to pay from the chat.
 
 **Money check before payday:**
 - Two days before any payday, the agent checks the vault covers everyone due.
@@ -94,7 +94,7 @@ The chain-specific modules are replaced: the Stellar vault, the Stellar passkey 
 - The agent pays whoever fits **in full**: longest-due first, then in People-list order.
 - It holds the rest. Nobody gets a partial payment.
 - It posts "Add $120 to pay Tunde and Ada".
-- Held payments go out by themselves once money arrives.
+- Held payments go out by themselves once money arrives. For standing-order payments, the vault only lets the agent pay the current or next period; a missed earlier period is sent to the owner to pay from the chat.
 
 ## 3. The Bursr wallet on Sui
 
@@ -126,7 +126,7 @@ The contract package is upgradable on Sui testnet (its `UpgradeCap` is kept); th
 - The vault cannot prove that a fresh deposit address leads to the right person.
 - Before sending, the server checks that the quote's final recipient is the destination saved for that person.
 - After sending, it checks the delivery. On any mismatch, the server freezes the agent and tells the owner.
-- With a stolen agent key, the most that can go out is the week's standing orders, inside the weekly cap.
+- With a stolen agent key, each person can be paid for two periods (this one and the next); the fixed 7-day window allows up to 2× the weekly cap in a burst across a window boundary; with monthly people this is roughly 2× monthly payroll; all of it stays inside the weekly cap per window.
 
 **Entry points:**
 

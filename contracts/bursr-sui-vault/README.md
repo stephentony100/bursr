@@ -11,7 +11,7 @@ The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its mo
 - **Emergency stop.** An owner or the agent can pause agent payments; only an owner can turn them back on.
 - **Only owners change rules.** Limits, the approved list, standing orders, the agent, owners, the time zone, the balance ceiling, withdrawals and recoveries all need an owner. The agent is never an owner.
 - **Balance ceiling while in beta.** `deposit` won't take the vault above `max_balance` (500 USDC by default). Refunds come back in even above it.
-- **Refunds and stray objects.** Coins sent to the vault's object id come back into the balance with `receive_refund` (anyone may call it; it never sends money out). Any other object sent there by mistake is passed on by an owner with `recover`.
+- **Refunds and stray objects.** Coins sent to the vault's object id come back into the balance with `receive_refund` (anyone may call it; it never sends money out). Any other object sent there by mistake is passed on by an owner with `recover`. `recover` used on a `Coin<T>` moves it without a key or a `Withdrawn` event: it's owner-only, but the app should prefer `withdraw` for coins so the payment-key and event bookkeeping stays consistent.
 - **Version check.** Each vault records the version of the rules it was made for; this package changes only vaults of its own version. After an upgrade that raises the version, an owner calls `migrate`.
 
 ## Who can call what
@@ -49,6 +49,8 @@ These are an interface the web app depends on; they are never renumbered.
 | 18 | `EAgentIsOwner` | The agent can't be an owner |
 | 19 | `EWrongVersion` | The vault is on a different version of the rules |
 | 20 | `EPeriodPast` | An earlier period: an owner pays it with `owner_pay` |
+
+An earlier period that was already paid returns 14 (`EPeriodPaid`), not 20, because `pay_order` checks `EPeriodPaid` before `EPeriodPast`; the app maps both to the same owner-pays-it-from-the-chat handling.
 | 100 | `periods::EBadTimeZone` | Time zone out of range (stored shifted by 840 minutes: 0 = UTC-14:00, 840 = UTC, 900 = UTC+01:00) |
 | 101 | `periods::EBadKind` | Period kind must be weekly (0) or monthly (1) |
 

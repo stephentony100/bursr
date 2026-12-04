@@ -19,6 +19,7 @@ const AGENT_ALIAS = 'bursr-test-agent';
 const SUI_TYPE = '0x2::sui::SUI';
 const CLOCK = '0x6';
 const MIST = 1_000_000_000;
+const TESTNET_CHAIN_ID = '4c78adac';
 
 const PER_PAYMENT_CAP = 30_000_000;
 const WEEKLY_CAP = 60_000_000;
@@ -203,6 +204,11 @@ function main() {
     console.log('This script only runs on Sui testnet.');
     process.exit(1);
   }
+  const chainId = text(['client', 'chain-identifier']);
+  if (chainId !== TESTNET_CHAIN_ID) {
+    console.log(`The active env's chain identifier is ${chainId}, not testnet's ${TESTNET_CHAIN_ID}. Refusing to run.`);
+    process.exit(1);
+  }
 
   const OWNER = text(['client', 'active-address']);
   const findAgent = () => {
@@ -306,7 +312,6 @@ function main() {
     // --- as the agent ---
     useAddress(AGENT);
     const key1 = `e2e-${stamp}-1`;
-    const week = lagosWeek();
 
     step(`Agent pays ${sui_(PAY)} to the approved address with key ${key1}`, () => {
       tx(call(PKG, 'pay', [VAULT, CLOCK, key1, OWNER, PAY]));
@@ -327,18 +332,22 @@ function main() {
     step('Agent tries to add a payee: refused (vault code 1, not an owner)', () => {
       txAborts(call(PKG, 'add_payee', [VAULT, AGENT]), 'vault', 1);
     });
-    step(`Agent pays "e2e-person" for this week (${week}) to a fresh address`, () => {
-      tx(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-4`, 'e2e-person', week, DEAD, ORDER]));
+    step(`Agent pays "e2e-person" for this week (${lagosWeek()}) to a fresh address`, () => {
+      const thisWeek = lagosWeek();
+      tx(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-4`, 'e2e-person', thisWeek, DEAD, ORDER]));
       expectBalance(VAULT, DEPOSIT - PAY - ORDER);
     });
     step('Agent pays "e2e-person" for the same week again: refused (vault code 14, period paid)', () => {
-      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-5`, 'e2e-person', week, DEAD, ORDER]), 'vault', 14);
+      const thisWeek = lagosWeek();
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-5`, 'e2e-person', thisWeek, DEAD, ORDER]), 'vault', 14);
     });
     step('Agent pays "e2e-person" two weeks ahead: refused (vault code 15, too far ahead)', () => {
-      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-6`, 'e2e-person', week + 2, DEAD, ORDER]), 'vault', 15);
+      const thisWeek = lagosWeek();
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-6`, 'e2e-person', thisWeek + 2, DEAD, ORDER]), 'vault', 15);
     });
     step('Agent pays "e2e-person-2" for last week: refused (vault code 20, an earlier period)', () => {
-      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-7`, 'e2e-person-2', week - 1, DEAD, ORDER]), 'vault', 20);
+      const thisWeek = lagosWeek();
+      txAborts(call(PKG, 'pay_order', [VAULT, CLOCK, `e2e-${stamp}-7`, 'e2e-person-2', thisWeek - 1, DEAD, ORDER]), 'vault', 20);
     });
     step(`Agent pays ${sui_(PAY + 1)} more this week: refused (vault code 8, over the weekly cap)`, () => {
       txAborts(call(PKG, 'pay', [VAULT, CLOCK, `e2e-${stamp}-8`, OWNER, PAY + 1]), 'vault', 8);
@@ -430,7 +439,7 @@ function main() {
   console.log(`Explorer https://suiscan.xyz/testnet/object/${VAULT}`);
   if (publishGas) console.log(`Publish gas ${sui_(publishGas)}`);
   console.log(`Owner ${sui_(ownerStart)} -> ${sui_(ownerEnd)}, agent ${sui_(agentStart)} -> ${sui_(agentEnd)}`);
-  console.log(refundChecked ? 'All checks passed on Sui testnet' : "All checks passed on Sui testnet (refund check left to the app: the CLI can't pass Receiving)");
+  console.log(refundChecked ? 'All checks passed on Sui testnet' : "All checks passed (refund check skipped: the CLI can't pass Receiving)");
 }
 
 try {
