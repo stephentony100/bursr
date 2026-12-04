@@ -1237,6 +1237,7 @@ fun rules_changed_events_say_what_changed() {
         let none = @0x0;
         assert!(event::events_by_type<RulesChanged>() == vector[
             vault::rules_changed_for_testing(id, OWNER, b"limits", none, b"", 200 * USD, NO_KIND),
+            vault::rules_changed_for_testing(id, OWNER, b"payment_cap", none, b"", 50 * USD, NO_KIND),
             vault::rules_changed_for_testing(id, OWNER, b"max_balance", none, b"", 1_000 * USD, NO_KIND),
             vault::rules_changed_for_testing(id, OWNER, b"time_zone", none, b"", 840, NO_KIND),
             vault::rules_changed_for_testing(id, OWNER, b"agent", STRANGER, b"", 0, NO_KIND),
@@ -1358,6 +1359,42 @@ fun an_owner_may_pay_an_order_one_period_ahead() {
         let (_, _, paid, last) = vault::order(&v, b"tunde");
         assert!(paid && last == next, 0);
         assert!(vault::order_paid_through_day(&v, b"tunde") == periods::last_day_of(periods::week(), next), 1);
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
+
+#[test]
+fun list_changes_that_change_nothing_emit_no_event() {
+    let (mut s, clock) = start(); // OWNER is an owner, TUNDE is on the list
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        let ctx = ts::ctx(&mut s);
+        vault::add_owner(&mut v, OWNER, ctx); // already an owner
+        vault::remove_owner(&mut v, STRANGER, ctx); // not an owner
+        vault::add_payee(&mut v, TUNDE, ctx); // already on the list
+        vault::remove_payee(&mut v, STRANGER, ctx); // not on the list
+        assert!(event::events_by_type<RulesChanged>().length() == 0, 0);
+        assert!(vault::is_owner(&v, OWNER) && !vault::is_owner(&v, STRANGER), 1);
+        assert!(vault::is_payee(&v, TUNDE) && !vault::is_payee(&v, STRANGER), 2);
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
+
+#[test]
+fun a_limits_change_shows_both_caps() {
+    let (mut s, clock) = start();
+    let id = the_vault_id(&mut s);
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::set_limits(&mut v, 80 * USD, 300 * USD, ts::ctx(&mut s)); // only the largest payment changes
+        assert!(event::events_by_type<RulesChanged>() == vector[
+            vault::rules_changed_for_testing(id, OWNER, b"limits", @0x0, b"", 300 * USD, NO_KIND),
+            vault::rules_changed_for_testing(id, OWNER, b"payment_cap", @0x0, b"", 80 * USD, NO_KIND),
+        ], 0);
         ts::return_shared(v);
     };
     finish(s, clock);

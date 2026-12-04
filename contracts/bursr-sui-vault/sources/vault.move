@@ -125,11 +125,15 @@ public struct Paid has copy, drop {
     kind: u8,
     signer: address,
 }
-/// `what` is a short label: limits, max_balance, time_zone, agent, owner_added,
-/// owner_removed, payee_added, payee_removed, order, order_removed or version.
+/// `what` is a short label: limits, payment_cap, max_balance, time_zone, agent,
+/// owner_added, owner_removed, payee_added, payee_removed, order, order_removed
+/// or version. `set_limits` emits two: limits (the weekly cap) then
+/// payment_cap (the per-payment cap). The owner and payee labels are emitted
+/// only when the list actually changed.
 /// `subject` is the agent, owner or payee address the change is about (@0x0
 /// otherwise). `person` is the standing order's person id (empty otherwise).
-/// `amount` is the new value: the weekly cap for limits, the ceiling for
+/// `amount` is the new value: the weekly cap for limits, the per-payment cap
+/// for payment_cap, the ceiling for
 /// max_balance, the shifted offset for time_zone, the order's amount for order
 /// (0 for order_removed), the new version for version, 0 otherwise. `kind` is
 /// the standing order's kind (255 otherwise, and for removing an order that
@@ -223,6 +227,7 @@ public fun set_limits<T>(vault: &mut Vault<T>, per_payment_cap: u64, weekly_cap:
     vault.per_payment_cap = per_payment_cap;
     vault.weekly_cap = weekly_cap;
     changed(vault, b"limits", @0x0, b"", weekly_cap, NO_KIND, ctx);
+    changed(vault, b"payment_cap", @0x0, b"", per_payment_cap, NO_KIND, ctx);
 }
 
 public fun set_max_balance<T>(vault: &mut Vault<T>, max_balance: u64, ctx: &TxContext) {
@@ -254,8 +259,10 @@ public fun add_owner<T>(vault: &mut Vault<T>, owner: address, ctx: &TxContext) {
     assert_current(vault);
     assert_owner(vault, ctx);
     assert!(owner != vault.agent, EAgentIsOwner);
-    if (!vec_set::contains(&vault.owners, &owner)) { vec_set::insert(&mut vault.owners, owner) };
-    changed(vault, b"owner_added", owner, b"", 0, NO_KIND, ctx);
+    if (!vec_set::contains(&vault.owners, &owner)) {
+        vec_set::insert(&mut vault.owners, owner);
+        changed(vault, b"owner_added", owner, b"", 0, NO_KIND, ctx);
+    };
 }
 
 public fun remove_owner<T>(vault: &mut Vault<T>, owner: address, ctx: &TxContext) {
@@ -264,22 +271,26 @@ public fun remove_owner<T>(vault: &mut Vault<T>, owner: address, ctx: &TxContext
     if (vec_set::contains(&vault.owners, &owner)) {
         assert!(vec_set::length(&vault.owners) > 1, ELastOwner);
         vec_set::remove(&mut vault.owners, &owner);
+        changed(vault, b"owner_removed", owner, b"", 0, NO_KIND, ctx);
     };
-    changed(vault, b"owner_removed", owner, b"", 0, NO_KIND, ctx);
 }
 
 public fun add_payee<T>(vault: &mut Vault<T>, payee: address, ctx: &TxContext) {
     assert_current(vault);
     assert_owner(vault, ctx);
-    if (!vec_set::contains(&vault.payees, &payee)) { vec_set::insert(&mut vault.payees, payee) };
-    changed(vault, b"payee_added", payee, b"", 0, NO_KIND, ctx);
+    if (!vec_set::contains(&vault.payees, &payee)) {
+        vec_set::insert(&mut vault.payees, payee);
+        changed(vault, b"payee_added", payee, b"", 0, NO_KIND, ctx);
+    };
 }
 
 public fun remove_payee<T>(vault: &mut Vault<T>, payee: address, ctx: &TxContext) {
     assert_current(vault);
     assert_owner(vault, ctx);
-    if (vec_set::contains(&vault.payees, &payee)) { vec_set::remove(&mut vault.payees, &payee) };
-    changed(vault, b"payee_removed", payee, b"", 0, NO_KIND, ctx);
+    if (vec_set::contains(&vault.payees, &payee)) {
+        vec_set::remove(&mut vault.payees, &payee);
+        changed(vault, b"payee_removed", payee, b"", 0, NO_KIND, ctx);
+    };
 }
 
 /// Creates or changes a person's standing order (also one that was removed).

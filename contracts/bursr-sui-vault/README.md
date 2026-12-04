@@ -47,7 +47,8 @@ The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred
 - Any past period, this period or the next one; further ahead aborts `EPeriodTooFar` (15), worked out as for `pay_order` (the order's kind, the vault's time zone).
 - The person needs an order record, else `ENoOrder` (12). A removed order (amount 0) still has its record, and an owner may still pay and mark it: re-adding the order then can't let the agent pay that period again. (Paying it with plain `owner_pay` would leave no mark.)
 - It marks the order: `paid = true`, `last_period = max(last_period, period)`, `paid_through_day = max(paid_through_day, last day of period)`. Neither ever moves back, so paying an old period after a later one is harmless, and the agent's `pay_order` for any period up to `last_period` aborts `EPeriodPaid` (14).
-- The mark only goes up and an owner can't undo it, which is why an owner can pay at most one period ahead: a mistaken period can mark at most the next period as paid (and, as with the agent paying ahead, the agent then can't pay this period either).
+- The mark only goes up and an owner can't undo it, which is why an owner can pay at most one period ahead: a mistaken period can mark at most the next period as paid (and, as with the agent paying ahead, the agent then can't pay this period either). If the owner then switches the order between weekly and monthly, the switch re-files by the last day paid for, so the block can reach about a month further, the same as the agent's own pay-ahead does.
+- `owner_pay_order` doesn't refuse a period that was already paid (by the agent or an owner): it pays again and the mark stays where it is. Before offering a catch-up, the app must check `order` / `order_paid_through_day` and only offer periods that aren't paid.
 - Emits `Paid` with `by` = `BY_OWNER_ORDER` (3).
 
 ## Events
@@ -69,12 +70,15 @@ The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred
 
 | `what` | `subject` | `person` | `amount` | `kind` |
 |---|---|---|---|---|
-| `limits` | `@0x0` | empty | the new weekly cap (read `limits` for both caps) | 255 |
+| `limits` | `@0x0` | empty | the new weekly cap | 255 |
+| `payment_cap` | `@0x0` | empty | the new per-payment cap | 255 |
 | `max_balance` | `@0x0` | empty | the new ceiling | 255 |
 | `time_zone` | `@0x0` | empty | the new shifted offset | 255 |
 | `agent` | the new agent | empty | 0 | 255 |
 | `owner_added`, `owner_removed` | the owner | empty | 0 | 255 |
 | `payee_added`, `payee_removed` | the payee | empty | 0 | 255 |
+
+`set_limits` emits two events, `limits` then `payment_cap`, every time it is called. The owner and payee events are emitted only when the list actually changed: adding an address that is already there, or removing one that isn't, emits nothing.
 | `order` | `@0x0` | the person | the order's amount | the order's kind |
 | `order_removed` | `@0x0` | the person | 0 | the order's kind (255 if there was no order) |
 | `version` | `@0x0` | empty | the new version | 255 |
