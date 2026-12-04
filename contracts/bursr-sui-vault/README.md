@@ -7,7 +7,8 @@ The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its mo
 - **The agent pays only two ways.** `pay` sends to an address on the owner's approved list. `pay_order` sends against a person's standing order, to any address the payout needs (for example a fresh deposit address).
 - **Per-payment cap and 7-day cap** on every agent payment. The 7-day window is fixed, not rolling: it starts at the first agent payment after the previous window ended and lasts 7 days.
 - **Each payment key is used once.** Agent payments, owner payments and withdrawals share one set of keys, so a retry can never pay twice.
-- **Standing orders** (weekly or monthly, in the business's time zone): at most one payment per period, up to the person's amount, and only for this period or the next one. The agent can never pay an earlier period; an owner pays it with `owner_pay`. Switching between weekly and monthly, or removing and re-adding an order, can't pay the same days twice.
+- **Standing orders** (weekly or monthly, in the business's time zone): at most one payment per period, up to the person's amount, and only for this period or the next one. The agent can never pay an earlier period; an owner pays it with `owner_pay_order`. Switching between weekly and monthly, or removing and re-adding an order, can't pay the same days twice.
+- **Owners pay standing-order periods with `owner_pay_order`** (see below), which marks the period as paid so the agent can't pay it again.
 - **Emergency stop.** An owner or the agent can pause agent payments; only an owner can turn them back on.
 - **Only owners change rules.** Limits, the approved list, standing orders, the agent, owners, the time zone, the balance ceiling, withdrawals and recoveries all need an owner. The agent is never an owner.
 - **Balance ceiling while in beta.** `deposit` won't take the vault above `max_balance` (500 USDC by default). Refunds come back in even above it.
@@ -18,10 +19,75 @@ The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its mo
 
 | Who | Functions |
 |---|---|
-| Anyone | `create` (the sender becomes the first owner), `deposit`, `receive_refund`, the read functions |
-| Owner | `set_limits`, `set_max_balance`, `set_time_zone`, `set_agent`, `add_owner`, `remove_owner`, `add_payee`, `remove_payee`, `set_order`, `remove_order`, `unfreeze_payments`, `withdraw`, `owner_pay`, `recover`, `migrate` |
+| Anyone | `create` or `new` + `share` (the sender becomes the first owner), `deposit`, `receive_refund`, the read functions |
+| Owner | `set_limits`, `set_max_balance`, `set_time_zone`, `set_agent`, `add_owner`, `remove_owner`, `add_payee`, `remove_payee`, `set_order`, `remove_order`, `unfreeze_payments`, `withdraw`, `owner_pay`, `owner_pay_order`, `recover`, `migrate` |
 | Agent | `pay`, `pay_order` |
 | Owner or agent | `freeze_payments` |
+
+## Setup in one approval
+
+`create` makes the vault and shares it at once, so every rule after it is another transaction. `new` makes the same vault (same checks: valid limits, a valid time zone, the agent isn't the sender; it emits `Created`) but returns it unshared. Until it is shared it is a local value in the transaction, so the owner functions, which take `&mut Vault<T>`, work on it. One transaction can then:
+
+```
+let mut v = vault::new<T>(agent, per_payment_cap, weekly_cap, tz_shifted_min)
+vault::add_payee(&mut v, ...)      // as many as needed
+vault::set_order(&mut v, ...)      // as many as needed
+vault::deposit(&mut v, coin)       // optional
+vault::share(v)
+```
+
+The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred, so a transaction that doesn't end with `share` fails and nothing is made. `create` is now `share(new(...))` and behaves as before.
+
+## Owner payments against a standing order
+
+`owner_pay_order(vault, clock, key, person, period, to, amount)` is how an owner pays a person's week or month: a catch-up for a past period, or a period paid by hand.
+
+- Owner-only, with the version check. The key is single-use and shared with every other payment and withdrawal (`EAlreadyPaid`).
+- Not bound by the agent's caps, the pause, the order's amount or the period window: any period, also a past one, any amount up to the balance (`ELowBalance`), to any address. It doesn't count toward the 7-day cap.
+- The person needs an order record, else `ENoOrder` (12). A removed order (amount 0) still has its record, and an owner may still pay and mark it: re-adding the order then can't let the agent pay that period again. (Paying it with plain `owner_pay` would leave no mark.)
+- It marks the order: `paid = true`, `last_period = max(last_period, period)`, `paid_through_day = max(paid_through_day, last day of period)`. Neither ever moves back, so paying an old period after a later one is harmless, and the agent's `pay_order` for any period up to `last_period` aborts `EPeriodPaid` (14).
+- Careful with the period: the mark only goes up and an owner can't undo it. A period far in the future stops the agent paying that order until then; the way out is a new order under a new person id. The app must only send periods it means.
+- `clock` is unused today; it is in the signature so later rules can use it.
+- Emits `Paid` with `by` = `BY_OWNER_ORDER` (3).
+
+## Events
+
+| Event | Fields |
+|---|---|
+| `Created` | `vault`, `owner`, `agent`, `per_payment_cap`, `weekly_cap`, `tz_shifted_min` |
+| `Deposited` | `vault`, `from`, `amount` |
+| `RefundReceived` | `vault`, `amount` |
+| `Withdrawn` | `vault`, `key`, `to`, `amount`, `by` |
+| `Paid` | `vault`, `key`, `to`, `amount`, `by`, `person`, `period`, `kind`, `signer` |
+| `RulesChanged` | `vault`, `by`, `what`, `subject`, `person`, `amount`, `kind` |
+| `FrozenChanged` | `vault`, `frozen`, `by` |
+| `Recovered` | `vault`, `object`, `to`, `by` |
+
+`Paid.by` is who paid: 0 `BY_AGENT_LIST` (`pay`), 1 `BY_AGENT_ORDER` (`pay_order`), 2 `BY_OWNER` (`owner_pay`), 3 `BY_OWNER_ORDER` (`owner_pay_order`). For order payments `person`, `period` and `kind` (0 weekly, 1 monthly) are the order's; otherwise they are empty, 0 and 255. `signer` sent the transaction.
+
+`RulesChanged` says what changed. `subject` is an address (`@0x0` when none), `person` a person id (empty when none), `amount` the new value (0 when none), `kind` the order's kind (255 when none):
+
+| `what` | `subject` | `person` | `amount` | `kind` |
+|---|---|---|---|---|
+| `limits` | `@0x0` | empty | the new weekly cap (read `limits` for both caps) | 255 |
+| `max_balance` | `@0x0` | empty | the new ceiling | 255 |
+| `time_zone` | `@0x0` | empty | the new shifted offset | 255 |
+| `agent` | the new agent | empty | 0 | 255 |
+| `owner_added`, `owner_removed` | the owner | empty | 0 | 255 |
+| `payee_added`, `payee_removed` | the payee | empty | 0 | 255 |
+| `order` | `@0x0` | the person | the order's amount | the order's kind |
+| `order_removed` | `@0x0` | the person | 0 | the order's kind (255 if there was no order) |
+| `version` | `@0x0` | empty | the new version | 255 |
+
+Events can't change in a package upgrade, so these shapes need a fresh publish.
+
+## Read functions
+
+`balance_value`, `version`, `is_owner`, `agent`, `is_payee`, `is_frozen`, `limits` (per-payment cap, weekly cap), `max_balance`, `time_zone`, `spent_this_window`, `key_used`, `has_order`, `order` (kind, amount, paid, last period), and:
+
+- `order_paid_through_day(vault, person)`: the last local day (days since 1970) of the latest period paid for, 0 if nothing was paid. Aborts like `order` when the person never had an order.
+- `window_start(vault)`: when the current or last 7-day window started, in ms (0 before the agent's first payment). A window that has run out keeps its start until the next agent payment.
+- `weekly_cap_left(vault, clock)`: what the agent may still spend in this window. The whole weekly cap once the window has run out; never below 0 (an owner may lower the cap under what was already spent).
 
 ## Error codes
 
@@ -48,11 +114,11 @@ These are an interface the web app depends on; they are never renumbered.
 | 17 | `EBadKind` | Standing order must be weekly (0) or monthly (1) |
 | 18 | `EAgentIsOwner` | The agent can't be an owner |
 | 19 | `EWrongVersion` | The vault is on a different version of the rules |
-| 20 | `EPeriodPast` | An earlier period: an owner pays it with `owner_pay` |
-
-An earlier period that was already paid returns 14 (`EPeriodPaid`), not 20, because `pay_order` checks `EPeriodPaid` before `EPeriodPast`; the app maps both to the same owner-pays-it-from-the-chat handling.
+| 20 | `EPeriodPast` | An earlier period: an owner pays it with `owner_pay_order` |
 | 100 | `periods::EBadTimeZone` | Time zone out of range (stored shifted by 840 minutes: 0 = UTC-14:00, 840 = UTC, 900 = UTC+01:00) |
 | 101 | `periods::EBadKind` | Period kind must be weekly (0) or monthly (1) |
+
+An earlier period that was already paid returns 14 (`EPeriodPaid`), not 20, because `pay_order` checks `EPeriodPaid` before `EPeriodPast`; the app maps both to the same owner-pays-it-from-the-chat handling.
 
 ## Commands
 
