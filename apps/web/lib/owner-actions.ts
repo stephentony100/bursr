@@ -12,6 +12,7 @@ import { buildPolicy } from "./policy";
 import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
 import { dueKeyTaken, handledDueKeys } from "./plans";
+import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 
@@ -198,15 +199,20 @@ export async function addPayees(db: PrismaClient, owner: OwnerSession, inputs: P
   return ids;
 }
 
-/** Name, category, prices and recurring pay. Does not touch payout details. */
+/**
+ * Name, category, prices and recurring pay. Does not touch payout details.
+ * Returns the plain-English last/next pay dates (lib/pay-switch.ts) when the
+ * edit switches someone between weekly and monthly pay; null otherwise.
+ */
 export async function updatePayeeDetails(
   db: PrismaClient,
   owner: OwnerSession,
   id: string,
   input: Omit<PayeeInput, "payout">,
-) {
+  now = new Date(),
+): Promise<string | null> {
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
-  await assertOwner(db, owner);
+  const business = await assertOwner(db, owner);
   const existing = await getPayee(db, id);
   await db.payee.update({
     where: { id },
@@ -245,6 +251,16 @@ export async function updatePayeeDetails(
     }
     await recomputeFee(db, item.planId);
   }
+
+  let switchMessage: string | null = null;
+  if (existing && existing.recurring && input.recurring && existing.recurring.every !== input.recurring.every) {
+    const addedOn = localDay(new Date(existing.addedAt), business.rules.timeZone);
+    const today = localDay(now, business.rules.timeZone);
+    const paid = paidDatesByPayee(await handledDueKeys(db)).get(id);
+    const dates = paySwitchDates(existing.recurring, input.recurring, business.rules, addedOn, today, paid);
+    if (dates) switchMessage = paySwitchMessage(input.name.trim(), existing.recurring, input.recurring, dates);
+  }
+  return switchMessage;
 }
 
 /** Changing where a payee is paid starts a 48-hour hold on that payee. */

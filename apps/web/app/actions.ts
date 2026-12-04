@@ -203,7 +203,7 @@ export async function addPayeeAction(_prev: FormResult, f: FormData): Promise<Fo
 export async function updatePayeeAction(_prev: FormResult, f: FormData): Promise<FormResult> {
   return run(async () => {
     const id = text(f, "id");
-    await updatePayeeDetails((await appDb()), await requireOwner(), id, {
+    const switchMessage = await updatePayeeDetails((await appDb()), await requireOwner(), id, {
       name: text(f, "name"),
       category: PayeeCategory.parse(text(f, "category")),
       prices: parsePrices(text(f, "prices")),
@@ -211,7 +211,7 @@ export async function updatePayeeAction(_prev: FormResult, f: FormData): Promise
       // invoice ends that regular pay, so the box's old figure is not an amount the owner typed for it.
       ...payKindFrom((n) => (n === "payAmount" && !["week", "month"].includes(text(f, "payKind")) ? "" : text(f, n))),
     });
-    return "Saved.";
+    return switchMessage ? `Saved. ${switchMessage}` : "Saved.";
   });
 }
 
