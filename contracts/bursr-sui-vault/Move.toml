@@ -1,0 +1,9 @@
+[package]
+name = "bursr_sui_vault"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+
+[addresses]
+bursr_sui_vault = "0x0"
