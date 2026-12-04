@@ -82,17 +82,27 @@ export function nextDueOn(r: Recurring, rules: PaydayRules, addedOn: Day, from: 
 
 const REGULAR_KEY = /^(.+)@(\d{4}-\d{2}-\d{2})$/;
 
-/** Each person's regular pay dates already handled, oldest first, from dueKeys ("<payeeId>@YYYY-MM-DD"; "inv:" and "oneoff:" keys don't count). */
-export function paidDatesByPayee(keys: Iterable<string>): Map<string, Day[]> {
-  const paid = new Map<string, Day[]>();
-  for (const key of keys) {
+/** A regular pay already handled: its date, and the week or month it was for (null on payments saved before that was stored). */
+export interface PaidPay {
+  on: Day;
+  period: string | null;
+}
+
+/**
+ * Each person's regular pays already handled, oldest first, from dueKeys ("<payeeId>@YYYY-MM-DD"; "inv:" and
+ * "oneoff:" keys don't count). Given a map of dueKey → saved pay period (lib/plans.ts handledDueKeys), each keeps its period.
+ */
+export function paidDatesByPayee(keys: Iterable<string | readonly [string, string | null]>): Map<string, PaidPay[]> {
+  const paid = new Map<string, PaidPay[]>();
+  for (const entry of keys) {
+    const [key, period] = typeof entry === "string" ? [entry, null] : entry;
     if (key.startsWith("inv:") || key.startsWith("oneoff:")) continue;
     const m = REGULAR_KEY.exec(key);
     if (!m) continue;
-    const [, payeeId, d] = m;
-    paid.set(payeeId, [...(paid.get(payeeId) ?? []), d]);
+    const [, payeeId, on] = m;
+    paid.set(payeeId, [...(paid.get(payeeId) ?? []), { on, period }]);
   }
-  for (const days of paid.values()) days.sort();
+  for (const pays of paid.values()) pays.sort((a, b) => a.on.localeCompare(b.on));
   return paid;
 }
 
@@ -102,6 +112,7 @@ export function paidDatesByPayee(keys: Iterable<string>): Map<string, Day[]> {
  * for ("YYYY-MM"), which is next month when a weekend move pulled next month's
  * pay date back (a Saturday 1st paid on Friday the 31st). A date their current
  * rule doesn't produce (an old rule's date) counts for its own month.
+ * Saved on each regular payment when it is made (PlanItem.payPeriod), so a later payday change can't refile it.
  */
 export function payPeriodOf(r: Recurring, rules: PaydayRules, d: Day): string {
   if (r.every === "week") return addDays(d, -((weekday(d) + 6) % 7));
@@ -111,16 +122,18 @@ export function payPeriodOf(r: Recurring, rules: PaydayRules, d: Day): string {
 }
 
 /**
- * True when the agent may pay `d` to someone whose handled regular pay dates are
- * `paid`: after the latest of them (never a catch-up on or before it), and in a
- * pay period none of them is in. Each person is paid once per week or month, so
- * changing a payday neither pays a period twice nor skips one.
+ * True when the agent may pay `d` to someone whose handled regular pays are
+ * `paid`: after the latest of them up to `today` (never a catch-up on or before
+ * it; a pay early for a later date doesn't count here), and in a pay period none
+ * of them is in (each one's saved period, or for older payments the period its
+ * date has under the current rule). Each person is paid once per week or month,
+ * so changing a payday neither pays a period twice nor skips one.
  */
-export function mayPayOn(r: Recurring, rules: PaydayRules, paid: readonly Day[] | undefined, d: Day): boolean {
+export function mayPayOn(r: Recurring, rules: PaydayRules, paid: readonly PaidPay[] | undefined, d: Day, today: Day): boolean {
   if (!paid?.length) return true;
-  if (paid.some((p) => p >= d)) return false;
+  if (paid.some((p) => p.on >= d && p.on <= today)) return false;
   const period = payPeriodOf(r, rules, d);
-  return !paid.some((p) => payPeriodOf(r, rules, p) === period);
+  return !paid.some((p) => (p.period ?? payPeriodOf(r, rules, p.on)) === period);
 }
 
 /** What a regular payment is for, as the feed and the chat say it. */

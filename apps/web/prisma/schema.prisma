@@ -179,6 +179,9 @@ model PlanItem {
   dueKey         String?
   /// The day it is due (YYYY-MM-DD, business time zone).
   dueOn          String?
+  /// Regular pay only: the week or month this payment was for ("2026-11", or the Monday "2026-11-09" for a weekly person:
+  /// lib/schedule.ts payPeriodOf), set when the payment is created under the payday rule of that moment. Null on older rows.
+  payPeriod      String?
   /// Self-repair: tries so far, the next try, and the last refusal code.
   attempts       Int       @default(0)
   retryAt        DateTime?

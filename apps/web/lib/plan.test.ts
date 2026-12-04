@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { InvoiceView } from "./invoices";
 import { buildPlan, type PlanInput } from "./plan";
 import { demoTronAddress } from "./demo-addresses";
+import type { Payee, Rules } from "./domain";
+import { addDays } from "./schedule";
 import { payee, rules, usd, USDT_TRON } from "./test-fixtures";
 
 const NOW = new Date("2026-11-06T10:00:00Z"); // a Friday, 6th of the month
@@ -188,11 +190,47 @@ describe("weekly plan", () => {
   });
 
   it("pay early counts as that payday: the payday skips them and the next one pays", () => {
-    const handledKeys = new Set(["chef@2026-11-13"]); // paid early on Wed 11 Nov for Friday 13th
+    const handledKeys = new Set(["chef@2026-11-06", "chef@2026-11-13"]); // paid Fri 6 Nov; paid early on Wed 11 Nov for Friday 13th
     const at = (iso: string) => buildPlan(input({ payees: [chef], handledKeys, now: new Date(`${iso}T10:00:00Z`), dueBy: iso })).items;
     expect(at("2026-11-11")).toHaveLength(0); // Fri 6 Nov was paid before; nothing to catch up
     expect(at("2026-11-13")).toHaveLength(0);
     expect(at("2026-11-20")).toMatchObject([{ dueOn: "2026-11-20" }]);
+  });
+
+  it("a future pay early doesn't block catching up a missed payday", () => {
+    // Fri 6 Nov was paid; nothing was made for Fri 13 Nov; on Wed 18 Nov the owner pays early for Fri 20 Nov.
+    const handledKeys = new Set(["chef@2026-11-06", "chef@2026-11-20"]);
+    const on18 = buildPlan(input({ payees: [chef], handledKeys, now: new Date("2026-11-18T10:00:00Z"), dueBy: "2026-11-18" })).items;
+    expect(on18).toMatchObject([{ dueOn: "2026-11-13", dueKey: "chef@2026-11-13", payPeriod: "2026-11-09" }]);
+  });
+
+  // The agent's run every day from `from` to `to` (due today only), saving what it pays as lib/plans.ts does: dueKey → pay period.
+  function payDaily(from: string, to: string, rulesOn: (day: string) => Rules, payees: Payee[], handledKeys = new Map<string, string | null>()) {
+    const paid: string[] = [];
+    for (let d = from; d <= to; d = addDays(d, 1)) {
+      for (const it of buildPlan(input({ payees, rules: rulesOn(d), handledKeys, now: new Date(`${d}T10:00:00Z`), dueBy: d })).items) {
+        if (it.placement !== "in" || !it.dueKey) continue;
+        handledKeys.set(it.dueKey, it.payPeriod ?? null);
+        paid.push(it.dueOn!);
+      }
+    }
+    return { paid, handledKeys };
+  }
+
+  it("each regular payment remembers the month it was for: a payday change can't pay that month again", () => {
+    // Paid on the 1st: Sat 1 Aug 2026 is paid on Fri 31 Jul, as August's pay. On 5 Aug the payday changes to the last working day,
+    // whose July date is also 31 Jul; 31 Aug must not be paid as well.
+    const amaka = { ...cashier, addedAt: "2026-06-15T00:00:00.000Z" };
+    const { paid, handledKeys } = payDaily("2026-07-01", "2026-09-30", (d) => rules({ monthlyPayday: d < "2026-08-05" ? 1 : 0 }), [amaka]);
+    expect(paid).toEqual(["2026-07-01", "2026-07-31", "2026-09-30"]);
+    expect(handledKeys.get("cashier@2026-07-31")).toBe("2026-08");
+  });
+
+  it("known limit: a payday change that puts a month's pay date on the day already paid for the month before leaves that month to the owner", () => {
+    // Paid Fri 30 Oct for October (the last working day); on 31 Oct the payday changes to the 1st. Sun 1 Nov moves back to
+    // Fri 30 Oct, the date already handled, so November isn't paid automatically (the owner pays it from the chat); 1 Dec is.
+    const { paid } = payDaily("2026-10-30", "2026-12-31", (d) => rules({ monthlyPayday: d < "2026-10-31" ? 0 : 1 }), [cashier]);
+    expect(paid).toEqual(["2026-10-30", "2026-12-01"]);
   });
 
   it("the agent's run only takes what is due today; an invoice waits for the day before its due date", () => {

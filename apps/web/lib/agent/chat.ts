@@ -229,7 +229,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
         const addedOn = localDay(new Date(p.addedAt), rules.timeZone);
         const paid = paidDatesByPayee(await handledDueKeys(db)).get(p.id);
         for (let d = nextDueOn(p.recurring, rules, addedOn, today); d && d <= addDays(today, 3); d = nextDueOn(p.recurring, rules, addedOn, addDays(d, 1))) {
-          if (mayPayOn(p.recurring, rules, paid, d)) {
+          if (mayPayOn(p.recurring, rules, paid, d, today)) {
             due = d;
             break;
           }

@@ -50,6 +50,10 @@ describe("the agent on autopilot", () => {
     const plan = await t.db.plan.findFirst({ include: { items: true } });
     expect(plan).toMatchObject({ status: "approved", approvedBy: "agent" });
     expect(plan!.items.every((i) => i.payStatus === "sent" && (i.kind === "fee" || i.dueKey))).toBe(true);
+    // Each regular payment saves the week or month it was for.
+    const wages = plan!.items.filter((i) => i.kind === "wages");
+    expect(wages.length).toBeGreaterThan(0);
+    expect(wages.every((i) => /^\d{4}-\d{2}(-\d{2})?$/.test(i.payPeriod ?? ""))).toBe(true);
     const log = (await agentLog()).map((e) => e.message);
     expect(log.some((m) => /payments? (is|are) due/.test(m))).toBe(true);
     expect(log.some((m) => m.startsWith("Started paying Bisi Adeyemi (head chef) $220.00 (Weekly pay)"))).toBe(true);

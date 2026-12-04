@@ -1,7 +1,7 @@
 import { isOnPayoutHold, payoutHoldEndsAt, type Payee, type Payout, type Rules } from "./domain";
 import type { InvoiceView } from "./invoices";
 import { formatUsd } from "./money";
-import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "./schedule";
+import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payPeriodOf, payWords } from "./schedule";
 import { chainName } from "./tokens";
 
 // Builds the week's payment plan from invoices that passed the checks and the
@@ -31,6 +31,8 @@ export interface DraftItem {
   dueKey?: string;
   /** The day it is due (YYYY-MM-DD in the business time zone). */
   dueOn?: string;
+  /** Regular pay: the week or month it is for (schedule.ts payPeriodOf under the rule when it was made), saved with it. */
+  payPeriod?: string;
 }
 
 export interface PlanInput {
@@ -41,8 +43,8 @@ export interface PlanInput {
   spentThisWeekUsd: bigint;
   /** Invoices already in an approved plan (paid or being paid). */
   handledInvoiceIds: Set<string>;
-  /** dueKeys already in a plan (paid, being paid, waiting or taken out by the owner). */
-  handledKeys?: Set<string>;
+  /** dueKeys already in a plan (paid, being paid, waiting or taken out by the owner); as a map, each with its saved pay period. */
+  handledKeys?: ReadonlySet<string> | ReadonlyMap<string, string | null>;
   now: Date;
   /**
    * Include payments due on or before this day (YYYY-MM-DD, business time zone).
@@ -103,7 +105,7 @@ export function buildPlan(input: PlanInput): DraftPlan {
     const dueOn = next && next <= dueBy ? next : last;
     if (!dueOn || handled(`${p.id}@${dueOn}`)) continue;
     // After a payday change, a date under the new rule may fall before the last one paid, or in a week or month already paid.
-    if (!mayPayOn(p.recurring, rules, paidDates.get(p.id), dueOn)) continue;
+    if (!mayPayOn(p.recurring, rules, paidDates.get(p.id), dueOn, today)) continue;
     candidates.push({
       kind: "wages",
       invoiceId: null,
@@ -115,6 +117,7 @@ export function buildPlan(input: PlanInput): DraftPlan {
       due: `0000-${dueOn}`, // staff first
       dueKey: `${p.id}@${dueOn}`,
       dueOn,
+      payPeriod: payPeriodOf(p.recurring, rules, dueOn),
     });
   }
 

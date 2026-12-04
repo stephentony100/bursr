@@ -139,11 +139,11 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
   const [payees, invoices, handled] = await Promise.all([
     listPayees(db),
     listInvoices(db),
-    db.planItem.findMany({ where: { dueKey: { not: null }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { dueKey: true } }),
+    db.planItem.findMany({ where: { dueKey: { not: null }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { dueKey: true, payPeriod: true } }),
   ]);
   const done = new Set(handled.map((h) => h.dueKey!));
   // As the plan does (lib/plan.ts): after a payday change, nothing on or before the last pay, and once per week or month.
-  const paidDates = paidDatesByPayee(done);
+  const paidDates = paidDatesByPayee(handled.map((h) => [h.dueKey!, h.payPeriod] as const));
   const out: Upcoming[] = [];
   for (const p of payees) {
     if (!p.recurring) continue;
@@ -152,7 +152,7 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
     const missed = lastDueOn(p.recurring, rules, addedOn, addDays(today, -1));
     if (missed && !done.has(`${p.id}@${missed}`)) from = missed;
     for (let d = nextDueOn(p.recurring, rules, addedOn, from); d && d <= until; d = nextDueOn(p.recurring, rules, addedOn, addDays(d, 1))) {
-      if (done.has(`${p.id}@${d}`) || !mayPayOn(p.recurring, rules, paidDates.get(p.id), d)) continue;
+      if (done.has(`${p.id}@${d}`) || !mayPayOn(p.recurring, rules, paidDates.get(p.id), d, today)) continue;
       const forWhat = payWords(p.recurring);
       out.push({ dueOn: d, payeeName: p.name, forWhat, amountUsd: BigInt(p.recurring.amountUsd), payout: p.payout });
     }

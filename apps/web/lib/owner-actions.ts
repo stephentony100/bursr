@@ -12,6 +12,7 @@ import { buildPolicy } from "./policy";
 import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
 import { dueKeyTaken } from "./plans";
+import { payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 
 // Everything that changes the owner's rules or payees. Each function needs an
@@ -434,6 +435,9 @@ export async function requestOneOffPayment(
   if (input.early && (await dueKeyTaken(db, input.early.dueKey))) {
     throw new Error(`${payee.name}'s pay for that payday is already paid or on its way.`);
   }
+  // Pay early is that payday's pay: save the week or month it is for, under the payday rule of this moment.
+  const rules = input.early && payee.recurring ? (await getBusiness(db))?.rules : undefined;
+  const payPeriod = input.early && payee.recurring && rules ? payPeriodOf(payee.recurring, rules, input.early.dueOn) : null;
   const plan = await db.plan.create({
     data: {
       status: "approved",
@@ -453,6 +457,7 @@ export async function requestOneOffPayment(
             needsOwnTap: false,
             dueKey: input.early?.dueKey ?? `oneoff:${randomUUID()}`,
             dueOn: input.early?.dueOn ?? now.toISOString().slice(0, 10),
+            payPeriod,
           },
         ],
       },

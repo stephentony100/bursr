@@ -116,6 +116,7 @@ describe("chat with the agent", () => {
     const item = await t.db.planItem.findUniqueOrThrow({ where: { id: r.itemId! } });
     const friday = "2026-11-13";
     expect(item.dueKey).toBe(`${p.id}@${friday}`);
+    expect(item.payPeriod).toBe("2026-11-09"); // the week (Monday to Sunday) it was for
     // The same pay date can't be paid early twice.
     await expect(confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote)).rejects.toThrow(/already/i);
     // Payday itself skips them: no second wages item is created, or paid, for the same pay date.

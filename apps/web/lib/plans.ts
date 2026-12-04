@@ -104,13 +104,16 @@ export async function getPlan(db: PrismaClient, id: string): Promise<PlanView | 
   return r ? planFromRow(r) : null;
 }
 
-/** dueKeys of payments already handled: in an approved plan and not failed (failed ones may be tried again). */
-export async function handledDueKeys(db: PrismaClient): Promise<Set<string>> {
+/**
+ * dueKeys of payments already handled: in an approved plan and not failed (failed ones may be tried again),
+ * each with the week or month it was for (PlanItem.payPeriod; null on older rows and on invoices and one-offs).
+ */
+export async function handledDueKeys(db: PrismaClient): Promise<Map<string, string | null>> {
   const rows = await db.planItem.findMany({
     where: { dueKey: { not: null }, plan: { status: { in: ["approved", "done"] } }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } },
-    select: { dueKey: true },
+    select: { dueKey: true, payPeriod: true },
   });
-  return new Set(rows.map((r) => r.dueKey!));
+  return new Map(rows.map((r) => [r.dueKey!, r.payPeriod]));
 }
 
 /** True when a pay date (dueKey) already has a live item for it, in any plan (draft, approved or done): paid, on its way, or waiting to be. */
@@ -212,6 +215,7 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
             ownTapReason: it.ownTapReason,
             dueKey: it.dueKey ?? null,
             dueOn: it.dueOn ?? null,
+            payPeriod: it.payPeriod ?? null,
             quote: quotes.get(i)?.quote ? JSON.stringify(quotes.get(i)!.quote) : null,
             quoteError: quotes.get(i)?.error ?? null,
           })),
