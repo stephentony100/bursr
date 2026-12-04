@@ -44,3 +44,38 @@ fun rejects_offsets_beyond_14_hours() {
 fun rejects_unknown_kinds() {
     periods::period_of(7, 1794785400000, UTC);
 }
+
+#[test]
+fun the_last_day_of_a_week_is_its_sunday() {
+    assert!(periods::last_day_of(periods::week(), 2967) == 20772, 0); // Sun 15 Nov 2026
+    assert!(periods::last_day_of(periods::week(), 2968) == 20779, 1); // Sun 22 Nov 2026
+    assert!(periods::period_of_day(periods::week(), 20772) == 2967, 2);
+    assert!(periods::period_of_day(periods::week(), 20773) == 2968, 3); // the next day is the next week
+}
+
+#[test]
+fun the_last_day_of_a_month_follows_the_calendar() {
+    assert!(periods::last_day_of(periods::month(), 24322) == 20787, 0); // 30 Nov 2026
+    assert!(periods::last_day_of(periods::month(), 24323) == 20818, 1); // 31 Dec 2026 (year end)
+    assert!(periods::last_day_of(periods::month(), 24337) == 21243, 2); // 29 Feb 2028 (leap year)
+    assert!(periods::last_day_of(periods::month(), 24325) == 20877, 3); // 28 Feb 2027
+    assert!(periods::period_of_day(periods::month(), 20787) == 24322, 4);
+    assert!(periods::period_of_day(periods::month(), 20788) == 24323, 5); // 1 Dec 2026
+}
+
+#[test]
+fun every_last_day_ends_its_own_period_for_ten_years() {
+    let mut p = 24312; // January 2026
+    while (p < 24432) {
+        let last = periods::last_day_of(periods::month(), p);
+        assert!(periods::period_of_day(periods::month(), last) == p, 0);
+        assert!(periods::period_of_day(periods::month(), last + 1) == p + 1, 1);
+        p = p + 1;
+    };
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::periods::EBadKind)]
+fun last_day_of_rejects_unknown_kinds() {
+    periods::last_day_of(7, 2967);
+}

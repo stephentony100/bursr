@@ -3,11 +3,18 @@
 /// One shared vault per business. It holds the business's money (USDC on
 /// mainnet) and enforces the owner's rules on chain. The agent key can only
 /// pay people on the approved list, or against a person's standing order (one
-/// payment per week or month, up to their amount, at most one period ahead).
-/// Every agent payment is inside a per-payment cap, a rolling 7-day cap and an
-/// emergency stop, and a payment key is never used twice. Every rule change
-/// and withdrawal needs an owner: the owner's passkey address, plus an
-/// optional backup wallet.
+/// payment per week or month, up to their amount, for this period or the next
+/// one only; an earlier period is paid by an owner with `owner_pay`).
+/// Every agent payment is inside a per-payment cap, a 7-day cap and an
+/// emergency stop, and a payment key is never used twice. The 7-day window is
+/// fixed, not rolling: it starts at the first agent payment after the last
+/// window ended and lasts 7 days. Every rule change, withdrawal and recovery
+/// of a stray object needs an owner: the owner's passkey address, plus an
+/// optional backup wallet. The agent is never an owner.
+///
+/// Each vault records the version of the rules it was made for. This package
+/// only changes vaults of its own version; after an upgrade that raises the
+/// version, an owner calls `migrate` to move the vault to it.
 module bursr_sui_vault::vault;
 
 use bursr_sui_vault::periods;
@@ -19,11 +26,15 @@ use sui::table::{Self, Table};
 use sui::transfer::Receiving;
 use sui::vec_set::{Self, VecSet};
 
-/// Length of the agent's spending window (7 days).
+/// Length of the agent's spending window (7 days). The window is fixed: it
+/// starts at the first agent payment after the previous window ended.
 const WEEK_MS: u64 = 604_800_000;
 /// While in beta, `deposit` won't take the vault above this unless an owner
 /// raises it (500 USDC at USDC's 6 decimals).
 const DEFAULT_MAX_BALANCE: u64 = 500_000_000;
+/// The vault version this package works with. An upgrade that must stop older
+/// package versions from changing vaults raises it.
+const VERSION: u64 = 1;
 
 /// Who sent a payment (the `by` field of `Paid`).
 const BY_AGENT_LIST: u8 = 0;
@@ -48,18 +59,26 @@ const EPeriodPaid: u64 = 14;
 const EPeriodTooFar: u64 = 15;
 const ELastOwner: u64 = 16;
 const EBadKind: u64 = 17;
+const EAgentIsOwner: u64 = 18;
+const EWrongVersion: u64 = 19;
+const EPeriodPast: u64 = 20;
 
-/// A person's standing order: the agent may pay them once per period, up to `max_amount`.
+/// A person's standing order: the agent may pay them once per period, up to
+/// `max_amount`. A removed order keeps its record with `max_amount` 0, so what
+/// was paid is never forgotten.
 public struct StandingOrder has store, copy, drop {
     kind: u8,
     max_amount: u64,
     paid: bool,
+    /// The latest period paid for, in `kind`'s periods (valid when `paid`).
     last_period: u64,
-    last_paid_ms: u64,
+    /// The last local day (days since 1970) of the period paid for (valid when `paid`).
+    paid_through_day: u64,
 }
 
 public struct Vault<phantom T> has key {
     id: UID,
+    version: u64,
     owners: VecSet<address>,
     agent: address,
     balance: Balance<T>,
@@ -76,25 +95,51 @@ public struct Vault<phantom T> has key {
     used_keys: Table<vector<u8>, bool>,
 }
 
-public struct Created has copy, drop { vault: ID, owner: address, agent: address }
+public struct Created has copy, drop {
+    vault: ID,
+    owner: address,
+    agent: address,
+    per_payment_cap: u64,
+    weekly_cap: u64,
+    tz_shifted_min: u64,
+}
 public struct Deposited has copy, drop { vault: ID, from: address, amount: u64 }
 public struct RefundReceived has copy, drop { vault: ID, amount: u64 }
-public struct Withdrawn has copy, drop { vault: ID, to: address, amount: u64 }
-public struct Paid has copy, drop { vault: ID, key: vector<u8>, to: address, amount: u64, by: u8, person: vector<u8> }
-public struct RulesChanged has copy, drop { vault: ID, by: address }
+public struct Withdrawn has copy, drop { vault: ID, key: vector<u8>, to: address, amount: u64, by: address }
+/// `by` is who paid (BY_AGENT_LIST, BY_AGENT_ORDER or BY_OWNER); `period` is the
+/// standing order's period (0 when it isn't an order payment); `signer` sent
+/// the transaction.
+public struct Paid has copy, drop {
+    vault: ID,
+    key: vector<u8>,
+    to: address,
+    amount: u64,
+    by: u8,
+    person: vector<u8>,
+    period: u64,
+    signer: address,
+}
+/// `what` is a short label: limits, max_balance, time_zone, agent, owner_added,
+/// owner_removed, payee_added, payee_removed, order, order_removed or version.
+public struct RulesChanged has copy, drop { vault: ID, by: address, what: vector<u8> }
 public struct FrozenChanged has copy, drop { vault: ID, frozen: bool, by: address }
+/// An object sent to the vault by mistake was passed on to `to`.
+public struct Recovered has copy, drop { vault: ID, to: address, by: address }
 
 // --- setting up and money in -------------------------------------------------
 
-/// The sender becomes the first owner. The vault is shared so the agent can use it.
+/// The sender becomes the first owner and can't also be the agent. The vault
+/// is shared so the agent can use it.
 public fun create<T>(agent: address, per_payment_cap: u64, weekly_cap: u64, tz_shifted_min: u64, ctx: &mut TxContext) {
     assert!(limits_ok(per_payment_cap, weekly_cap), EBadLimits);
     periods::check_tz(tz_shifted_min);
     let owner = tx_context::sender(ctx);
+    assert!(agent != owner, EAgentIsOwner);
     let mut owners = vec_set::empty();
     vec_set::insert(&mut owners, owner);
     let vault = Vault<T> {
         id: object::new(ctx),
+        version: VERSION,
         owners,
         agent,
         balance: balance::zero(),
@@ -109,12 +154,13 @@ public fun create<T>(agent: address, per_payment_cap: u64, weekly_cap: u64, tz_s
         orders: table::new(ctx),
         used_keys: table::new(ctx),
     };
-    event::emit(Created { vault: object::id(&vault), owner, agent });
+    event::emit(Created { vault: object::id(&vault), owner, agent, per_payment_cap, weekly_cap, tz_shifted_min });
     transfer::share_object(vault);
 }
 
 /// Anyone may add money, up to `max_balance`.
 public fun deposit<T>(vault: &mut Vault<T>, coin: Coin<T>, ctx: &TxContext) {
+    assert_current(vault);
     let amount = coin::value(&coin);
     assert!(amount > 0, EBadAmount);
     assert!(balance::value(&vault.balance) + amount <= vault.max_balance, EOverMaxBalance);
@@ -123,8 +169,10 @@ public fun deposit<T>(vault: &mut Vault<T>, coin: Coin<T>, ctx: &TxContext) {
 }
 
 /// Money sent to the vault's object id (a refund from a payout provider) is
-/// taken back into the balance. Anyone may call it; it never sends money out.
+/// taken back into the balance, even above `max_balance`. Anyone may call it;
+/// it never sends money out.
 public fun receive_refund<T>(vault: &mut Vault<T>, to_receive: Receiving<Coin<T>>) {
+    assert_current(vault);
     let coin = transfer::public_receive(&mut vault.id, to_receive);
     let amount = coin::value(&coin);
     balance::join(&mut vault.balance, coin::into_balance(coin));
@@ -134,90 +182,108 @@ public fun receive_refund<T>(vault: &mut Vault<T>, to_receive: Receiving<Coin<T>
 // --- owners only ---------------------------------------------------------------
 
 public fun set_limits<T>(vault: &mut Vault<T>, per_payment_cap: u64, weekly_cap: u64, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     assert!(limits_ok(per_payment_cap, weekly_cap), EBadLimits);
     vault.per_payment_cap = per_payment_cap;
     vault.weekly_cap = weekly_cap;
-    changed(vault, ctx);
+    changed(vault, b"limits", ctx);
 }
 
 public fun set_max_balance<T>(vault: &mut Vault<T>, max_balance: u64, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     vault.max_balance = max_balance;
-    changed(vault, ctx);
+    changed(vault, b"max_balance", ctx);
 }
 
 public fun set_time_zone<T>(vault: &mut Vault<T>, tz_shifted_min: u64, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     periods::check_tz(tz_shifted_min);
     vault.tz_shifted_min = tz_shifted_min;
-    changed(vault, ctx);
+    changed(vault, b"time_zone", ctx);
 }
 
+/// Replaces the agent. An owner can never be the agent.
 public fun set_agent<T>(vault: &mut Vault<T>, agent: address, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
+    assert!(!vec_set::contains(&vault.owners, &agent), EAgentIsOwner);
     vault.agent = agent;
-    changed(vault, ctx);
+    changed(vault, b"agent", ctx);
 }
 
+/// Adds an owner (the backup wallet). The agent can never be an owner.
 public fun add_owner<T>(vault: &mut Vault<T>, owner: address, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
+    assert!(owner != vault.agent, EAgentIsOwner);
     if (!vec_set::contains(&vault.owners, &owner)) { vec_set::insert(&mut vault.owners, owner) };
-    changed(vault, ctx);
+    changed(vault, b"owner_added", ctx);
 }
 
 public fun remove_owner<T>(vault: &mut Vault<T>, owner: address, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     if (vec_set::contains(&vault.owners, &owner)) {
-        assert!(vec_set::size(&vault.owners) > 1, ELastOwner);
+        assert!(vec_set::length(&vault.owners) > 1, ELastOwner);
         vec_set::remove(&mut vault.owners, &owner);
     };
-    changed(vault, ctx);
+    changed(vault, b"owner_removed", ctx);
 }
 
 public fun add_payee<T>(vault: &mut Vault<T>, payee: address, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     if (!vec_set::contains(&vault.payees, &payee)) { vec_set::insert(&mut vault.payees, payee) };
-    changed(vault, ctx);
+    changed(vault, b"payee_added", ctx);
 }
 
 public fun remove_payee<T>(vault: &mut Vault<T>, payee: address, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     if (vec_set::contains(&vault.payees, &payee)) { vec_set::remove(&mut vault.payees, &payee) };
-    changed(vault, ctx);
+    changed(vault, b"payee_removed", ctx);
 }
 
-/// Creates or changes a person's standing order. Changing the amount keeps what
-/// was paid. Changing between weekly and monthly re-files the last payment under
-/// the new kind's period, so the switch can't pay the same time twice.
+/// Creates or changes a person's standing order (also one that was removed).
+/// Changing the amount keeps what was paid. Changing between weekly and monthly
+/// re-files what was paid under the new kind: the new kind's period holding
+/// the last day paid for counts as paid, so the switch can't pay the same days
+/// twice.
 public fun set_order<T>(vault: &mut Vault<T>, person: vector<u8>, kind: u8, max_amount: u64, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     assert!(periods::is_kind(kind), EBadKind);
     assert!(max_amount > 0, EBadAmount);
-    let tz = vault.tz_shifted_min;
     if (table::contains(&vault.orders, person)) {
         let order = table::borrow_mut(&mut vault.orders, person);
         if (order.kind != kind && order.paid) {
-            order.last_period = periods::period_of(kind, order.last_paid_ms, tz);
+            order.last_period = periods::period_of_day(kind, order.paid_through_day);
         };
         order.kind = kind;
         order.max_amount = max_amount;
     } else {
-        table::add(&mut vault.orders, person, StandingOrder { kind, max_amount, paid: false, last_period: 0, last_paid_ms: 0 });
+        table::add(&mut vault.orders, person, StandingOrder { kind, max_amount, paid: false, last_period: 0, paid_through_day: 0 });
     };
-    changed(vault, ctx);
+    changed(vault, b"order", ctx);
 }
 
+/// Stops a standing order. Its record stays, with `max_amount` 0, so adding it
+/// again later can't pay a period that was already paid.
 public fun remove_order<T>(vault: &mut Vault<T>, person: vector<u8>, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     if (table::contains(&vault.orders, person)) {
-        table::remove(&mut vault.orders, person);
+        table::borrow_mut(&mut vault.orders, person).max_amount = 0;
     };
-    changed(vault, ctx);
+    changed(vault, b"order_removed", ctx);
 }
 
 /// The emergency stop. An owner or the agent may pause; only an owner can turn payments back on.
 public fun freeze_payments<T>(vault: &mut Vault<T>, ctx: &TxContext) {
+    assert_current(vault);
     let sender = tx_context::sender(ctx);
     assert!(vec_set::contains(&vault.owners, &sender) || sender == vault.agent, ENotOwner);
     vault.frozen = true;
@@ -225,29 +291,57 @@ public fun freeze_payments<T>(vault: &mut Vault<T>, ctx: &TxContext) {
 }
 
 public fun unfreeze_payments<T>(vault: &mut Vault<T>, ctx: &TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     vault.frozen = false;
     event::emit(FrozenChanged { vault: object::id(vault), frozen: false, by: tx_context::sender(ctx) });
 }
 
-public fun withdraw<T>(vault: &mut Vault<T>, to: address, amount: u64, ctx: &mut TxContext) {
-    assert_owner(vault, ctx);
-    assert!(amount > 0, EBadAmount);
-    assert!(balance::value(&vault.balance) >= amount, ELowBalance);
-    let coin = coin::take(&mut vault.balance, amount, ctx);
-    transfer::public_transfer(coin, to);
-    event::emit(Withdrawn { vault: object::id(vault), to, amount });
-}
-
-/// An owner's own payment (chat payments, invoices, naira cash-outs): any
-/// address, not bound by the agent's caps or the pause, but each key only once.
-public fun owner_pay<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amount: u64, ctx: &mut TxContext) {
+/// An owner takes money out, each key only once (keys are shared with payments).
+public fun withdraw<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amount: u64, ctx: &mut TxContext) {
+    assert_current(vault);
     assert_owner(vault, ctx);
     assert!(amount > 0, EBadAmount);
     assert!(!table::contains(&vault.used_keys, key), EAlreadyPaid);
     assert!(balance::value(&vault.balance) >= amount, ELowBalance);
     table::add(&mut vault.used_keys, copy key, true);
-    send(vault, key, to, amount, BY_OWNER, b"", ctx);
+    let coin = coin::take(&mut vault.balance, amount, ctx);
+    transfer::public_transfer(coin, to);
+    event::emit(Withdrawn { vault: object::id(vault), key, to, amount, by: tx_context::sender(ctx) });
+}
+
+/// An owner's own payment (chat payments, invoices, naira cash-outs, and
+/// standing-order periods the agent may no longer pay): any address, not
+/// bound by the agent's caps or the pause, but each key only once.
+public fun owner_pay<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amount: u64, ctx: &mut TxContext) {
+    assert_current(vault);
+    assert_owner(vault, ctx);
+    assert!(amount > 0, EBadAmount);
+    assert!(!table::contains(&vault.used_keys, key), EAlreadyPaid);
+    assert!(balance::value(&vault.balance) >= amount, ELowBalance);
+    table::add(&mut vault.used_keys, copy key, true);
+    send(vault, key, to, amount, BY_OWNER, b"", 0, ctx);
+}
+
+/// Passes on any object sent to the vault's object id by mistake (a coin of
+/// another type, a wrong refund) to `to`, so it is never stuck.
+public fun recover<T, U: key + store>(vault: &mut Vault<T>, to_receive: Receiving<U>, to: address, ctx: &TxContext) {
+    assert_current(vault);
+    assert_owner(vault, ctx);
+    let object = transfer::public_receive(&mut vault.id, to_receive);
+    transfer::public_transfer(object, to);
+    event::emit(Recovered { vault: object::id(vault), to, by: tx_context::sender(ctx) });
+}
+
+/// After a package upgrade that raises VERSION, an owner moves the vault to
+/// it; older package versions then can't change the vault. Does nothing if
+/// the vault is already on this version or a newer one.
+public fun migrate<T>(vault: &mut Vault<T>, ctx: &TxContext) {
+    assert_owner(vault, ctx);
+    if (vault.version < VERSION) {
+        vault.version = VERSION;
+        changed(vault, b"version", ctx);
+    };
 }
 
 // --- the agent -----------------------------------------------------------------
@@ -256,12 +350,13 @@ public fun owner_pay<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amou
 public fun pay<T>(vault: &mut Vault<T>, clock: &Clock, key: vector<u8>, to: address, amount: u64, ctx: &mut TxContext) {
     agent_spend(vault, clock, key, amount, ctx);
     assert!(vec_set::contains(&vault.payees, &to), ENotPayee);
-    send(vault, key, to, amount, BY_AGENT_LIST, b"", ctx);
+    send(vault, key, to, amount, BY_AGENT_LIST, b"", 0, ctx);
 }
 
 /// Pays a person against their standing order, to whatever address the payout
 /// needs (a fresh Linq / NEAR Intents deposit address, or their Sui address):
-/// once per period, up to their amount, for this period or the next one.
+/// once per period, up to their amount, for this period or the next one only.
+/// The agent never pays an earlier period; an owner pays it with `owner_pay`.
 public fun pay_order<T>(
     vault: &mut Vault<T>,
     clock: &Clock,
@@ -278,20 +373,24 @@ public fun pay_order<T>(
     let tz = vault.tz_shifted_min;
     {
         let order = table::borrow_mut(&mut vault.orders, person);
+        assert!(order.max_amount > 0, ENoOrder); // removed
         assert!(amount <= order.max_amount, EOverOrder);
         let current = periods::period_of(order.kind, now, tz);
         assert!(period <= current + 1, EPeriodTooFar);
         assert!(!order.paid || period > order.last_period, EPeriodPaid);
+        assert!(period >= current, EPeriodPast);
         order.paid = true;
         order.last_period = period;
-        order.last_paid_ms = now;
+        order.paid_through_day = periods::last_day_of(order.kind, period);
     };
-    send(vault, key, to, amount, BY_AGENT_ORDER, person, ctx);
+    send(vault, key, to, amount, BY_AGENT_ORDER, person, period, ctx);
 }
 
 // --- reading -------------------------------------------------------------------
 
 public fun balance_value<T>(vault: &Vault<T>): u64 { balance::value(&vault.balance) }
+
+public fun version<T>(vault: &Vault<T>): u64 { vault.version }
 
 public fun is_owner<T>(vault: &Vault<T>, who: address): bool { vec_set::contains(&vault.owners, &who) }
 
@@ -307,16 +406,20 @@ public fun max_balance<T>(vault: &Vault<T>): u64 { vault.max_balance }
 
 public fun time_zone<T>(vault: &Vault<T>): u64 { vault.tz_shifted_min }
 
-/// What the agent has spent in the current 7-day window (0 once it has run out).
+/// What the agent has spent in the current fixed 7-day window (0 once it has ended).
 public fun spent_this_window<T>(vault: &Vault<T>, clock: &Clock): u64 {
     if (clock::timestamp_ms(clock) >= vault.window_start_ms + WEEK_MS) { 0 } else { vault.spent_in_window }
 }
 
 public fun key_used<T>(vault: &Vault<T>, key: vector<u8>): bool { table::contains(&vault.used_keys, key) }
 
-public fun has_order<T>(vault: &Vault<T>, person: vector<u8>): bool { table::contains(&vault.orders, person) }
+/// True while the person has a standing order (not one that was removed).
+public fun has_order<T>(vault: &Vault<T>, person: vector<u8>): bool {
+    table::contains(&vault.orders, person) && table::borrow(&vault.orders, person).max_amount > 0
+}
 
-/// (kind, max_amount, paid, last_period). Aborts if there is no order.
+/// (kind, max_amount, paid, last_period). A removed order shows max_amount 0.
+/// Aborts if the person never had an order.
 public fun order<T>(vault: &Vault<T>, person: vector<u8>): (u8, u64, bool, u64) {
     let o = table::borrow(&vault.orders, person);
     (o.kind, o.max_amount, o.paid, o.last_period)
@@ -328,16 +431,24 @@ fun limits_ok(per_payment_cap: u64, weekly_cap: u64): bool {
     per_payment_cap > 0 && per_payment_cap <= weekly_cap
 }
 
+/// This package only changes vaults of its own version.
+fun assert_current<T>(vault: &Vault<T>) {
+    assert!(vault.version == VERSION, EWrongVersion);
+}
+
 fun assert_owner<T>(vault: &Vault<T>, ctx: &TxContext) {
     assert!(vec_set::contains(&vault.owners, &tx_context::sender(ctx)), ENotOwner);
 }
 
-fun changed<T>(vault: &Vault<T>, ctx: &TxContext) {
-    event::emit(RulesChanged { vault: object::id(vault), by: tx_context::sender(ctx) });
+fun changed<T>(vault: &Vault<T>, what: vector<u8>, ctx: &TxContext) {
+    event::emit(RulesChanged { vault: object::id(vault), by: tx_context::sender(ctx), what });
 }
 
-/// Every agent payment: the agent, not paused, a new key, inside both caps and the balance.
+/// Every agent payment: this version, the agent, not paused, a new key, inside
+/// both caps and the balance. The first payment after the 7-day window ends
+/// starts a new window.
 fun agent_spend<T>(vault: &mut Vault<T>, clock: &Clock, key: vector<u8>, amount: u64, ctx: &TxContext) {
+    assert_current(vault);
     assert!(tx_context::sender(ctx) == vault.agent, ENotAgent);
     assert!(!vault.frozen, EFrozen);
     assert!(amount > 0, EBadAmount);
@@ -354,8 +465,20 @@ fun agent_spend<T>(vault: &mut Vault<T>, clock: &Clock, key: vector<u8>, amount:
     table::add(&mut vault.used_keys, copy key, true);
 }
 
-fun send<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amount: u64, by: u8, person: vector<u8>, ctx: &mut TxContext) {
+fun send<T>(
+    vault: &mut Vault<T>,
+    key: vector<u8>,
+    to: address,
+    amount: u64,
+    by: u8,
+    person: vector<u8>,
+    period: u64,
+    ctx: &mut TxContext,
+) {
     let coin = coin::take(&mut vault.balance, amount, ctx);
     transfer::public_transfer(coin, to);
-    event::emit(Paid { vault: object::id(vault), key, to, amount, by, person });
+    event::emit(Paid { vault: object::id(vault), key, to, amount, by, person, period, signer: tx_context::sender(ctx) });
 }
+
+#[test_only]
+public fun set_version_for_testing<T>(vault: &mut Vault<T>, version: u64) { vault.version = version; }

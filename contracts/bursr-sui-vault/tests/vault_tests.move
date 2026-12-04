@@ -133,7 +133,7 @@ fun the_agent_cant_withdraw() {
     let (mut s, clock) = start();
     ts::next_tx(&mut s, AGENT);
     let mut v = ts::take_shared<Vault<USDC>>(&s);
-    vault::withdraw(&mut v, AGENT, 10 * USD, ts::ctx(&mut s));
+    vault::withdraw(&mut v, b"out-1", AGENT, 10 * USD, ts::ctx(&mut s));
     ts::return_shared(v);
     finish(s, clock);
 }
@@ -162,7 +162,7 @@ fun an_owner_withdraws_and_pays_anyone_even_over_the_limits_and_while_paused() {
     assert!(received(&mut s, DEPOSIT_ADDR, OWNER) == 150 * USD, 0);
     {
         let mut v = ts::take_shared<Vault<USDC>>(&s);
-        vault::withdraw(&mut v, OWNER, 50 * USD, ts::ctx(&mut s));
+        vault::withdraw(&mut v, b"out-1", OWNER, 50 * USD, ts::ctx(&mut s));
         assert!(vault::balance_value(&v) == 200 * USD, 1);
         assert!(vault::key_used(&v, b"chat-1"), 2);
         ts::return_shared(v);
@@ -223,5 +223,304 @@ fun the_agent_cant_unpause() {
     vault::freeze_payments(&mut v, ts::ctx(&mut s)); // the agent may pause
     vault::unfreeze_payments(&mut v, ts::ctx(&mut s)); // but never unpause
     ts::return_shared(v);
+    finish(s, clock);
+}
+
+// --- hardening before the first publish ---------------------------------------
+
+fun this_week_of(clock: &Clock): u64 { periods::period_of(periods::week(), clock::timestamp_ms(clock), LAGOS) }
+
+/// Tunde gets up to $50 a week (or month) by standing order.
+fun owner_sets_order(s: &mut Scenario, kind: u8) {
+    ts::next_tx(s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(s);
+    vault::set_order(&mut v, b"tunde", kind, 50 * USD, ts::ctx(s));
+    ts::return_shared(v);
+}
+
+fun agent_pays_order(s: &mut Scenario, clock: &Clock, key: vector<u8>, period: u64) {
+    ts::next_tx(s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(s);
+    vault::pay_order(&mut v, clock, key, b"tunde", period, DEPOSIT_ADDR, 50 * USD, ts::ctx(s));
+    ts::return_shared(v);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodPast)]
+fun the_agent_cant_back_date_a_standing_order_to_an_old_week() {
+    // The reviewer's attack: periods 0, 1, 2 ... each paid in a row.
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"k0", 0);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodPast)]
+fun the_agent_cant_pay_last_week_even_if_it_was_never_paid() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"k0", this_week_of(&clock) - 1);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodPaid)]
+fun switching_to_monthly_and_back_cant_pay_next_week_twice() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    let next = this_week_of(&clock) + 1;
+    agent_pays_order(&mut s, &clock, b"a", next);
+    owner_sets_order(&mut s, periods::month());
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"b", next);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodPaid)]
+fun paying_december_ahead_then_switching_to_weekly_cant_pay_december_again() {
+    let (mut s, mut clock) = start();
+    owner_sets_order(&mut s, periods::month());
+    agent_pays_order(&mut s, &clock, b"dec-monthly", 24323); // December 2026, paid on 13 Nov
+    owner_sets_order(&mut s, periods::week());
+    clock::set_for_testing(&mut clock, FRI_13_NOV_2026 + 24 * DAY); // Mon 7 Dec 2026
+    agent_pays_order(&mut s, &clock, b"dec-week", this_week_of(&clock));
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EPeriodPaid)]
+fun removing_and_re_adding_an_order_cant_pay_a_period_twice() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"a", this_week_of(&clock));
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::remove_order(&mut v, b"tunde", ts::ctx(&mut s));
+        assert!(!vault::has_order(&v, b"tunde"), 0);
+        ts::return_shared(v);
+    };
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"b", this_week_of(&clock));
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENoOrder)]
+fun a_removed_order_pays_nothing() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::remove_order(&mut v, b"tunde", ts::ctx(&mut s));
+        ts::return_shared(v);
+    };
+    agent_pays_order(&mut s, &clock, b"a", this_week_of(&clock));
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAgentIsOwner)]
+fun the_agent_cant_create_a_vault_it_owns() {
+    let mut s = ts::begin(AGENT);
+    vault::create<USDC>(AGENT, 100 * USD, 300 * USD, LAGOS, ts::ctx(&mut s));
+    ts::end(s);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAgentIsOwner)]
+fun an_owner_cant_be_made_the_agent() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::set_agent(&mut v, OWNER, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAgentIsOwner)]
+fun the_agent_cant_be_made_an_owner() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::add_owner(&mut v, AGENT, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAlreadyPaid)]
+fun a_withdrawal_key_works_once() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::withdraw(&mut v, b"out-1", OWNER, 10 * USD, ts::ctx(&mut s));
+    vault::withdraw(&mut v, b"out-1", OWNER, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EWrongVersion)]
+fun an_old_vault_refuses_changes_until_an_owner_migrates_it() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::set_version_for_testing(&mut v, 0);
+    vault::add_payee(&mut v, STRANGER, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EWrongVersion)]
+fun an_old_vault_stops_the_agent_too() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::set_version_for_testing(&mut v, 0);
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EWrongVersion)]
+fun a_vault_from_a_newer_package_refuses_this_one() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::set_version_for_testing(&mut v, 2);
+    vault::withdraw(&mut v, b"out-1", OWNER, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+fun an_owner_migrates_an_old_vault_and_it_works_again() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    assert!(vault::version(&v) == 1, 0);
+    vault::set_version_for_testing(&mut v, 0);
+    vault::migrate(&mut v, ts::ctx(&mut s));
+    assert!(vault::version(&v) == 1, 1);
+    vault::add_payee(&mut v, STRANGER, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotOwner)]
+fun the_agent_cant_migrate() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::migrate(&mut v, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+/// A coin of the wrong type, sent to the vault's object id by mistake.
+public struct WRONG has drop {}
+
+fun send_stray_coin(s: &mut Scenario): ID {
+    ts::next_tx(s, STRANGER);
+    let v = ts::take_shared<Vault<USDC>>(s);
+    let vault_id = object::id(&v);
+    ts::return_shared(v);
+    let stray = coin::mint_for_testing<WRONG>(7 * USD, ts::ctx(s));
+    transfer::public_transfer(stray, object::id_to_address(&vault_id));
+    vault_id
+}
+
+#[test]
+fun an_owner_recovers_a_stray_object_sent_to_the_vault() {
+    let (mut s, clock) = start();
+    let vault_id = send_stray_coin(&mut s);
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        let ticket = ts::most_recent_receiving_ticket<Coin<WRONG>>(&vault_id);
+        vault::recover(&mut v, ticket, BACKUP, ts::ctx(&mut s));
+        assert!(vault::balance_value(&v) == 400 * USD, 0);
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, OWNER);
+    let c = ts::take_from_address<Coin<WRONG>>(&s, BACKUP);
+    assert!(coin::value(&c) == 7 * USD, 1);
+    ts::return_to_address(BACKUP, c);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotOwner)]
+fun the_agent_cant_recover_stray_objects() {
+    let (mut s, clock) = start();
+    let vault_id = send_stray_coin(&mut s);
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    let ticket = ts::most_recent_receiving_ticket<Coin<WRONG>>(&vault_id);
+    vault::recover(&mut v, ticket, AGENT, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+fun a_switch_re_files_by_the_days_paid_for_and_the_next_period_still_pays() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::month());
+    agent_pays_order(&mut s, &clock, b"dec", 24323); // December 2026, paid ahead on 13 Nov
+    owner_sets_order(&mut s, periods::week());
+    ts::next_tx(&mut s, OWNER);
+    {
+        let v = ts::take_shared<Vault<USDC>>(&s);
+        let (_, _, paid, last) = vault::order(&v, b"tunde");
+        assert!(paid && last == 2974, 0); // the week holding 31 Dec 2026 (Mon 28 Dec - Sun 3 Jan)
+        ts::return_shared(v);
+    };
+    owner_sets_order(&mut s, periods::month());
+    ts::next_tx(&mut s, OWNER);
+    {
+        let v = ts::take_shared<Vault<USDC>>(&s);
+        let (_, _, _, last) = vault::order(&v, b"tunde");
+        assert!(last == 24323, 1); // back to December: what was paid didn't move
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
+
+#[test]
+fun a_re_added_order_pays_its_next_period() {
+    let (mut s, clock) = start();
+    owner_sets_order(&mut s, periods::week());
+    let wk = this_week_of(&clock);
+    agent_pays_order(&mut s, &clock, b"a", wk);
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::remove_order(&mut v, b"tunde", ts::ctx(&mut s));
+        let (_, max, paid, last) = vault::order(&v, b"tunde");
+        assert!(max == 0 && paid && last == wk, 0);
+        ts::return_shared(v);
+    };
+    owner_sets_order(&mut s, periods::week());
+    agent_pays_order(&mut s, &clock, b"b", wk + 1);
+    ts::next_tx(&mut s, OWNER);
+    {
+        let v = ts::take_shared<Vault<USDC>>(&s);
+        assert!(vault::has_order(&v, b"tunde"), 1);
+        assert!(vault::balance_value(&v) == 300 * USD, 2);
+        ts::return_shared(v);
+    };
     finish(s, clock);
 }
