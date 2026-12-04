@@ -1,5 +1,7 @@
 # Sui edition, Milestone 2: the Bursr wallet contract on Sui
 
+> **Changed during build (Task 7, 4 Dec 2026):** this plan was written before the owner's security-hardening decisions and still says "rolling 7-day cap" in a few places below (the built contract's window is **fixed**, not rolling — it restarts at the first agent payment after the last window ended, same as the Stellar vault). It also still describes the original standing-order rule in places (a minimum gap of 6 days weekly / 27 days monthly); the built contract uses **once per pay period** instead (current period or the next one only). See `docs/DECISIONS.md`, 4 Dec 2026 entry, and spec §3, for what's actually true. Task bodies below are left as written for history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Write a Sui Move package `contracts/bursr-sui-vault` and publish it to Sui testnet. It holds a business's money and enforces the owner's rules on chain:

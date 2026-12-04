@@ -60,6 +60,14 @@ npm run stellar:fee-e2e                             # testnet: Bursr's fee accou
 
 `npm run stellar:e2e` prints each step with a stellar.expert link. It ends with "All checks passed on Stellar testnet." `npm run stellar:fee-e2e` ends with "All fee-paid checks passed." (A throwaway key stands in for the passkey there, since a passkey needs a person at a device.)
 
+**Sui vault (testnet).** The Sui edition's Move contract, `contracts/bursr-sui-vault`, is a separate vault for the Sui-native build (see `contracts/bursr-sui-vault/README.md`):
+
+```
+npm run vault:sui:build     # Sui vault (Move)
+npm run vault:sui:test      # "Test result: OK. Total tests: 64; passed: 64; failed: 0"
+npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
+```
+
 On Stellar mainnet with `LINQ_MODE=live`, "Cash out to my bank" goes through Linq for real: Bursr checks the account name with Linq, Linq locks the rate, the vault pays Linq's one-time address once, and Linq pays the bank in naira. "Add money from naira" also goes through Linq on mainnet: the owner verifies their details once (name, email, phone, NIN; the NIN goes to Linq and is not stored), then gets a bank account to transfer naira into. The USDC lands in the Bursr wallet when Linq confirms the transfer. People with no wallet are paid in naira to their bank the same way, with the owner's one approval per payday.
 
 **How Bursr earns (Stellar edition).** Bursr's fee account pays every network fee and opens each new business's agent account (about 2.1 XLM per business), so owners never need XLM. Bursr earns it back on naira: 0.5% of each naira-in and cash-out, plus a one-time $0.50 setup fee taken with a business's first one (`BURSR_RAMP_FEE_BPS`, `BURSR_SETUP_FEE_CENTS`). Each fee is shown on its own line before the owner pays. On naira in the owner pays it on top and the vault gets exactly what they asked for; on a cash-out the vault pays it to Bursr's fee account in the same approval. Fees on a failed cash-out go back with the refund. Payments the agent makes carry no Bursr fee yet.

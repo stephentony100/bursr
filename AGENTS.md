@@ -48,6 +48,9 @@ npm run demo                # loads the sample restaurant and its invoices
 npm run vault:build         # only if the fallback vault is used
 npm run vault:test
 npm run vault:deploy:testnet
+npm run vault:sui:build     # Sui vault (Move)
+npm run vault:sui:test
+npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
 npm run bot                 # Telegram bot (P1)
 ```
 

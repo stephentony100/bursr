@@ -108,7 +108,7 @@ The chain-specific modules are replaced: the Stellar vault, the Stellar passkey 
 **The vault** (a new Move package, `contracts/bursr-sui-vault`) is one shared `Vault<USDC>` per business. It holds:
 - a `Balance<USDC>`
 - the owner addresses (passkey plus optional backup) and the agent address
-- the per-payment cap and the weekly cap, with a rolling 7-day window from `sui::clock::Clock`
+- the per-payment cap and the weekly cap, with a **fixed** (not rolling) 7-day window from `sui::clock::Clock`: it restarts at the first agent payment after the last window ended, the same as the Stellar vault
 - a freeze flag
 - the used payment keys
 - a strict list of Sui payee addresses
@@ -116,9 +116,11 @@ The chain-specific modules are replaced: the Stellar vault, the Stellar passkey 
 
 **Standing orders**, the fix for the Stellar problem:
 - When the owner adds a weekly or monthly person, or changes their amount or payday, they approve one transaction with their passkey.
-- That writes a standing order: payee id, maximum USDC per payment, and a minimum gap. The gap is 6 days for weekly people and 27 days for monthly people.
-- The agent may then pay that person up to that amount, at most once per gap, to the address the payout needs: a Linq one-time address, a NEAR Intents deposit address, or a Sui address.
+- That writes a standing order: payee id and maximum USDC per payment. There is no minimum-gap field; the limit is **once per pay period** (a Monday–Sunday week or a calendar month, in the business's time zone), worked out on chain.
+- The agent may then pay that person up to that amount, once for the current period or once for the next one only (never further ahead, and never an earlier period — an owner pays those with `owner_pay`), to the address the payout needs: a Linq one-time address, a NEAR Intents deposit address, or a Sui address.
 - This is always also inside the weekly cap and the per-payment cap, and never while frozen.
+
+The contract package is upgradable on Sui testnet (its `UpgradeCap` is kept); the `UpgradeCap` is destroyed before any mainnet publish, so the mainnet package becomes permanently immutable.
 
 **What the vault cannot check, and the safeguards:**
 - The vault cannot prove that a fresh deposit address leads to the right person.
