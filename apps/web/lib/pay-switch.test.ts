@@ -13,7 +13,9 @@ describe("switching someone between weekly and monthly pay", () => {
     const paid = old(["2026-11-06", null]);
     const dates = paySwitchDates(week, month, RULES, "2026-10-01", "2026-11-09", paid);
     expect(dates).toEqual({ last: "2026-11-06", next: "2026-12-31" });
-    expect(paySwitchMessage("Tunde", week, month, dates!)).toBe("Tunde's last weekly pay was Fri 6 Nov; Tunde's first monthly pay will be Thu 31 Dec.");
+    expect(paySwitchMessage("Tunde", week, month, dates!)).toBe(
+      "Tunde's last weekly pay was Fri 6 Nov; Tunde's first monthly pay will be Thu 31 Dec. If you owe Tunde for the time in between, pay it from the chat.",
+    );
   });
 
   it("weekly paid four times in November, switched on Wed 2 Dec", () => {
@@ -32,6 +34,11 @@ describe("switching someone between weekly and monthly pay", () => {
     const dates = paySwitchDates(week, month, RULES, "2026-11-09", "2026-11-09", undefined);
     expect(dates?.last).toBeNull();
     expect(paySwitchMessage("Bisi", week, month, dates!)).toBe("Bisi's first monthly pay will be Mon 30 Nov.");
+  });
+
+  it("no next date within the lookahead: the message only has the last pay, with no advice line", () => {
+    const dates = { last: "2026-11-06", next: null };
+    expect(paySwitchMessage("Tunde", week, month, dates)).toBe("Tunde's last weekly pay was Fri 6 Nov.");
   });
 
   it("a payday change within the same kind isn't a switch: no dates, no message", () => {

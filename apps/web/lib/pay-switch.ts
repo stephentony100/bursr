@@ -59,12 +59,15 @@ const dayWords = (d: Day) => new Date(`${d}T12:00:00Z`).toLocaleDateString("en-G
  * Plain English for the owner: "<name>'s last weekly pay was <date>;
  * <name>'s first monthly pay will be <date>." Either half is left out when
  * its date is missing (never paid before; no next date within the
- * lookahead). null when there's nothing to say at all.
+ * lookahead). When both halves are present, adds a reminder to settle any
+ * gap or overlap from the chat (the agent can't tell whether pay is for time
+ * worked or time ahead). null when there's nothing to say at all.
  */
 export function paySwitchMessage(name: string, oldRecurring: Recurring, newRecurring: Recurring, dates: PaySwitchDates): string | null {
   const { last, next } = dates;
   if (!last && !next) return null;
   const lastPart = last ? `${name}'s last ${payWords(oldRecurring).toLowerCase()} was ${dayWords(last)}` : null;
   const nextPart = next ? `${name}'s first ${payWords(newRecurring).toLowerCase()} will be ${dayWords(next)}` : null;
-  return lastPart && nextPart ? `${lastPart}; ${nextPart}.` : `${lastPart ?? nextPart}.`;
+  if (lastPart && nextPart) return `${lastPart}; ${nextPart}. If you owe ${name} for the time in between, pay it from the chat.`;
+  return `${lastPart ?? nextPart}.`;
 }
