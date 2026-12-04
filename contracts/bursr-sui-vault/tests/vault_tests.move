@@ -524,3 +524,151 @@ fun a_re_added_order_pays_its_next_period() {
     };
     finish(s, clock);
 }
+
+// --- Task 3: agent payments to approved people --------------------------------
+
+#[test]
+fun the_agent_pays_someone_on_the_list() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::pay(&mut v, &clock, b"pay-1", TUNDE, 50 * USD, ts::ctx(&mut s));
+        assert!(vault::balance_value(&v) == 350 * USD, 0);
+        assert!(vault::spent_this_window(&v, &clock) == 50 * USD, 1);
+        assert!(vault::key_used(&v, b"pay-1"), 2);
+        ts::return_shared(v);
+    };
+    assert!(received(&mut s, TUNDE, AGENT) == 50 * USD, 3);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAlreadyPaid)]
+fun a_payment_key_is_never_paid_twice() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotAgent)]
+fun only_the_agent_can_use_pay() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, STRANGER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotPayee)]
+fun the_agent_cant_pay_someone_not_on_the_list() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"pay-1", DEPOSIT_ADDR, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EOverPaymentCap)]
+fun the_agent_cant_go_over_the_largest_payment() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 100 * USD + 1, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EOverWeeklyCap)]
+fun the_agent_cant_go_over_the_weekly_limit() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"a", TUNDE, 100 * USD, ts::ctx(&mut s));
+    vault::pay(&mut v, &clock, b"b", TUNDE, 100 * USD, ts::ctx(&mut s));
+    vault::pay(&mut v, &clock, b"c", TUNDE, 100 * USD, ts::ctx(&mut s));
+    vault::pay(&mut v, &clock, b"d", TUNDE, 1, ts::ctx(&mut s)); // $300 used
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+fun the_weekly_limit_comes_back_after_seven_days() {
+    let (mut s, mut clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::pay(&mut v, &clock, b"a", TUNDE, 100 * USD, ts::ctx(&mut s));
+        vault::pay(&mut v, &clock, b"b", TUNDE, 100 * USD, ts::ctx(&mut s));
+        vault::pay(&mut v, &clock, b"c", TUNDE, 100 * USD, ts::ctx(&mut s));
+        clock::increment_for_testing(&mut clock, 7 * DAY);
+        assert!(vault::spent_this_window(&v, &clock) == 0, 0);
+        vault::pay(&mut v, &clock, b"d", TUNDE, 50 * USD, ts::ctx(&mut s));
+        assert!(vault::spent_this_window(&v, &clock) == 50 * USD, 1);
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EFrozen)]
+fun a_paused_vault_stops_the_agent() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::freeze_payments(&mut v, ts::ctx(&mut s));
+    vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+fun an_owner_turns_payments_back_on() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, AGENT);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::freeze_payments(&mut v, ts::ctx(&mut s));
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::unfreeze_payments(&mut v, ts::ctx(&mut s));
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, AGENT);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::pay(&mut v, &clock, b"pay-1", TUNDE, 10 * USD, ts::ctx(&mut s));
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EAlreadyPaid)]
+fun the_agent_cant_reuse_an_owner_payment_key() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::owner_pay(&mut v, b"k", DEPOSIT_ADDR, 10 * USD, ts::ctx(&mut s));
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, AGENT);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::pay(&mut v, &clock, b"k", TUNDE, 10 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
