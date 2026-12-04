@@ -123,8 +123,8 @@ public struct Paid has copy, drop {
 /// owner_removed, payee_added, payee_removed, order, order_removed or version.
 public struct RulesChanged has copy, drop { vault: ID, by: address, what: vector<u8> }
 public struct FrozenChanged has copy, drop { vault: ID, frozen: bool, by: address }
-/// An object sent to the vault by mistake was passed on to `to`.
-public struct Recovered has copy, drop { vault: ID, to: address, by: address }
+/// `object`, sent to the vault by mistake, was passed on to `to`.
+public struct Recovered has copy, drop { vault: ID, object: ID, to: address, by: address }
 
 // --- setting up and money in -------------------------------------------------
 
@@ -328,9 +328,10 @@ public fun owner_pay<T>(vault: &mut Vault<T>, key: vector<u8>, to: address, amou
 public fun recover<T, U: key + store>(vault: &mut Vault<T>, to_receive: Receiving<U>, to: address, ctx: &TxContext) {
     assert_current(vault);
     assert_owner(vault, ctx);
-    let object = transfer::public_receive(&mut vault.id, to_receive);
-    transfer::public_transfer(object, to);
-    event::emit(Recovered { vault: object::id(vault), to, by: tx_context::sender(ctx) });
+    let obj = transfer::public_receive(&mut vault.id, to_receive);
+    let object = object::id(&obj);
+    transfer::public_transfer(obj, to);
+    event::emit(Recovered { vault: object::id(vault), object, to, by: tx_context::sender(ctx) });
 }
 
 /// After a package upgrade that raises VERSION, an owner moves the vault to
