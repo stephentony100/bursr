@@ -124,6 +124,22 @@ describe("chat with the agent", () => {
     expect(await t.db.planItem.findMany({ where: { dueKey: `${p.id}@${friday}` } })).toHaveLength(1);
   });
 
+  it("pay early checks the week again when confirmed: a payday change in between that paid that week refuses it", async () => {
+    const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
+    await t.db.payee.update({ where: { id: p.id }, data: { trustedAt: new Date() } });
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p.name, amount_usd: "5" }, `Pay ${p.name} $5`, new Date("2026-11-11T10:00:00Z"));
+    expect(cards[0].alt?.confirm).toBe("Pay early"); // for Fri 13 Nov
+    // Before the owner confirms, the weekly payday moves to Thursday and the agent pays Thu 12 Nov, in the same week.
+    const business = await t.db.business.findFirstOrThrow();
+    await t.db.business.update({ where: { id: business.id }, data: { rules: JSON.stringify({ ...JSON.parse(business.rules), paydayWeekday: 4 }) } });
+    const plan = await t.db.plan.create({ data: { status: "approved", approvedAt: new Date(), approvedBy: "agent", capLeftUsd: "0" } });
+    await t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: p.id, payeeName: p.name, forWhat: "Weekly pay", amountUsd: "1000000", payout: p.payout, placement: "in", payStatus: "delivered", dueKey: `${p.id}@2026-11-12`, dueOn: "2026-11-12", payPeriod: "2026-11-09" },
+    });
+    await expect(confirmCard(t.db, owner, cards[0].alt!.token, fakeQuote)).rejects.toThrow(`${p.name}'s pay for that week is already paid or on its way.`);
+    expect(await t.db.planItem.count({ where: { dueKey: `${p.id}@2026-11-13` } })).toBe(0);
+  });
+
   it("pay early is offered only for a payday the agent would pay: not one in a week already paid", async () => {
     const p = await t.db.payee.findFirstOrThrow({ where: { removedAt: null, recurring: { contains: "week" } } });
     // Paid Monday 16 Nov (the payday was Monday); the business is back on Friday, so Friday 20th's week is paid.

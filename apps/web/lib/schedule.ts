@@ -125,15 +125,21 @@ export function payPeriodOf(r: Recurring, rules: PaydayRules, d: Day): string {
  * True when the agent may pay `d` to someone whose handled regular pays are
  * `paid`: after the latest of them up to `today` (never a catch-up on or before
  * it; a pay early for a later date doesn't count here), and in a pay period none
- * of them is in (each one's saved period, or for older payments the period its
- * date has under the current rule). Each person is paid once per week or month,
+ * of them is in (each one's saved period; for older payments, or one saved as a
+ * week for someone now paid monthly or the reverse, the period its date has
+ * under the current rule). Each person is paid once per week or month,
  * so changing a payday neither pays a period twice nor skips one.
  */
 export function mayPayOn(r: Recurring, rules: PaydayRules, paid: readonly PaidPay[] | undefined, d: Day, today: Day): boolean {
   if (!paid?.length) return true;
   if (paid.some((p) => p.on >= d && p.on <= today)) return false;
   const period = payPeriodOf(r, rules, d);
-  return !paid.some((p) => (p.period ?? payPeriodOf(r, rules, p.on)) === period);
+  return !paid.some((p) => (p.period && isPeriodOfKind(p.period, r) ? p.period : payPeriodOf(r, rules, p.on)) === period);
+}
+
+/** True when a saved pay period is of the person's current kind: a week ("YYYY-MM-DD", its Monday) or a month ("YYYY-MM"). */
+function isPeriodOfKind(period: string, r: Recurring): boolean {
+  return period.length === (r.every === "week" ? 10 : 7);
 }
 
 /** What a regular payment is for, as the feed and the chat say it. */

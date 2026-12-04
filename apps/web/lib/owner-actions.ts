@@ -11,8 +11,8 @@ import { formatUsd } from "./money";
 import { buildPolicy } from "./policy";
 import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
-import { dueKeyTaken } from "./plans";
-import { payPeriodOf } from "./schedule";
+import { dueKeyTaken, handledDueKeys } from "./plans";
+import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 
 // Everything that changes the owner's rules or payees. Each function needs an
@@ -438,6 +438,13 @@ export async function requestOneOffPayment(
   // Pay early is that payday's pay: save the week or month it is for, under the payday rule of this moment.
   const rules = input.early && payee.recurring ? (await getBusiness(db))?.rules : undefined;
   const payPeriod = input.early && payee.recurring && rules ? payPeriodOf(payee.recurring, rules, input.early.dueOn) : null;
+  if (input.early && payee.recurring && rules) {
+    // Checked again now, as the plan does: the payday may have changed since the card was made, and that week or month been paid.
+    const paid = paidDatesByPayee(await handledDueKeys(db)).get(payee.id);
+    if (!mayPayOn(payee.recurring, rules, paid, input.early.dueOn, localDay(now, rules.timeZone))) {
+      throw new Error(`${payee.name}'s pay for that ${payee.recurring.every === "week" ? "week" : "month"} is already paid or on its way.`);
+    }
+  }
   const plan = await db.plan.create({
     data: {
       status: "approved",

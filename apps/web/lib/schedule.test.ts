@@ -84,6 +84,10 @@ describe("payment schedules", () => {
     const month = { amountUsd, every: "month" as const };
     expect(mayPayOn(month, RULES, [{ on: "2026-07-31", period: "2026-08" }], "2026-08-31", "2026-08-31")).toBe(false); // August is paid
     expect(mayPayOn(month, RULES, [{ on: "2026-07-31", period: null }], "2026-08-31", "2026-08-31")).toBe(true); // an old row: its period from today's rule
+    // A saved week for someone now paid monthly (or a saved month for someone now weekly): its period from today's rule.
+    expect(mayPayOn(month, RULES, [{ on: "2026-11-27", period: "2026-11-23" }], "2026-11-30", "2026-12-02")).toBe(false);
+    const week = { amountUsd, every: "week" as const };
+    expect(mayPayOn(week, RULES, [{ on: "2026-11-30", period: "2026-11" }], "2026-12-04", "2026-12-04")).toBe(false);
   });
 
   it("a pay early for a later date doesn't block catching up an earlier one; its week still counts", () => {

@@ -205,10 +205,11 @@ describe("weekly plan", () => {
   });
 
   // The agent's run every day from `from` to `to` (due today only), saving what it pays as lib/plans.ts does: dueKey → pay period.
-  function payDaily(from: string, to: string, rulesOn: (day: string) => Rules, payees: Payee[], handledKeys = new Map<string, string | null>()) {
+  function payDaily(from: string, to: string, rulesOn: (day: string) => Rules, payees: Payee[] | ((day: string) => Payee[]), handledKeys = new Map<string, string | null>()) {
     const paid: string[] = [];
     for (let d = from; d <= to; d = addDays(d, 1)) {
-      for (const it of buildPlan(input({ payees, rules: rulesOn(d), handledKeys, now: new Date(`${d}T10:00:00Z`), dueBy: d })).items) {
+      const people = typeof payees === "function" ? payees(d) : payees;
+      for (const it of buildPlan(input({ payees: people, rules: rulesOn(d), handledKeys, now: new Date(`${d}T10:00:00Z`), dueBy: d })).items) {
         if (it.placement !== "in" || !it.dueKey) continue;
         handledKeys.set(it.dueKey, it.payPeriod ?? null);
         paid.push(it.dueOn!);
@@ -224,6 +225,21 @@ describe("weekly plan", () => {
     const { paid, handledKeys } = payDaily("2026-07-01", "2026-09-30", (d) => rules({ monthlyPayday: d < "2026-08-05" ? 1 : 0 }), [amaka]);
     expect(paid).toEqual(["2026-07-01", "2026-07-31", "2026-09-30"]);
     expect(handledKeys.get("cashier@2026-07-31")).toBe("2026-08");
+  });
+
+  it("switched from weekly to monthly pay: the month already paid week by week isn't paid again", () => {
+    // Weekly on Fridays: paid 6, 13, 20 and 27 Nov. On Wed 2 Dec they move to monthly pay (the last working day).
+    const monthly = { ...chef, recurring: { amountUsd: chef.recurring!.amountUsd, every: "month" as const } };
+    const { paid } = payDaily("2026-11-06", "2026-12-31", () => rules(), (d) => [d < "2026-12-02" ? chef : monthly]);
+    expect(paid).toEqual(["2026-11-06", "2026-11-13", "2026-11-20", "2026-11-27", "2026-12-31"]); // no Mon 30 Nov
+  });
+
+  it("switched from monthly to weekly pay: the week of the monthly pay counts as paid", () => {
+    // Monthly: paid Mon 30 Nov for November. On Wed 2 Dec they move to weekly pay on Fridays. Mon 30 Nov falls in the
+    // week of Mon 30 Nov, so Fri 4 Dec isn't paid; the first weekly pay is Fri 11 Dec.
+    const weekly = { ...cashier, recurring: { amountUsd: cashier.recurring!.amountUsd, every: "week" as const } };
+    const { paid } = payDaily("2026-11-30", "2026-12-31", () => rules(), (d) => [d < "2026-12-02" ? cashier : weekly]);
+    expect(paid).toEqual(["2026-11-30", "2026-12-11", "2026-12-18", "2026-12-25"]);
   });
 
   it("known limit: a payday change that puts a month's pay date on the day already paid for the month before leaves that month to the owner", () => {
