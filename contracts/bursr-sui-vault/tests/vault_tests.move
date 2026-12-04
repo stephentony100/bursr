@@ -878,3 +878,29 @@ fun changing_the_amount_keeps_what_was_paid() {
     };
     finish(s, clock);
 }
+
+// --- Task 5: refunds sent to the vault ------------------------------------------
+
+#[test]
+fun a_refund_sent_to_the_vault_comes_back_into_its_balance() {
+    let (mut s, clock) = start();
+    ts::next_tx(&mut s, OWNER);
+    let vault_id = {
+        let v = ts::take_shared<Vault<USDC>>(&s);
+        let id = object::id(&v);
+        ts::return_shared(v);
+        id
+    };
+    // A provider refunds $25 to the vault's object id.
+    let refund = coin::mint_for_testing<USDC>(25 * USD, ts::ctx(&mut s));
+    transfer::public_transfer(refund, object::id_to_address(&vault_id));
+    ts::next_tx(&mut s, AGENT);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        let ticket = ts::most_recent_receiving_ticket<Coin<USDC>>(&vault_id);
+        vault::receive_refund(&mut v, ticket);
+        assert!(vault::balance_value(&v) == 425 * USD, 0); // over max_balance is fine: refunds always come back
+        ts::return_shared(v);
+    };
+    finish(s, clock);
+}
