@@ -7,6 +7,7 @@ import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "./money";
 import { ownerHome } from "./home";
 import { buildPolicy, destinationFor, homeDestination } from "./policy";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
+import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
 
 // Live mode: what the owner changed in Bursr that their wallet hasn't signed
 // into the agent's wallet yet, in plain words. Removals and lower limits are
@@ -30,18 +31,30 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
   const home = await ownerHome(business.rules, business.ownerAccountId);
   const want = buildPolicy(business.rules, payees, home);
   const have = record.policy;
-  if (isDeepStrictEqual(want, have)) return null;
-
-  const lines: string[] = [];
-  let onlyTighter = true;
-  // People: who's new on the list, who's gone.
   const removed = await db.payee.findMany({ where: { removedAt: { not: null } } });
+  const all = [...payees, ...removed.map((r) => ({ id: r.id, name: r.name, payout: PayoutSchema.parse(JSON.parse(r.payout)) }))];
   const nameFor = (d: Dest) => {
-    const all = [...payees, ...removed.map((r) => ({ name: r.name, payout: PayoutSchema.parse(JSON.parse(r.payout)) }))];
     const named = all.find((p) => p.payout.token.chain === d.chain && normaliseAddress(p.payout.address) === normaliseAddress(d.address))?.name;
     if (named) return named;
     return short(d.address);
   };
+  // Sui edition: standing orders and the time zone live in the vault too, beside the policy.
+  const sui = isSuiBackend(record.backend)
+    ? suiStateChanges(
+        { policy: want, state: suiStateFor(business.rules, payees) },
+        { policy: have, state: await signedSuiState(db) },
+        await maybeSignedSuiState(db),
+        {
+          person: (id) => all.find((p) => p.id === id)?.name ?? "someone you removed",
+          address: (a) => all.find((p) => p.payout.token.chain === "sui" && normaliseAddress(p.payout.address) === a)?.name ?? short(a),
+        },
+      )
+    : null;
+  if (isDeepStrictEqual(want, have) && !sui?.lines.length) return null;
+
+  const lines: string[] = [];
+  let onlyTighter = true;
+  // People: who's new on the list, who's gone.
   const wantDest = new Map((want.destinations.list as Dest[]).map((d) => [keyOf(d), d]));
   const haveDest = new Map(((have.destinations?.list ?? []) as Dest[]).map((d) => [keyOf(d), d]));
   for (const [k, d] of wantDest) {
@@ -79,6 +92,10 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
     if (list(want.assets).some((a) => !list(have.assets).includes(a))) onlyTighter = false;
   }
   if (want.frozen !== have.frozen) lines.push(want.frozen ? "Pause all payments" : "Turn payments back on");
+  if (sui) {
+    lines.push(...sui.lines);
+    if (!sui.onlyTighter) onlyTighter = false;
+  }
   if (lines.length === 0) lines.push("Other settings");
   return { lines, onlyTighter };
 }

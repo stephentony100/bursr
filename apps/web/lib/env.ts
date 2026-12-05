@@ -126,6 +126,8 @@ const EnvSchema = z.object({
   // Bursr's sponsor account (a `suiprivkey…` string): pays every network fee for owner and agent
   // transactions on Sui, sponsoring them (it never sends an owner call). Required for live Sui.
   SUI_SPONSOR_SECRET: optional,
+  // The most network fee Bursr pays for one sponsored transaction, in MIST. Empty means 0.5 SUI (500000000).
+  SUI_MAX_SPONSORED_GAS: optional,
 });
 
 export type Env = z.infer<typeof EnvSchema>;

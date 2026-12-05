@@ -15,6 +15,7 @@ import { dueKeyTaken, handledDueKeys } from "./plans";
 import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
+import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
 
 // Everything that changes the owner's rules or payees. Each function needs an
 // OwnerSession (lib/owner.ts), and the session must belong to the business's
@@ -50,11 +51,16 @@ export async function desiredPolicy(db: PrismaClient): Promise<Policy | null> {
   return buildPolicy(business.rules, await listPayees(db), await ownerHome(business.rules, business.ownerAccountId));
 }
 
-/** Live mode: true when rules or payees changed since the owner last signed. */
+/** Live mode: true when rules or payees changed since the owner last signed (Sui: standing orders and the time zone too). */
 export async function policyNeedsSigning(db: PrismaClient): Promise<boolean> {
   const [want, have] = await Promise.all([desiredPolicy(db), getAccountRecord(db)]);
   if (!want || !have) return false;
-  return !isDeepStrictEqual(want, have.policy);
+  if (!isDeepStrictEqual(want, have.policy)) return true;
+  if (!isSuiBackend(have.backend)) return false;
+  const business = (await getBusiness(db))!;
+  const names = { person: (id: string) => id, address: (a: string) => a };
+  const state = suiStateFor(business.rules, await listPayees(db));
+  return suiStateChanges({ policy: want, state }, { policy: have.policy, state: await signedSuiState(db) }, await maybeSignedSuiState(db), names).lines.length > 0;
 }
 
 /**

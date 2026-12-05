@@ -2,9 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { Policy } from "@near-intents-agent-api/sdk";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction, TransactionDataBuilder, type TransactionArgument } from "@mysten/sui/transactions";
-import { normalizeStructTag, normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
+import { isValidSuiAddress, normalizeStructTag, normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
 import { verifyTransactionSignature } from "@mysten/sui/verify";
-import type { Payee } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { dataKey, openGrant, sealGrant } from "./grant-store";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
@@ -14,9 +13,35 @@ import { ownerAddress, ownerChain } from "./owner-id";
 import { passkeyConfig } from "./passkey";
 import { payeeDiff } from "./stellar-vault";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
-import { buildSponsored, checkOutcome, executeSigned, readVault, SuiOutcomeUnknown, SuiVaultRefusal, type SuiExecuted } from "./sui";
+import {
+  buildSponsored,
+  checkOutcome,
+  currentEpoch,
+  executeSigned,
+  readVault,
+  readVaultOrders,
+  SuiFeeTooHigh,
+  SuiOutcomeUnknown,
+  SuiVaultRefusal,
+  type SuiExecuted,
+  type SuiVaultState,
+} from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { suiPaymentKey, suiPersonKey, suiTzShifted, suiVaultLimits } from "./sui-vault";
+import {
+  addMaybeSigned,
+  clearMaybeSigned,
+  clearSuiSetup,
+  maybeSignedSuiState,
+  pendingSetup,
+  saveSignedSuiState,
+  savePendingSetup,
+  signedSuiState,
+  SUI_PENDING_BACKEND,
+  suiPayees,
+  suiStateFor,
+  type SuiChainState,
+} from "./sui-state";
+import { suiPaymentKey, suiPersonKey, suiVaultLimits } from "./sui-vault";
 import { trustSignedPayees } from "./trust";
 
 // Owner actions in the Sui edition, the same steps as lib/stellar-owner.ts:
@@ -31,7 +56,10 @@ import { trustSignedPayees } from "./trust";
 //   be the sender.
 // - The browser gets only the bytes to sign, the passkey's public key and its
 //   name. It sends back only { correlationId, signature }: the bytes and the
-//   sponsor's signature stay here.
+//   sponsor's signature stay here. Each approval is sent at most once.
+// - Rule changes are worked out against the vault as it is on the network
+//   (readVault, readVaultOrders), not Bursr's own record, so a change the
+//   network never confirmed can't leave a payee or an order behind.
 // - The agent's new key waits in memory (at most 4 minutes) until the vault
 //   exists, then it is sealed into the database with BURSAR_DATA_KEY
 //   (lib/grant-store.ts). It is never returned, logged or put in an audit event.
@@ -40,7 +68,8 @@ import { trustSignedPayees } from "./trust";
 //   known yet. Setup in that state is saved as a pending wallet whose agent
 //   key is already sealed (bound to the transaction's digest), so it survives
 //   a restart and is finished by the next owner action once the network
-//   confirms; a second wallet can't be started meanwhile.
+//   confirms. If the setup's last valid epoch has passed without it landing,
+//   it is cleared and setup can start again.
 
 export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw";
 
@@ -61,17 +90,7 @@ export interface PreparedSuiTx {
 }
 
 export type SuiSubmitResult = { state: "done"; digest: string; vaultId?: string } | { state: "unknown"; digest: string };
-
-/** What the vault holds that a Policy doesn't: standing orders by Bursr payee id, and the time zone. */
-export interface SuiChainState {
-  tzShifted: number;
-  orders: Record<string, { kind: 0 | 1; max: string }>;
-}
-
-/** The AgentAccount backend of a setup the network hasn't confirmed yet; agentId holds its digest. */
-export const SUI_PENDING_BACKEND = "sui-pending";
-/** Setting key: the standing orders and time zone last signed into the vault (per business: lib/tenant.ts). */
-const SIGNED_STATE_KEY = "sui_signed";
+export { SUI_PENDING_BACKEND, signedSuiState, type SuiChainState };
 
 const APPROVAL_MS = 4 * 60 * 1000;
 /** How long a sent-but-unconfirmed approval can still be checked by submitting it again. */
@@ -86,6 +105,10 @@ const WORDS: Record<SuiOwnerKind, string> = {
 };
 
 const FEE_WORDS = "Bursr pays the network fee.";
+const TIMED_OUT = "This confirmation ran out of time. Please press the button again.";
+const UNRECORDED = "It went through, but we couldn't record it. Refresh to see it.";
+const TOO_MANY_PEOPLE = "That's a lot of people for one approval. Set up with fewer, then add the rest.";
+const TOO_MANY_CHANGES = "That's a lot of changes for one approval. Make some now and the rest after.";
 
 interface Pending {
   kind: SuiOwnerKind;
@@ -96,18 +119,28 @@ interface Pending {
   expiresAt: number;
   policy?: Policy;
   state?: SuiChainState;
+  /** rules_update: what the change may add on the network, remembered if its outcome is unknown. */
+  adds?: { payees: string[]; orders: string[] };
   agentSecret?: string;
   amount?: bigint;
   /** Sent, but the network couldn't confirm: a second submit checks instead of sending again. */
   sent?: boolean;
+  /** Claimed by a submit that hasn't finished: no other submit may use it. */
   inFlight?: boolean;
 }
 
 // Prepared approvals, by correlation id, for the few minutes they are valid.
 const pending = new Map<string, Pending>();
+// Owners with a setup being prepared right now (one at a time per owner, in this process).
+const preparingSetup = new Set<string>();
 
-function forgetExpired(now: number) {
-  for (const [id, e] of pending) if (e.expiresAt < now) pending.delete(id);
+let sweeper: ReturnType<typeof setInterval> | null = null;
+function forgetExpired(now = Date.now()) {
+  for (const [id, e] of pending) if (e.expiresAt < now && !e.inFlight) pending.delete(id);
+  if (!sweeper) {
+    sweeper = setInterval(() => forgetExpired(), 60_000);
+    sweeper.unref?.();
+  }
 }
 
 async function assertSuiOwner(db: PrismaClient, owner: OwnerSession) {
@@ -120,47 +153,18 @@ async function assertSuiOwner(db: PrismaClient, owner: OwnerSession) {
 
 // --- what the vault should hold --------------------------------------------------
 
-/** The Sui addresses on a policy's list (people paid on Sui, Bursr's fee, the owner's own wallet). */
-function suiPayees(policy: Policy): string[] {
-  const list = (policy.destinations?.list ?? []) as { chain?: string; address: string }[];
-  return [...new Set(list.filter((d) => "chain" in d && d.chain === "sui").map((d) => normalizeSuiAddress(d.address)))];
-}
-
-/**
- * The standing orders the owner's people call for: everyone with weekly or
- * monthly pay, on any payout (the agent pays an order to whatever address the
- * payout needs). The cap is their pay in USDC units. People paid in naira have
- * no separate dollar ceiling in Bursr, so theirs is their dollar pay too.
- */
-function ordersFor(payees: Payee[]): SuiChainState["orders"] {
-  const usdc = suiUsdcToken();
-  const orders: SuiChainState["orders"] = {};
-  for (const p of payees) {
-    if (!p.recurring || p.oneTime) continue;
-    const max = rescale(BigInt(p.recurring.amountUsd), USD_DECIMALS, usdc.decimals);
-    if (max <= 0n) continue;
-    orders[p.id] = { kind: p.recurring.every === "week" ? 0 : 1, max: max.toString() };
-  }
-  return orders;
-}
-
-/** The vault state the owner's rules and people call for now. */
+/** The vault state the owner's rules and people call for now. Every Sui address on it must be a real Sui address. */
 export async function desiredSuiState(db: PrismaClient): Promise<{ policy: Policy; state: SuiChainState } | null> {
   const business = await getBusiness(db);
   const policy = await desiredPolicy(db);
   if (!business || !policy) return null;
-  return { policy, state: { tzShifted: suiTzShifted(business.rules.timeZone, new Date()), orders: ordersFor(await listPayees(db)) } };
-}
-
-/** The standing orders and time zone the owner last signed into the vault. */
-export async function signedSuiState(db: PrismaClient): Promise<SuiChainState | null> {
-  const row = await db.setting.findUnique({ where: { key: SIGNED_STATE_KEY } });
-  return row ? (JSON.parse(row.value) as SuiChainState) : null;
-}
-
-async function saveSignedState(db: PrismaClient, state: SuiChainState) {
-  const value = JSON.stringify(state);
-  await db.setting.upsert({ where: { key: SIGNED_STATE_KEY }, create: { key: SIGNED_STATE_KEY, value }, update: { value } });
+  const payees = await listPayees(db);
+  for (const d of (policy.destinations?.list ?? []) as { chain?: string; address: string }[]) {
+    if (d.chain !== "sui" || isValidSuiAddress(d.address)) continue;
+    const who = payees.find((p) => p.payout.token.chain === "sui" && p.payout.address === d.address)?.name;
+    throw new Error(`${who ? `${who}'s` : "A"} Sui address isn't valid. Fix it on the People page, then try again.`);
+  }
+  return { policy, state: suiStateFor(business.rules, payees) };
 }
 
 // --- building ------------------------------------------------------------------------
@@ -171,6 +175,8 @@ function vaultCall(tx: Transaction, fn: string, args: TransactionArgument[]) {
 }
 
 const person = (tx: Transaction, id: string) => tx.pure.vector("u8", Array.from(suiPersonKey(id)));
+const usdText = (v: bigint) => formatUsd(rescale(v, suiUsdcToken().decimals, USD_DECIMALS));
+const peopleWord = (n: number) => (n === 1 ? "1 person" : `${n} people`);
 
 function namesFor(rows: { id: string; name: string; payout: string }[]) {
   const byId = new Map(rows.map((r) => [r.id, r.name]));
@@ -178,7 +184,7 @@ function namesFor(rows: { id: string; name: string; payout: string }[]) {
   for (const r of rows) {
     try {
       const p = JSON.parse(r.payout) as { token?: { chain?: string }; address?: string };
-      if (p.token?.chain === "sui" && p.address) byAddress.set(normalizeSuiAddress(p.address), r.name);
+      if (p.token?.chain === "sui" && p.address && isValidSuiAddress(p.address)) byAddress.set(normalizeSuiAddress(p.address), r.name);
     } catch {
       /* not readable: shown by address */
     }
@@ -187,30 +193,32 @@ function namesFor(rows: { id: string; name: string; payout: string }[]) {
   return { person: (id: string) => byId.get(id) ?? "someone you removed", address: (a: string) => byAddress.get(a) ?? short(a) };
 }
 
-const peopleWord = (n: number) => (n === 1 ? "1 person" : `${n} people`);
-
-/** The calls that turn the signed vault (`have`) into the wanted one, and what they mean in plain words. */
+/**
+ * The calls that turn the vault as it is on the network into the wanted one,
+ * and what they mean in plain words. Orders are read for everyone Bursr ever
+ * knew (every payee row, removed ones too), plus anything signed or maybe
+ * signed, so no order is left behind.
+ */
 async function rulesUpdateCalls(
   db: PrismaClient,
   tx: Transaction,
   vault: TransactionArgument,
   want: { policy: Policy; state: SuiChainState },
-  have: { policy: Policy; state: SuiChainState | null },
+  chain: SuiVaultState,
   home: string,
-): Promise<string[]> {
+): Promise<{ lines: string[]; adds: { payees: string[]; orders: string[] } }> {
   const lines: string[] = [];
-  const names = namesFor(await db.payee.findMany({ select: { id: true, name: true, payout: true } }));
+  const rows = await db.payee.findMany({ select: { id: true, name: true, payout: true } });
+  const names = namesFor(rows);
 
   const lw = suiVaultLimits(want.policy);
-  const lh = suiVaultLimits(have.policy);
-  if (lw.perPaymentCap !== lh.perPaymentCap || lw.weeklyCap !== lh.weeklyCap) {
+  if (lw.perPaymentCap !== chain.perPaymentCap || lw.weeklyCap !== chain.weeklyCap) {
     vaultCall(tx, "set_limits", [vault, tx.pure.u64(lw.perPaymentCap), tx.pure.u64(lw.weeklyCap)]);
-    const usd = (v: bigint) => formatUsd(rescale(v, suiUsdcToken().decimals, USD_DECIMALS));
-    if (lw.weeklyCap !== lh.weeklyCap) lines.push(`Weekly limit ${usd(lh.weeklyCap)} → ${usd(lw.weeklyCap)}`);
-    if (lw.perPaymentCap !== lh.perPaymentCap) lines.push(`Largest single payment ${usd(lh.perPaymentCap)} → ${usd(lw.perPaymentCap)}`);
+    if (lw.weeklyCap !== chain.weeklyCap) lines.push(`Weekly limit ${usdText(chain.weeklyCap)} → ${usdText(lw.weeklyCap)}`);
+    if (lw.perPaymentCap !== chain.perPaymentCap) lines.push(`Largest single payment ${usdText(chain.perPaymentCap)} → ${usdText(lw.perPaymentCap)}`);
   }
 
-  const { add, remove } = payeeDiff(suiPayees(want.policy), suiPayees(have.policy));
+  const { add, remove } = payeeDiff(suiPayees(want.policy), chain.payees);
   for (const a of add) {
     vaultCall(tx, "add_payee", [vault, tx.pure.address(a)]);
     lines.push(a === home ? "Let you move money back to your own wallet" : `Add ${names.address(a)}`);
@@ -220,29 +228,45 @@ async function rulesUpdateCalls(
     lines.push(`Remove ${names.address(a)}`);
   }
 
-  const before = have.state?.orders ?? {};
+  if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
+  const signed = await signedSuiState(db);
+  const maybe = await maybeSignedSuiState(db);
+  const ids = [...new Set([...rows.map((r) => r.id), ...Object.keys(want.state.orders), ...Object.keys(signed?.orders ?? {}), ...maybe.orders])];
+  const live = await readVaultOrders(chain.ordersTable, ids);
+  const setOrders: string[] = [];
   for (const [id, o] of Object.entries(want.state.orders)) {
-    const old = before[id];
-    if (old && old.kind === o.kind && old.max === o.max) continue;
+    const old = live[id];
+    if (old && old.max > 0n && old.kind === o.kind && old.max === BigInt(o.max)) continue;
     vaultCall(tx, "set_order", [vault, person(tx, id), tx.pure.u8(o.kind), tx.pure.u64(BigInt(o.max))]);
-    const usd = formatUsd(rescale(BigInt(o.max), suiUsdcToken().decimals, USD_DECIMALS));
-    lines.push(`Pay ${names.person(id)} up to ${usd} ${o.kind === 0 ? "a week" : "a month"}`);
+    setOrders.push(id);
+    lines.push(`Pay ${names.person(id)} up to ${usdText(BigInt(o.max))} ${o.kind === 0 ? "a week" : "a month"}`);
   }
-  for (const id of Object.keys(before)) {
-    if (want.state.orders[id]) continue;
+  for (const [id, o] of Object.entries(live)) {
+    if (o.max === 0n || want.state.orders[id]) continue;
     vaultCall(tx, "remove_order", [vault, person(tx, id)]);
     lines.push(`Stop regular pay for ${names.person(id)}`);
   }
 
-  if (have.state?.tzShifted !== want.state.tzShifted) {
+  if (chain.tzShifted !== want.state.tzShifted) {
     vaultCall(tx, "set_time_zone", [vault, tx.pure.u64(want.state.tzShifted)]);
     lines.push("Use your business's time zone for paydays");
   }
-  if (want.policy.frozen !== have.policy.frozen) {
+  if (want.policy.frozen !== chain.frozen) {
     vaultCall(tx, want.policy.frozen ? "freeze_payments" : "unfreeze_payments", [vault]);
     lines.push(want.policy.frozen ? "Pause all payments" : "Turn payments back on");
   }
-  return lines;
+  return { lines, adds: { payees: add, orders: setOrders } };
+}
+
+/** Builds and sponsors; a fee over the ceiling becomes plain words for this kind of approval. */
+async function sponsor(tx: Transaction, sender: string, tooBig: string) {
+  try {
+    return await buildSponsored(tx, sender);
+  } catch (e) {
+    if (e instanceof SuiFeeTooHigh) throw new Error(tooBig);
+    if (e instanceof SuiVaultRefusal) throw new Error(e.message);
+    throw e;
+  }
 }
 
 // --- prepare --------------------------------------------------------------------------
@@ -255,10 +279,31 @@ export async function prepareSuiOwnerTx(
   opts: { amount?: bigint } = {},
 ): Promise<PreparedSuiTx> {
   const { address } = await assertSuiOwner(db, owner);
+  if (kind !== "vault_create") return prepareOwnerTx(db, owner, address, kind, opts);
+  // One setup at a time per owner: a second press while one is being prepared is refused.
+  if (preparingSetup.has(owner.accountId)) throw new Error("Your Bursr wallet is already being set up. Please wait a moment.");
+  preparingSetup.add(owner.accountId);
+  try {
+    for (const e of pending.values()) {
+      // A sent setup is covered by its pending wallet, which the prepare below settles first.
+      if (e.kind === "vault_create" && e.ownerId === owner.accountId && e.inFlight) {
+        throw new Error("Your Bursr wallet is already being set up. Please wait a moment.");
+      }
+    }
+    const prepared = await prepareOwnerTx(db, owner, address, kind, opts);
+    // Only the newest setup approval stays usable, so two can never both be sent.
+    for (const [id, e] of pending) if (e.kind === "vault_create" && e.ownerId === owner.accountId && id !== prepared.correlationId) pending.delete(id);
+    return prepared;
+  } finally {
+    preparingSetup.delete(owner.accountId);
+  }
+}
+
+async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint }): Promise<PreparedSuiTx> {
   const passkey = await db.suiPasskey.findUnique({ where: { address } });
   if (!passkey) throw new Error("Approving needs your passkey. Sign in with your passkey first.");
   const { rpId } = passkeyConfig();
-  forgetExpired(Date.now());
+  forgetExpired();
 
   // A setup the network hadn't confirmed: settle it before anything else.
   const settled = await settlePendingVault(db, owner);
@@ -269,6 +314,7 @@ export async function prepareSuiOwnerTx(
   const tx = new Transaction();
   const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
   let summary: string;
+  let tooBig = TOO_MANY_CHANGES;
 
   if (kind === "vault_create") {
     if (record) throw new Error("This business already has a Bursr wallet.");
@@ -288,11 +334,11 @@ export async function prepareSuiOwnerTx(
     for (const [id, o] of orders) vaultCall(tx, "set_order", [vault, person(tx, id), tx.pure.u8(o.kind), tx.pure.u64(BigInt(o.max))]);
     if (want.policy.frozen) vaultCall(tx, "freeze_payments", [vault]);
     vaultCall(tx, "share", [vault]);
-    const usd = (v: bigint) => formatUsd(rescale(v, suiUsdcToken().decimals, USD_DECIMALS));
     const people = payees.filter((a) => a !== address).length;
     summary =
-      `Create your Bursr wallet: largest single payment ${usd(limits.perPaymentCap)}, weekly limit ${usd(limits.weeklyCap)}, ` +
+      `Create your Bursr wallet: largest single payment ${usdText(limits.perPaymentCap)}, weekly limit ${usdText(limits.weeklyCap)}, ` +
       `${peopleWord(people)} paid on Sui, regular pay for ${peopleWord(orders.length)}. ${FEE_WORDS}`;
+    tooBig = TOO_MANY_PEOPLE;
     Object.assign(entry, { policy: want.policy, state: want.state, agentSecret: agent.getSecretKey() });
   } else {
     if (!record || record.backend !== "sui") throw new Error("Set up your Bursr wallet first.");
@@ -300,10 +346,10 @@ export async function prepareSuiOwnerTx(
     const vault = tx.object(vaultId);
     if (kind === "rules_update") {
       const want = (await desiredSuiState(db))!;
-      const lines = await rulesUpdateCalls(db, tx, vault, want, { policy: record.policy, state: await signedSuiState(db) }, address);
+      const { lines, adds } = await rulesUpdateCalls(db, tx, vault, want, await readVault(vaultId), address);
       if (lines.length === 0) throw new Error("Nothing to confirm.");
       summary = `${lines.join(". ")}. ${FEE_WORDS}`;
-      Object.assign(entry, { policy: want.policy, state: want.state });
+      Object.assign(entry, { policy: want.policy, state: want.state, adds });
     } else if (kind === "agent_freeze" || kind === "agent_unfreeze") {
       // Only the pause changes: the limits and people stay as last signed.
       const frozen = kind === "agent_freeze";
@@ -317,12 +363,12 @@ export async function prepareSuiOwnerTx(
       if (amount > balance) throw new Error("Your Bursr wallet doesn't hold that much. Take out less.");
       // Only ever to the owner's own address; the key makes this approval pay once.
       vaultCall(tx, "withdraw", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(`withdraw:${correlationId}`))), tx.pure.address(address), tx.pure.u64(amount)]);
-      summary = `Move ${formatUsd(rescale(amount, suiUsdcToken().decimals, USD_DECIMALS))} from your Bursr wallet back to your own wallet. ${FEE_WORDS}`;
+      summary = `Move ${usdText(amount)} from your Bursr wallet back to your own wallet. ${FEE_WORDS}`;
       Object.assign(entry, { amount });
     }
   }
 
-  const built = await buildSponsored(tx, address);
+  const built = await sponsor(tx, address, tooBig);
   const expiresAt = Date.now() + APPROVAL_MS;
   pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
   return {
@@ -339,84 +385,126 @@ export async function prepareSuiOwnerTx(
 
 // --- submit -----------------------------------------------------------------------------
 
-const TIMED_OUT = "This confirmation ran out of time. Please press the button again.";
-
 /** The owner's passkey signature comes back; Bursr checks it, adds its own and sends. */
 export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p: { correlationId: string; signature: string }): Promise<SuiSubmitResult> {
   const { address } = await assertSuiOwner(db, owner);
+  forgetExpired();
   const entry = pending.get(p.correlationId);
   // An approval belongs to the sign-in that prepared it.
-  if (!entry || entry.expiresAt < Date.now() || entry.ownerId !== owner.accountId) throw new Error(TIMED_OUT);
+  if (!entry || entry.ownerId !== owner.accountId) throw new Error(TIMED_OUT);
+  if (entry.expiresAt < Date.now() && !entry.inFlight) {
+    pending.delete(p.correlationId);
+    throw new Error(TIMED_OUT);
+  }
   if (entry.inFlight) throw new Error("This confirmation is already on its way.");
-
-  if (entry.sent) {
-    // Sent before, but not confirmed: check, never send again.
-    if (entry.kind === "vault_create") {
-      const settled = await settlePendingVault(db, owner);
-      if (settled === "unknown") return { state: "unknown", digest: entry.digest };
-      pending.delete(p.correlationId);
-      if (settled === "failed") throw new Error("Setting up your Bursr wallet didn't go through, so nothing changed. Please try again.");
-      const record = await getAccountRecord(db);
-      return { state: "done", digest: entry.digest, vaultId: record?.agentId };
-    }
-    return finish(db, owner, p.correlationId, entry, () => checkOutcome(entry.digest));
-  }
-
-  // Only the bytes Bursr built, unchanged, and only the owner's own passkey signature over them.
-  if (TransactionDataBuilder.getDigestFromBytes(entry.bytes) !== entry.digest) throw new Error(TIMED_OUT);
-  let signer: string;
+  // Claimed before any await: a second submit of the same approval can't get past here.
+  entry.inFlight = true;
+  let release = true;
   try {
-    signer = (await verifyTransactionSignature(entry.bytes, p.signature)).toSuiAddress();
-  } catch {
-    throw new Error("Your passkey signed something different from what Bursr prepared, so nothing was sent.");
-  }
-  if (normalizeSuiAddress(signer) !== address) throw new Error("That approval wasn't made with your passkey, so nothing was sent.");
+    if (entry.sent) {
+      // Sent before, but not confirmed: check, never send again.
+      if (entry.kind === "vault_create") {
+        const settled = await settlePendingVault(db, owner);
+        if (settled === "unknown") return { state: "unknown", digest: entry.digest };
+        pending.delete(p.correlationId);
+        release = false;
+        if (settled === "failed") throw new Error("Setting up your Bursr wallet didn't go through, so nothing changed. Please try again.");
+        const record = await getAccountRecord(db);
+        return { state: "done", digest: entry.digest, vaultId: record?.agentId };
+      }
+      const r = await finish(db, owner, p.correlationId, entry, () => checkOutcome(entry.digest));
+      release = r.state === "unknown";
+      return r;
+    }
 
-  return finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]));
+    // Only the bytes Bursr built, unchanged, and only the owner's own passkey signature over them.
+    if (TransactionDataBuilder.getDigestFromBytes(entry.bytes) !== entry.digest) throw new Error(TIMED_OUT);
+    let signer: string;
+    try {
+      signer = (await verifyTransactionSignature(entry.bytes, p.signature)).toSuiAddress();
+    } catch {
+      throw new Error("Your passkey signed something different from what Bursr prepared, so nothing was sent.");
+    }
+    if (normalizeSuiAddress(signer) !== address) throw new Error("That approval wasn't made with your passkey, so nothing was sent.");
+
+    const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]));
+    release = r.state === "unknown";
+    return r;
+  } finally {
+    // A refusal or a bad signature leaves the approval usable (it was never sent); a finished one is gone.
+    if (release) entry.inFlight = false;
+  }
 }
 
+/** Sends (or checks), then applies the database side. The entry is removed once the outcome is known. */
 async function finish(db: PrismaClient, owner: OwnerSession, correlationId: string, entry: Pending, send: () => Promise<SuiExecuted>): Promise<SuiSubmitResult> {
-  entry.inFlight = true;
   let executed: SuiExecuted;
   try {
     executed = await send();
   } catch (e) {
     if (e instanceof SuiOutcomeUnknown) {
       // The digest of the bytes held here, the same one the network reports.
-      await outcomeUnknown(db, owner, entry, entry.digest);
+      await outcomeUnknown(db, owner, entry);
       return { state: "unknown", digest: entry.digest };
     }
     pending.delete(correlationId);
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
     throw e;
-  } finally {
-    entry.inFlight = false;
   }
   pending.delete(correlationId);
-  const vaultId = await applyEffects(db, owner, entry, executed);
-  return vaultId ? { state: "done", digest: executed.digest, vaultId } : { state: "done", digest: executed.digest };
+  try {
+    const vaultId = await applyEffects(db, owner, entry, executed);
+    return vaultId ? { state: "done", digest: executed.digest, vaultId } : { state: "done", digest: executed.digest };
+  } catch {
+    // It happened on the network; only Bursr's record of it failed. Never say "nothing changed".
+    if (entry.kind === "vault_create") await keepSetupRecoverable(db, entry).catch(() => undefined);
+    await db.auditEvent
+      .create({ data: { kind: `owner_${entry.kind}_unrecorded`, actor: owner.accountId, message: "A change went through but Bursr couldn't record it", data: JSON.stringify({ digest: executed.digest }) } })
+      .catch(() => undefined);
+    throw new Error(UNRECORDED);
+  }
 }
 
-/** Nothing is applied. Setup's agent key moves out of memory into a sealed pending wallet. */
-async function outcomeUnknown(db: PrismaClient, owner: OwnerSession, entry: Pending, digest: string) {
-  entry.sent = true;
-  entry.expiresAt = Date.now() + UNKNOWN_MS;
-  if (entry.kind !== "vault_create" || !entry.agentSecret) return;
+/** The last epoch the built transaction can run in (its ValidDuring expiry), if it has one. */
+function maxEpochOf(bytes: Uint8Array): string | null {
+  const exp = Transaction.from(bytes).getData().expiration;
+  if (exp?.$kind === "ValidDuring" && exp.ValidDuring.maxEpoch != null) return String(exp.ValidDuring.maxEpoch);
+  if (exp?.$kind === "Epoch") return String(exp.Epoch);
+  return null;
+}
+
+/** A setup that went (or may have gone) through, whose wallet isn't recorded: its agent key sealed to the digest, finished later by settlePendingVault. */
+async function keepSetupRecoverable(db: PrismaClient, entry: Pending) {
+  if (!entry.agentSecret) return;
+  if (await getAccountRecord(db)) return;
   await db.agentAccount.create({
     data: {
       backend: SUI_PENDING_BACKEND,
-      agentId: digest,
+      agentId: entry.digest,
       policy: JSON.stringify(entry.policy),
       policyRevision: 0,
-      grantSealed: sealGrant(entry.agentSecret, pendingAad(digest), dataKey()),
+      grantSealed: sealGrant(entry.agentSecret, pendingAad(entry.digest), dataKey()),
       grantExpiresAt: null,
     },
   });
-  await saveSignedState(db, entry.state!);
+  await savePendingSetup(db, { digest: entry.digest, maxEpoch: maxEpochOf(entry.bytes) });
+  await saveSignedSuiState(db, entry.state!);
   delete entry.agentSecret;
-  await db.auditEvent.create({
-    data: { kind: "owner_vault_create_unconfirmed", actor: owner.accountId, message: "Your Bursr wallet is being set up on Sui", data: JSON.stringify({ digest }) },
-  });
+}
+
+/** Nothing is applied. Setup's agent key moves out of memory into a sealed pending wallet; a rule change remembers what it may have added. */
+async function outcomeUnknown(db: PrismaClient, owner: OwnerSession, entry: Pending) {
+  if (entry.kind === "vault_create") {
+    await keepSetupRecoverable(db, entry);
+    await db.auditEvent.create({
+      data: { kind: "owner_vault_create_unconfirmed", actor: owner.accountId, message: "Your Bursr wallet is being set up on Sui", data: JSON.stringify({ digest: entry.digest }) },
+    });
+  } else if (entry.kind === "rules_update" && entry.adds) {
+    await addMaybeSigned(db, entry.adds);
+  }
+  // Only once what must survive is written.
+  entry.sent = true;
+  entry.expiresAt = Date.now() + UNKNOWN_MS;
 }
 
 const pendingAad = (digest: string) => `pending:${digest}`;
@@ -452,7 +540,7 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
   const digest = executed.digest;
   if (entry.kind === "vault_create") {
     const vaultId = createdVault(executed);
-    if (!vaultId) throw new Error("Your Bursr wallet was made, but Bursr couldn't find its address. Please contact support.");
+    if (!vaultId) throw new Error("The new wallet's address wasn't in the result.");
     await db.agentAccount.create({
       data: {
         backend: "sui",
@@ -464,7 +552,7 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
       },
     });
     delete entry.agentSecret;
-    await saveSignedState(db, entry.state!);
+    await saveSignedSuiState(db, entry.state!);
     // The owner's passkey just signed the people list: that is their OK for each person's first payment too.
     await trustSignedPayees(db);
     await audit(db, owner, entry.kind, { digest, vaultId });
@@ -477,7 +565,9 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
       data: { policy: JSON.stringify(entry.policy), policyRevision: { increment: 1 }, signedAt: new Date() },
     });
     if (entry.kind === "rules_update") {
-      await saveSignedState(db, entry.state!);
+      // Worked out against the network, so it covers anything an unconfirmed change left.
+      await saveSignedSuiState(db, entry.state!);
+      await clearMaybeSigned(db);
       await trustSignedPayees(db);
     }
     await audit(db, owner, entry.kind, { digest });
@@ -490,8 +580,9 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
 /**
  * A setup the network hadn't confirmed (backend "sui-pending"): ask the
  * network again. Confirmed → the wallet is saved with its agent key resealed
- * to the vault's id. Failed → the pending wallet is cleared and setup can start
- * again. Still unknown → left as it is. Nothing pending → "none".
+ * to the vault's id. Failed, or still unknown after its last valid epoch → the
+ * pending wallet is cleared and setup can start again. Still unknown within
+ * its epoch → left as it is. Nothing pending → "none".
  */
 async function settlePendingVault(db: PrismaClient, owner: OwnerSession): Promise<"none" | "done" | "failed" | "unknown"> {
   const record = await getAccountRecord(db);
@@ -501,23 +592,35 @@ async function settlePendingVault(db: PrismaClient, owner: OwnerSession): Promis
   try {
     executed = await checkOutcome(digest);
   } catch (e) {
-    if (e instanceof SuiOutcomeUnknown) return "unknown";
+    if (e instanceof SuiOutcomeUnknown && !(await setupExpired(db))) return "unknown";
     await db.agentAccount.delete({ where: { id: "main" } });
-    await db.setting.deleteMany({ where: { key: SIGNED_STATE_KEY } });
+    await clearSuiSetup(db, { signed: true });
     await db.auditEvent.create({
       data: { kind: "owner_vault_create_failed", actor: owner.accountId, message: "Setting up your Bursr wallet didn't go through", data: JSON.stringify({ digest }) },
     });
     return "failed";
   }
   const vaultId = createdVault(executed);
-  if (!vaultId) throw new Error("Your Bursr wallet was made, but Bursr couldn't find its address. Please contact support.");
+  if (!vaultId) throw new Error(UNRECORDED);
   const key = dataKey();
   const secret = openGrant(record.grantSealed!, pendingAad(digest), key);
   await db.agentAccount.update({
     where: { id: "main" },
     data: { backend: "sui", agentId: vaultId, grantSealed: sealGrant(secret, vaultId, key), policyRevision: 1, signedAt: new Date() },
   });
+  await clearSuiSetup(db, { signed: false });
   await trustSignedPayees(db);
   await audit(db, owner, "vault_create", { digest, vaultId });
   return "done";
+}
+
+/** True once the network is past the setup's last valid epoch: a transaction that never landed by then never will. */
+async function setupExpired(db: PrismaClient): Promise<boolean> {
+  const setup = await pendingSetup(db);
+  if (!setup?.maxEpoch) return false;
+  try {
+    return (await currentEpoch()) > BigInt(setup.maxEpoch);
+  } catch {
+    return false; // can't tell: keep waiting
+  }
 }

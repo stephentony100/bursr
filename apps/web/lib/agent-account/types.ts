@@ -48,7 +48,7 @@ export interface AgentAccount {
   shieldArrivals?(): Promise<{ asset: string; amount: bigint }[]>;
 }
 
-/** A real account (Agent API on NEAR, or the Stellar or Sui vault), as opposed to practice mode's simulator. A Sui setup the network hasn't confirmed ("sui-pending") isn't one yet. */
+/** A real account (Agent API on NEAR, or the Stellar or Sui vault), as opposed to practice mode's simulator. A Sui setup the network hasn't confirmed yet ("sui-pending") counts, so the owner's signed list keeps its trust rules. */
 export function isLiveBackend(backend: string | null | undefined): boolean {
-  return backend === "agent-api" || backend === "stellar" || backend === "sui";
+  return backend === "agent-api" || backend === "stellar" || backend === "sui" || backend === "sui-pending";
 }

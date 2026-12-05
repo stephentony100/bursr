@@ -4,7 +4,9 @@ import { ObjectError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
-import { buildSponsored, checkOutcome, executeSigned, readVault, sponsorKeypair, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
+import { bcs } from "@mysten/sui/bcs";
+import { deriveDynamicFieldID } from "@mysten/sui/utils";
+import { buildSponsored, checkOutcome, currentEpoch, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
 import { suiNetwork } from "./sui-network";
 
 // No network here: every test injects a fake client that records its calls.
@@ -68,6 +70,11 @@ function fakeClient(
     vaultObject?: unknown;
     getObjectThrows?: Error;
     mutate?: (data: any) => void;
+    /** What simulation reports as used: computation and storage (MIST). */
+    gasUsed?: { computationCost: string; storageCost: string; storageRebate: string };
+    simulated?: unknown;
+    objects?: Record<string, Uint8Array>;
+    epoch?: string;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -98,6 +105,24 @@ function fakeClient(
         opts.mutate?.(data);
         await next();
       },
+      simulateTransaction: async (args: any) => {
+        calls.push({ method: "simulateTransaction", args });
+        if (opts.simulated) return opts.simulated;
+        const gasUsed = { nonRefundableStorageFee: "0", ...(opts.gasUsed ?? { computationCost: "1000000", storageCost: "2000000", storageRebate: "500000" }) };
+        return { $kind: "Transaction", Transaction: { digest: "SIM", status: { success: true, error: null }, effects: { gasUsed } }, commandResults: undefined, gasPaymentMocked: true };
+      },
+    },
+    getObjects: async (args: any) => {
+      calls.push({ method: "getObjects", args });
+      return {
+        objects: args.objectIds.map((id: string) =>
+          opts.objects?.[id] ? { objectId: id, type: "0x2::dynamic_field::Field<vector<u8>, 0xpkg::vault::StandingOrder>", content: Promise.resolve(opts.objects[id]) } : new ObjectError("notExists", "not found", { reason: "notFound", objectId: id } as never),
+        ),
+      };
+    },
+    getCurrentSystemState: async (args: unknown) => {
+      calls.push({ method: "getCurrentSystemState", args });
+      return { systemState: { epoch: opts.epoch ?? "12" } };
     },
     getObject: async (args: unknown) => {
       calls.push({ method: "getObject", args });
@@ -157,6 +182,45 @@ describe("buildSponsored", () => {
     expect(BigInt(data.gasData.budget!)).toBeGreaterThan(0n);
     expect(data.expiration?.$kind).toBe("ValidDuring");
     expect(digest).toBe(await Transaction.from(bytes).getDigest());
+  });
+
+  it("sets the fee limit from a simulation: what it used (computation and storage) plus 30%, rounded up", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const { client, calls } = fakeClient({ gasUsed: { computationCost: "1000001", storageCost: "2000000", storageRebate: "500000" } });
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor });
+    expect(Transaction.from(bytes).getData().gasData.budget).toBe("3900002"); // ceil(3_000_001 * 1.3)
+    const sim = calls.find((c) => c.method === "simulateTransaction")!.args as any;
+    expect(sim.include).toMatchObject({ effects: true });
+  });
+
+  it("refuses, without signing, when the fee would be more than Bursr pays for one transaction", async () => {
+    expect(SUI_MAX_SPONSORED_GAS).toBe(500_000_000n);
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const big = { computationCost: "300000000", storageCost: "100000000", storageRebate: "0" }; // 0.52 SUI with the margin
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ gasUsed: big }).client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFeeTooHigh);
+    expect(err.message).not.toMatch(/gas|MIST/i);
+    expect(sign).not.toHaveBeenCalled();
+    // The ceiling can be raised in .env.
+    await withEnvAsync({ SUI_MAX_SPONSORED_GAS: "1000000000" }, async () => {
+      const { bytes } = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ gasUsed: big }).client, sponsor });
+      expect(Transaction.from(bytes).getData().gasData.budget).toBe("520000000");
+    });
+  });
+
+  it("refuses, without signing, what the vault would turn down in simulation", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const pkg = suiNetwork().packageId;
+    const simulated = {
+      $kind: "FailedTransaction",
+      FailedTransaction: { digest: "SIM", status: { success: false, error: { $kind: "MoveAbort", message: "abort", MoveAbort: { abortCode: "9", location: { package: pkg, module: "vault", functionName: "withdraw" } } } } },
+    };
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated }).client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.message).toBe("Not enough money in your Bursr wallet.");
+    expect(sign).not.toHaveBeenCalled();
   });
 
   it("has the sponsor sign exactly the returned bytes", async () => {
@@ -267,8 +331,10 @@ describe("buildSponsored", () => {
       await refusedWithoutSigning(ownerTx(), { mutate: (d) => (d.gasData.owner = "0x" + "99".repeat(32)) });
     });
 
-    it("refuses when the fee limit was raised", async () => {
-      await refusedWithoutSigning(ownerTx(), { mutate: (d) => (d.gasData.budget = "50000000000") });
+    it("never signs a fee limit the node raised: Bursr's own estimate replaces it (and the check stays as a backstop)", async () => {
+      const { client } = fakeClient({ mutate: (d) => (d.gasData.budget = "50000000000") });
+      const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+      expect(Transaction.from(bytes).getData().gasData.budget).toBe("3900000");
     });
   });
 });
@@ -437,6 +503,7 @@ describe("readVault", () => {
       tzShifted: 900,
       payees: ["0xa4799310895904ab8f3ce43131b67454418ef7f892d533712e8cdb9917b46691"],
       version: 1,
+      ordersTable: "0x7888361aac328ab75ba528b7b89f4c54320c15bbfae06936e32ac239396d63f5",
     });
   });
 
@@ -560,5 +627,35 @@ describe("sponsorKeypair", () => {
       expect(msg).toMatch(/SUI_SPONSOR_SECRET/);
       expect(msg).not.toContain("notreallyakey");
     });
+  });
+});
+
+describe("readVaultOrders", () => {
+  const TABLE = "0x7888361aac328ab75ba528b7b89f4c54320c15bbfae06936e32ac239396d63f5";
+  const Order = bcs.struct("StandingOrder", { kind: bcs.u8(), max_amount: bcs.u64(), paid: bcs.bool(), last_period: bcs.u64(), paid_through_day: bcs.u64() });
+  const key = (id: string) => bcs.vector(bcs.u8()).serialize(Array.from(new TextEncoder().encode(id))).toBytes();
+  const fieldId = (id: string) => deriveDynamicFieldID(TABLE, "vector<u8>", key(id));
+  const content = (id: string, kind: number, max: bigint) =>
+    new Uint8Array([...bcs.Address.serialize(fieldId(id)).toBytes(), ...key(id), ...Order.serialize({ kind, max_amount: max, paid: false, last_period: 0, paid_through_day: 0 }).toBytes()]);
+
+  it("reads each person's order record from the vault's table in one batch; no record is no order", async () => {
+    const objects = { [fieldId("ada")]: content("ada", 0, 200_000_000n), [fieldId("old")]: content("old", 1, 0n) };
+    const { client, calls } = fakeClient({ objects });
+    const orders = await readVaultOrders(TABLE, ["ada", "old", "never"], { client });
+    expect(orders).toEqual({ ada: { kind: 0, max: 200_000_000n }, old: { kind: 1, max: 0n } });
+    expect(calls.filter((c) => c.method === "getObjects")).toHaveLength(1);
+    expect((calls[0].args as any).include).toMatchObject({ content: true });
+  });
+
+  it("asks nothing for nobody", async () => {
+    const { client, calls } = fakeClient();
+    expect(await readVaultOrders(TABLE, [], { client })).toEqual({});
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("currentEpoch", () => {
+  it("reads the network's epoch", async () => {
+    expect(await currentEpoch({ client: fakeClient({ epoch: "42" }).client })).toBe(42n);
   });
 });

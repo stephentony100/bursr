@@ -1,8 +1,9 @@
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { ObjectError, type SuiClientTypes } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
-import { isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
+import { deriveDynamicFieldID, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { readEnv } from "./env";
 import { suiNetwork } from "./sui-network";
 import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./sui-vault";
@@ -17,8 +18,8 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 // - it signs only the exact bytes built here, after checking them: only calls
 //   into Bursr's current vault package (and a few coin commands on the owner's own
 //   inputs), nothing touching the gas coin, no money drawn from anyone's
-//   balance but the sender's, gas paid from its address balance within
-//   SUI_GAS_BUDGET;
+//   balance but the sender's, gas paid from its address balance, with a fee
+//   limit from a simulation (+30%) and never above SUI_MAX_SPONSORED_GAS;
 // - it is never the sender of an owner call. The one exception is
 //   sweepIntoVault, which only calls vault::receive_refund (it can only add
 //   money to the vault) and draws nothing from any balance.
@@ -29,8 +30,29 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 // address balance rather than as a Coin, and coins other than USDC. Both stay
 // at the vault's address.
 
-/** The most network fee Bursr allows one transaction to burn: 0.05 SUI. Only what is used is charged. */
-export const SUI_GAS_BUDGET = 50_000_000n;
+/**
+ * The most network fee Bursr allows one sponsored transaction to burn: 0.5 SUI
+ * (a setup with a long staff list costs more than a payment). Each
+ * transaction's own limit is what a simulation used plus 30%; only what is
+ * used is charged. SUI_MAX_SPONSORED_GAS in .env (MIST) can change the ceiling.
+ */
+export const SUI_MAX_SPONSORED_GAS = 500_000_000n;
+/** Margin over the simulated fee, in tenths: 13 = 1.3×. */
+const GAS_MARGIN_TENTHS = 13n;
+
+/** The fee ceiling in force: SUI_MAX_SPONSORED_GAS from .env when it is a whole number of MIST, else 0.5 SUI. */
+export function maxSponsoredGas(): bigint {
+  const raw = readEnv().SUI_MAX_SPONSORED_GAS;
+  return raw && /^\d{1,20}$/.test(raw) && BigInt(raw) > 0n ? BigInt(raw) : SUI_MAX_SPONSORED_GAS;
+}
+
+/** The transaction would cost more in network fees than Bursr pays for one transaction. */
+export class SuiFeeTooHigh extends Error {
+  constructor(readonly estimate: bigint) {
+    super("This would cost more in network fees than Bursr pays for one approval.");
+    this.name = "SuiFeeTooHigh";
+  }
+}
 /** Most coins pulled in by one sweep; the rest wait for the next one. */
 export const SUI_SWEEP_MAX_COINS = 50;
 /**
@@ -114,6 +136,8 @@ export interface SuiVaultState {
   tzShifted: number;
   payees: string[];
   version: number;
+  /** The id of the vault's standing-order table (readVaultOrders), when readable. */
+  ordersTable: string | null;
 }
 
 /** A Bursr vault holding `coinType`: `<original package>::vault::Vault<coinType>`. Look-alikes from other packages, or holding another coin, are refused. */
@@ -186,7 +210,63 @@ export async function readVault(
     tzShifted: Number(u64(f.tz_shifted_min, "tz_shifted_min")),
     payees: addressSet(f.payees, "payees"),
     version: Number(u64(f.version, "version")),
+    ordersTable: tableId(f.orders),
   };
+}
+
+function tableId(value: unknown): string | null {
+  const id = value && typeof value === "object" && "id" in value ? (value as { id: unknown }).id : null;
+  return typeof id === "string" && isValidSuiObjectId(id) ? normalizeSuiAddress(id) : null;
+}
+
+const StandingOrderBcs = bcs.struct("StandingOrder", {
+  kind: bcs.u8(),
+  max_amount: bcs.u64(),
+  paid: bcs.bool(),
+  last_period: bcs.u64(),
+  paid_through_day: bcs.u64(),
+});
+const PersonKeyBcs = bcs.vector(bcs.u8());
+
+/**
+ * The vault's standing orders for these people (Bursr payee ids), read live
+ * from its orders table (`Table<vector<u8>, StandingOrder>`): each record is a
+ * dynamic field whose id is derived from the table id and the person key, so
+ * all are read in one batch. A removed order shows max 0; a person who never
+ * had one is left out.
+ */
+export async function readVaultOrders(
+  ordersTable: string,
+  personIds: string[],
+  { client = suiClient() }: ClientOption = {},
+): Promise<Record<string, { kind: number; max: bigint }>> {
+  if (personIds.length === 0) return {};
+  if (!isValidSuiObjectId(ordersTable)) throw new Error("Bursr couldn't read your wallet's standing orders.");
+  const keys = personIds.map((id) => PersonKeyBcs.serialize(Array.from(new TextEncoder().encode(id))).toBytes());
+  const ids = keys.map((k) => deriveDynamicFieldID(ordersTable, "vector<u8>", k));
+  let objects;
+  try {
+    ({ objects } = await client.getObjects({ objectIds: ids, include: { content: true }, signal: AbortSignal.timeout(READ_TIMEOUT_MS) }));
+  } catch (err) {
+    throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.", { cause: err });
+  }
+  const out: Record<string, { kind: number; max: bigint }> = {};
+  for (let i = 0; i < personIds.length; i++) {
+    const o = objects[i];
+    if (o instanceof ObjectError && (o.reason === "notFound" || o.reason === "deleted")) continue;
+    if (!o || o instanceof Error) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.", { cause: o });
+    // Field<vector<u8>, StandingOrder>: the field's UID, then the key, then the order.
+    const content = await o.content;
+    const order = StandingOrderBcs.parse(content.slice(32 + keys[i].length));
+    out[personIds[i]] = { kind: order.kind, max: BigInt(order.max_amount) };
+  }
+  return out;
+}
+
+/** The network's current epoch (a setup that expired in an earlier epoch can never run). */
+export async function currentEpoch({ client = suiClient() }: ClientOption = {}): Promise<bigint> {
+  const { systemState } = await withTimeout(client.getCurrentSystemState(), READ_TIMEOUT_MS, "say what epoch it is");
+  return BigInt(systemState.epoch);
 }
 
 // --- sponsored transactions ----------------------------------------------------
@@ -222,7 +302,7 @@ function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: str
   if (!data.sender || !sameAddress(data.sender, sender)) refuse("it has the wrong sender.");
   if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
   if (data.gasData.payment?.length !== 0) refuse("it pays its fee with coins, not Bursr's balance.");
-  if (!/^\d+$/.test(String(data.gasData.budget ?? "")) || BigInt(data.gasData.budget!) > SUI_GAS_BUDGET) {
+  if (!/^\d+$/.test(String(data.gasData.budget ?? "")) || BigInt(data.gasData.budget!) > maxSponsoredGas()) {
     refuse("its fee limit is too high.");
   }
 
@@ -260,7 +340,22 @@ async function buildAndSponsor(
   tx.setSender(normalizeSuiAddress(sender));
   tx.setGasOwner(sponsorAddress);
   tx.setGasPayment([]); // pay from the sponsor's SUI address balance, no gas coins
-  tx.setGasBudget(SUI_GAS_BUDGET);
+  const ceiling = maxSponsoredGas();
+  tx.setGasBudget(ceiling);
+  const draft = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
+
+  // What it would cost: simulate (a stand-in gas coin, so the sponsor's balance doesn't limit the estimate), then +30%.
+  const simulated = await withTimeout(
+    client.core.simulateTransaction({ transaction: draft, include: { effects: true }, doGasSelection: false } as never),
+    BUILD_TIMEOUT_MS,
+    "work out the network fee",
+  );
+  if (simulated.$kind === "FailedTransaction") outcome(simulated as unknown as AnyResult); // throws the vault's refusal
+  const used = (simulated as { Transaction: { effects?: { gasUsed?: SuiClientTypes.GasCostSummary } } }).Transaction.effects?.gasUsed;
+  if (!used || !/^\d+$/.test(used.computationCost) || !/^\d+$/.test(used.storageCost)) throw new Error("Bursr couldn't work out the network fee. Try again in a moment.");
+  const estimate = ((BigInt(used.computationCost) + BigInt(used.storageCost)) * GAS_MARGIN_TENTHS + 9n) / 10n;
+  if (estimate > ceiling) throw new SuiFeeTooHigh(estimate);
+  tx.setGasBudget(estimate);
   const bytes = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
 
   // Check what is about to be signed, after the network filled in the rest.
