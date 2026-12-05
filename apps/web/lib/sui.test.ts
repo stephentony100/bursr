@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
 import { bcs } from "@mysten/sui/bcs";
 import { deriveDynamicFieldID } from "@mysten/sui/utils";
-import { buildSponsored, checkOutcome, currentEpoch, transactionNotFound, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
+import { buildSponsored, checkOutcome, currentEpoch, transactionNotFound, transactionStatus, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
 import { suiNetwork } from "./sui-network";
 
 // No network here: every test injects a fake client that records its calls.
@@ -694,6 +694,45 @@ describe("transactionNotFound", () => {
     expect(await transactionNotFound("D", { client: down })).toBe("unknown");
     const other = fakeClient({ getTransaction: async () => { throw new TransactionError("unknown" as never, "D"); } }).client;
     expect(await transactionNotFound("D", { client: other })).toBe("unknown");
+  });
+});
+
+describe("transactionStatus", () => {
+  it("is 'done' for a settled, successful transaction, in one read (no wait)", async () => {
+    const { client, calls } = fakeClient({ getTransaction: async () => ({ $kind: "Transaction", Transaction: { digest: "D" } }) });
+    expect(await transactionStatus("D", { client })).toEqual({ state: "done" });
+    expect(calls.map((c) => c.method)).toEqual(["getTransaction"]);
+  });
+
+  it("is 'failed' with the vault's abort code and module when it aborted in Bursr's package", async () => {
+    const pkg = suiNetwork().packageId;
+    const aborted = {
+      $kind: "FailedTransaction",
+      FailedTransaction: {
+        digest: "D",
+        status: { success: false, error: { $kind: "MoveAbort", message: "abort", MoveAbort: { abortCode: "8", location: { package: pkg, module: "vault", functionName: "pay" } } } },
+      },
+    };
+    const { client } = fakeClient({ getTransaction: async () => aborted });
+    expect(await transactionStatus("D", { client })).toEqual({ state: "failed", abortCode: 8, module: "vault" });
+  });
+
+  it("is 'failed' with no abort code for a failure that isn't the vault's", async () => {
+    const other = {
+      $kind: "FailedTransaction",
+      FailedTransaction: { digest: "D", status: { success: false, error: { $kind: "Unknown", message: "InsufficientGas", Unknown: null } } },
+    };
+    const { client } = fakeClient({ getTransaction: async () => other });
+    expect(await transactionStatus("D", { client })).toEqual({ state: "failed" });
+  });
+
+  it("is 'pending' when the network doesn't have it yet, and throws any other error", async () => {
+    const notFound = fakeClient({ getTransaction: async () => { throw new TransactionError("notFound", "D"); } }).client;
+    expect(await transactionStatus("D", { client: notFound })).toEqual({ state: "pending" });
+
+    const down = new Error("unavailable");
+    const client = fakeClient({ getTransaction: async () => { throw down; } }).client;
+    await expect(transactionStatus("D", { client })).rejects.toBe(down);
   });
 });
 

@@ -6,7 +6,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => ({
   readVault: vi.fn(),
   sweepIntoVault: vi.fn(),
-  checkOutcome: vi.fn(),
+  transactionStatus: vi.fn(),
 }));
 vi.mock("../sui", async (importOriginal) => {
   const real = await importOriginal<typeof import("../sui")>();
@@ -14,12 +14,11 @@ vi.mock("../sui", async (importOriginal) => {
     ...real,
     readVault: h.readVault,
     sweepIntoVault: h.sweepIntoVault,
-    checkOutcome: h.checkOutcome,
+    transactionStatus: h.transactionStatus,
   };
 });
 
 import { suiUsdcToken } from "../sui-network";
-import { SuiOutcomeUnknown, SuiVaultRefusal } from "../sui";
 import { SuiVaultAccount } from "./sui";
 import { agentAccount } from "../agent-account";
 import { sealGrant } from "../grant-store";
@@ -69,7 +68,7 @@ function fixtureVault(over: Partial<Awaited<ReturnType<typeof h.readVault>>> = {
 beforeEach(() => {
   h.readVault.mockReset();
   h.sweepIntoVault.mockReset();
-  h.checkOutcome.mockReset();
+  h.transactionStatus.mockReset();
 });
 
 describe("SuiVaultAccount.status", () => {
@@ -130,24 +129,39 @@ describe("SuiVaultAccount.outcome", () => {
   const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
   const DIGEST = "9vYQ3hG1m2Wd3FL5c5zq9oGkQzJ1oA4bH1nH9b1bVxkP";
 
+  // outcome() uses the non-blocking transactionStatus, not checkOutcome: the
+  // engine's settle loop (lib/pay.ts settle()) polls outcome() every few
+  // seconds and must never block inside that poll.
+
   it("is done when the transaction settled", async () => {
-    h.checkOutcome.mockResolvedValue({ digest: DIGEST, created: [], events: [] });
+    h.transactionStatus.mockResolvedValue({ state: "done" });
     expect(await account().outcome(DIGEST)).toEqual({ state: "done", txHash: DIGEST });
   });
 
-  it("is still pending when the network can't confirm it yet", async () => {
-    h.checkOutcome.mockRejectedValue(new SuiOutcomeUnknown(DIGEST));
+  it("is still pending when the network hasn't got it yet", async () => {
+    h.transactionStatus.mockResolvedValue({ state: "pending" });
     expect(await account().outcome(DIGEST)).toEqual({ state: "pending", reason: "NOT_FOUND" });
   });
 
-  it("is failed when the vault refused it", async () => {
-    h.checkOutcome.mockRejectedValue(new SuiVaultRefusal(8, "vault", false, DIGEST, "The wallet is frozen."));
-    expect(await account().outcome(DIGEST)).toEqual({ state: "failed", txHash: DIGEST, reason: "The wallet is frozen." });
+  it("is failed with the vault's own words when there's an abort code", async () => {
+    h.transactionStatus.mockResolvedValue({ state: "failed", abortCode: 8, module: "vault" });
+    expect(await account().outcome(DIGEST)).toEqual({ state: "failed", txHash: DIGEST, reason: "That would go over your weekly limit." });
   });
 
-  it("is failed on any other error, with its plain message", async () => {
-    h.checkOutcome.mockRejectedValue(new Error("The network refused the transaction."));
-    expect(await account().outcome(DIGEST)).toEqual({ state: "failed", reason: "The network refused the transaction." });
+  it("is failed with a plain fallback reason when there's no abort code", async () => {
+    h.transactionStatus.mockResolvedValue({ state: "failed" });
+    expect(await account().outcome(DIGEST)).toEqual({ state: "failed", txHash: DIGEST, reason: "The payment failed on Sui, so nothing was sent." });
+  });
+
+  it("never waits: outcome() doesn't call checkOutcome's settle path", async () => {
+    h.transactionStatus.mockResolvedValue({ state: "done" });
+    await account().outcome(DIGEST);
+    expect(h.transactionStatus).toHaveBeenCalledWith(DIGEST);
+  });
+
+  it("propagates an unexpected read error (so the caller's own retry/backoff handles it), rather than swallowing it", async () => {
+    h.transactionStatus.mockRejectedValue(new Error("The network couldn't be reached."));
+    await expect(account().outcome(DIGEST)).rejects.toThrow("The network couldn't be reached.");
   });
 });
 

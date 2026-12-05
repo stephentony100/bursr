@@ -1,7 +1,8 @@
 import type { Policy } from "@near-intents-agent-api/sdk";
 import { rescale, USD_DECIMALS } from "../money";
-import { checkOutcome, readVault, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "../sui";
+import { readVault, sweepIntoVault, transactionStatus } from "../sui";
 import { suiUsdcToken } from "../sui-network";
+import { refusalForSuiVaultError } from "../sui-vault";
 import type { ActionRequest } from "./evaluate";
 import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./types";
 
@@ -62,16 +63,18 @@ export class SuiVaultAccount implements AgentAccount {
     return Promise.resolve(this.refused());
   }
 
+  /**
+   * Checks a payment by digest, for the settle loop that polls this between
+   * every attempt (lib/pay.ts settle()): one read, never a wait, so polling
+   * never blocks for up to a minute at a time (checkOutcome, in lib/sui.ts,
+   * is for the owner's submit path right after executing, not for polling).
+   */
   async outcome(correlationId: string): Promise<Outcome> {
-    try {
-      const executed = await checkOutcome(correlationId);
-      return { state: "done", txHash: executed.digest };
-    } catch (e) {
-      if (e instanceof SuiOutcomeUnknown) return { state: "pending", reason: "NOT_FOUND" };
-      if (e instanceof SuiVaultRefusal) return { state: "failed", txHash: e.digest, reason: e.message };
-      if (e instanceof Error) return { state: "failed", reason: e.message };
-      throw e;
-    }
+    const s = await transactionStatus(correlationId);
+    if (s.state === "pending") return { state: "pending", reason: "NOT_FOUND" };
+    if (s.state === "done") return { state: "done", txHash: correlationId };
+    const refusal = s.abortCode !== undefined ? refusalForSuiVaultError(s.abortCode) : null;
+    return { state: "failed", txHash: correlationId, reason: refusal?.reason ?? "The payment failed on Sui, so nothing was sent." };
   }
 
   /**

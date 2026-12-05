@@ -293,6 +293,33 @@ export async function transactionNotFound(digest: string, { client = suiClient()
   }
 }
 
+export interface SuiTxStatus {
+  state: "done" | "failed" | "pending";
+  /** The vault's abort code (sui-vault.ts refusalForSuiVaultError), only when the failure was a Move abort from Bursr's package. */
+  abortCode?: number;
+  module?: SuiAbortModule;
+}
+
+/**
+ * One non-blocking read of a transaction by digest, for polling a payment's
+ * outcome (lib/agent-account/sui.ts): never waits for it to settle, unlike
+ * checkOutcome, which the owner's submit path uses right after executing.
+ * Not found yet counts as pending; any other read error throws.
+ */
+export async function transactionStatus(digest: string, { client = suiClient() }: ClientOption = {}): Promise<SuiTxStatus> {
+  try {
+    const result = await client.getTransaction({ digest, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    if (result.$kind !== "FailedTransaction") return { state: "done" };
+    const failed = result.FailedTransaction;
+    const error = failed.status.success ? null : failed.status.error;
+    const abort = error ? vaultAbort(error) : null;
+    return abort ? { state: "failed", abortCode: abort.code, module: abort.module } : { state: "failed" };
+  } catch (err) {
+    if (err instanceof TransactionError && err.reason === "notFound") return { state: "pending" };
+    throw err;
+  }
+}
+
 /** The network's current epoch (a setup that expired in an earlier epoch can never run). */
 export async function currentEpoch({ client = suiClient() }: ClientOption = {}): Promise<bigint> {
   const { systemState } = await withTimeout(client.getCurrentSystemState(), READ_TIMEOUT_MS, "say what epoch it is");
