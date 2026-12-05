@@ -1,6 +1,7 @@
 import { AgentApiAccount } from "./agent-account/agent-api";
 import { SimulatedAccount } from "./agent-account/simulated";
 import { StellarVaultAccount } from "./agent-account/stellar";
+import { SuiVaultAccount } from "./agent-account/sui";
 import type { AgentAccount } from "./agent-account/types";
 import { readEnv } from "./env";
 import { readGrant } from "./grant-store";
@@ -10,7 +11,8 @@ import { getAccountRecord, getBusiness } from "./store";
 // ALL payment code goes through here (AGENTS.md rule 3). Dry-run: the local
 // simulator of the Agent API policy. Live: the Agent API on mainnet, acting
 // with the agent's grant token only; or, with BURSR_CHAIN=stellar, the business's
-// Soroban vault on Stellar testnet, acting with the agent's own key only.
+// Soroban vault on Stellar testnet, or with BURSR_CHAIN=sui, the business's
+// Move vault on Sui testnet, each acting with the agent's own key only.
 
 export type { AccountStatus, ActionOutcome, ActionRequest, AgentAccount } from "./agent-account/types";
 
@@ -28,6 +30,14 @@ export async function agentAccount(db: PrismaClient): Promise<AgentAccount> {
     const record = await getAccountRecord(db);
     if (!record || record.backend !== "stellar") throw new Error("Set up your Bursr wallet first (Limits page).");
     return new StellarVaultAccount({ vaultId: record.agentId, agentSecret: readGrant(record), policy: record.policy, policyRevision: record.policyRevision });
+  }
+
+  if (env.BURSR_CHAIN === "sui") {
+    const record = await getAccountRecord(db);
+    if (!record) throw new Error("Set up your Bursr wallet first (Limits page).");
+    if (record.backend === "sui-pending") throw new Error("Your Bursr wallet is still being set up.");
+    if (record.backend !== "sui") throw new Error("Set up your Bursr wallet first (Limits page).");
+    return new SuiVaultAccount({ vaultId: record.agentId, agentSecret: readGrant(record), policy: record.policy, policyRevision: record.policyRevision });
   }
 
   return new AgentApiAccount(await liveAgentConfig(db));
