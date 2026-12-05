@@ -44,12 +44,8 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
-let knownRpId: string | null = null;
-
-async function challenge(): Promise<{ challenge: string; rpId: string }> {
-  const c = await getJson<{ challenge: string; rpId: string }>("/api/auth/sui-passkey/challenge");
-  knownRpId = c.rpId;
-  return c;
+async function challenge(purpose: "signup" | "signin"): Promise<{ challenge: string; rpId: string }> {
+  return getJson<{ challenge: string; rpId: string }>(`/api/auth/sui-passkey/challenge?for=${purpose}`);
 }
 
 /**
@@ -151,7 +147,7 @@ export async function passkeySignInBody(provider: PasskeyProvider, challengeText
 
 /** New owner: makes a passkey (it becomes their Sui address) and signs them in. Two passkey prompts: make it, then sign. */
 export async function suiSignUp(): Promise<SuiPasskeyOwner> {
-  const c = await challenge();
+  const c = await challenge("signup");
   let body: Awaited<ReturnType<typeof passkeySignUpBody>>;
   try {
     body = await passkeySignUpBody(await browserProvider(c.rpId), c.challenge);
@@ -163,7 +159,7 @@ export async function suiSignUp(): Promise<SuiPasskeyOwner> {
 
 /** Returning owner: one passkey prompt. */
 export async function suiSignIn(): Promise<SuiPasskeyOwner> {
-  const c = await challenge();
+  const c = await challenge("signin");
   let body: Awaited<ReturnType<typeof passkeySignInBody>>;
   try {
     body = await passkeySignInBody(await browserProvider(c.rpId), c.challenge);
@@ -173,9 +169,12 @@ export async function suiSignIn(): Promise<SuiPasskeyOwner> {
   return postJson<SuiPasskeyOwner>("/api/auth/sui-passkey/signin", body);
 }
 
-/** Signs Sui transaction bytes with the owner's passkey (one prompt). Returns the signature, base64. */
-export async function suiSignTransaction(bytes: Uint8Array, publicKeyB64: string, credentialId?: string | null): Promise<string> {
-  const rpId = knownRpId ?? (await challenge()).rpId;
+/**
+ * Signs Sui transaction bytes with the owner's passkey (one prompt). Returns
+ * the signature, base64. `rpId`: the passkey domain, from the server
+ * (passkeyConfig), sent with the transaction to sign.
+ */
+export async function suiSignTransaction(bytes: Uint8Array, publicKeyB64: string, rpId: string, credentialId?: string | null): Promise<string> {
   const { PasskeyKeypair } = await passkeyLib();
   try {
     const keypair = new PasskeyKeypair(fromB64(publicKeyB64), await browserProvider(rpId), credentialId ? fromBase64url(credentialId) : undefined);

@@ -19,7 +19,8 @@ export async function POST(req: Request) {
     const owner = await completeSuiSignUp(db(), body.data, jar.get(SUI_PASSKEY_COOKIE)?.value);
     const res = NextResponse.json({ accountId: owner.ownerId, publicKey: owner.publicKey, credentialId: owner.credentialId });
     res.cookies.delete({ name: SUI_PASSKEY_COOKIE, path: SUI_PASSKEY_COOKIE_PATH });
-    res.cookies.set(SESSION_COOKIE, issueSessionCookie(owner.ownerId, owner.publicKey), { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 12 * 60 * 60 });
+    // No key in the session (as for Stellar passkeys): the owner's key is looked up from SuiPasskey by address when needed.
+    res.cookies.set(SESSION_COOKIE, issueSessionCookie(owner.ownerId, ""), { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 12 * 60 * 60 });
     return res;
   } catch (e) {
     // Never log keys or signatures: only unexpected errors, which carry neither.

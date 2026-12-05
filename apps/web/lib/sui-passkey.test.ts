@@ -44,19 +44,35 @@ beforeEach(async () => {
 });
 
 async function signedUp(provider = softPasskey()) {
-  const c = suiPasskeyChallenge();
+  const c = suiPasskeyChallenge("signup");
   const body = await passkeySignUpBody(provider, c.challenge);
   const r = await completeSuiSignUp(t.db, body, c.sealed, { rp: RP });
   return { provider, body, r };
 }
 
 describe("challenge", () => {
-  it("is a short sign-in sentence with a nonce, sealed for five minutes", () => {
-    const c = suiPasskeyChallenge();
+  it("is a short sentence for its purpose with a nonce, sealed for five minutes", () => {
+    const c = suiPasskeyChallenge("signin");
     expect(c.challenge).toMatch(/^Sign in to Bursr: [A-Za-z0-9_-]{32,}$/);
-    expect(openPayload(c.sealed)).toMatchObject({ k: "sui_passkey" });
+    expect(openPayload(c.sealed)).toMatchObject({ k: "sui_passkey", purpose: "signin" });
     expect(openPayload(c.sealed, Date.now() + 5 * 60 * 1000 + 1)).toBeNull();
-    expect(suiPasskeyChallenge().challenge).not.toBe(c.challenge);
+    expect(suiPasskeyChallenge("signin").challenge).not.toBe(c.challenge);
+    const up = suiPasskeyChallenge("signup");
+    expect(up.challenge).toMatch(/^Create your Bursr account: [A-Za-z0-9_-]{32,}$/);
+    expect(openPayload(up.sealed)).toMatchObject({ k: "sui_passkey", purpose: "signup" });
+  });
+
+  it("is used only for its purpose", async () => {
+    const provider = softPasskey();
+    const inC = suiPasskeyChallenge("signin");
+    const body = await passkeySignUpBody(provider, inC.challenge);
+    await expect(completeSuiSignUp(t.db, body, inC.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
+    expect(await t.db.suiPasskey.count()).toBe(0);
+
+    await signedUp(provider);
+    const upC = suiPasskeyChallenge("signup");
+    const signIn = await passkeySignInBody(provider, upC.challenge);
+    await expect(completeSuiSignIn(t.db, signIn, upC.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
   });
 });
 
@@ -72,21 +88,21 @@ describe("sign-up", () => {
   });
 
   it("refuses a public key whose address isn't the signer's", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const body = await passkeySignUpBody(softPasskey(), c.challenge);
-    const other = await passkeySignUpBody(softPasskey(), suiPasskeyChallenge().challenge);
+    const other = await passkeySignUpBody(softPasskey(), suiPasskeyChallenge("signup").challenge);
     await expect(completeSuiSignUp(t.db, { ...body, publicKey: other.publicKey }, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
     expect(await t.db.suiPasskey.count()).toBe(0);
   });
 
   it("refuses an expired challenge", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const body = await passkeySignUpBody(softPasskey(), c.challenge);
     await expect(completeSuiSignUp(t.db, body, c.sealed, { rp: RP, now: Date.now() + 6 * 60 * 1000 })).rejects.toThrow(/took too long/);
   });
 
   it("refuses a forged or missing challenge", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const body = await passkeySignUpBody(softPasskey(), c.challenge);
     const [b64] = c.sealed.split(".");
     await expect(completeSuiSignUp(t.db, body, `${b64}.forged`, { rp: RP })).rejects.toThrow(SuiPasskeyError);
@@ -98,28 +114,38 @@ describe("sign-up", () => {
 
   it("refuses a signature over a different challenge", async () => {
     const provider = softPasskey();
-    const body = await passkeySignUpBody(provider, suiPasskeyChallenge().challenge);
-    await expect(completeSuiSignUp(t.db, body, suiPasskeyChallenge().sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
+    const body = await passkeySignUpBody(provider, suiPasskeyChallenge("signup").challenge);
+    await expect(completeSuiSignUp(t.db, body, suiPasskeyChallenge("signup").sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
   });
 
   it("refuses a challenge used twice", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const body = await passkeySignUpBody(softPasskey(), c.challenge);
     await completeSuiSignUp(t.db, body, c.sealed, { rp: RP });
     await expect(completeSuiSignUp(t.db, body, c.sealed, { rp: RP })).rejects.toThrow(/already used/);
   });
 
+  it("refuses a credential ID already linked to another address", async () => {
+    const { body: first } = await signedUp();
+    const c = suiPasskeyChallenge("signup");
+    const body = await passkeySignUpBody(softPasskey(), c.challenge);
+    await expect(completeSuiSignUp(t.db, { ...body, credentialId: first.credentialId }, c.sealed, { rp: RP })).rejects.toThrow(
+      new SuiPasskeyError("That passkey is already linked to another Bursr account."),
+    );
+    expect(await t.db.suiPasskey.count()).toBe(1);
+  });
+
   it("refuses a passkey made for another site", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const evil = await passkeySignUpBody(softPasskey({ rpId: "evil.example", origin: "https://evil.example" }), c.challenge);
     await expect(completeSuiSignUp(t.db, evil, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
-    const c2 = suiPasskeyChallenge();
+    const c2 = suiPasskeyChallenge("signup");
     const wrongOrigin = await passkeySignUpBody(softPasskey({ rpId: RP.rpId, origin: "https://evil.example" }), c2.challenge);
     await expect(completeSuiSignUp(t.db, wrongOrigin, c2.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
   });
 
   it("refuses a passkey that didn't check it's the owner (no user verification)", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signup");
     const body = await passkeySignUpBody(softPasskey(RP, 0x01), c.challenge);
     await expect(completeSuiSignUp(t.db, body, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
   });
@@ -128,7 +154,7 @@ describe("sign-up", () => {
 describe("sign-in", () => {
   it("picks the stored candidate from one passkey prompt and bumps lastUsedAt", async () => {
     const { provider, body, r } = await signedUp();
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     const signIn = await passkeySignInBody(provider, c.challenge);
     expect(signIn.candidates.length).toBeGreaterThanOrEqual(1);
     expect(signIn.candidates.length).toBeLessThanOrEqual(4);
@@ -141,14 +167,14 @@ describe("sign-in", () => {
 
   it("refuses a passkey Bursr doesn't know", async () => {
     await signedUp();
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     const signIn = await passkeySignInBody(softPasskey(), c.challenge);
     await expect(completeSuiSignIn(t.db, signIn, c.sealed, { rp: RP })).rejects.toThrow("We don't know this passkey. Sign up first.");
   });
 
   it("refuses a stored public key paired with someone else's signature", async () => {
     const { body } = await signedUp();
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     const attacker = await passkeySignInBody(softPasskey(), c.challenge);
     const forged = { candidates: [{ publicKey: body.publicKey, signature: attacker.candidates[0].signature }] };
     await expect(completeSuiSignIn(t.db, forged, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
@@ -156,22 +182,22 @@ describe("sign-in", () => {
 
   it("refuses a signature replayed with a new challenge, and a challenge used twice", async () => {
     const { provider } = await signedUp();
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     const signIn = await passkeySignInBody(provider, c.challenge);
-    await expect(completeSuiSignIn(t.db, signIn, suiPasskeyChallenge().sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
+    await expect(completeSuiSignIn(t.db, signIn, suiPasskeyChallenge("signin").sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
     await completeSuiSignIn(t.db, signIn, c.sealed, { rp: RP });
     await expect(completeSuiSignIn(t.db, signIn, c.sealed, { rp: RP })).rejects.toThrow(/already used/);
   });
 
   it("refuses an expired challenge", async () => {
     const { provider } = await signedUp();
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     const signIn = await passkeySignInBody(provider, c.challenge);
     await expect(completeSuiSignIn(t.db, signIn, c.sealed, { rp: RP, now: Date.now() + 6 * 60 * 1000 })).rejects.toThrow(/took too long/);
   });
 
   it("refuses malformed candidates", async () => {
-    const c = suiPasskeyChallenge();
+    const c = suiPasskeyChallenge("signin");
     await expect(completeSuiSignIn(t.db, { candidates: [{ publicKey: toBase64(new Uint8Array(32)), signature: "AA==" }] }, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
   });
 });

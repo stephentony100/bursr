@@ -24,7 +24,13 @@ import { suiOwnerId } from "./sui-signin";
 export const SUI_PASSKEY_COOKIE = "bursar_sui_passkey";
 export const SUI_PASSKEY_COOKIE_PATH = "/api/auth/sui-passkey";
 const CHALLENGE_MS = 5 * 60 * 1000;
-const CHALLENGE_PREFIX = "Sign in to Bursr: ";
+
+/** What a challenge is for. A sign-up challenge can't sign anyone in, and the other way round. */
+export type SuiPasskeyPurpose = "signup" | "signin";
+const CHALLENGE_PREFIX: Record<SuiPasskeyPurpose, string> = {
+  signup: "Create your Bursr account: ",
+  signin: "Sign in to Bursr: ",
+};
 
 export class SuiPasskeyError extends Error {}
 
@@ -48,14 +54,14 @@ export interface SuiPasskeyOwner {
   credentialId: string | null;
 }
 
-/** A fresh challenge for the passkey to sign, and the same nonce sealed for a 5-minute cookie. */
-export function suiPasskeyChallenge(now = Date.now()): { challenge: string; sealed: string } {
+/** A fresh challenge for the passkey to sign, and the same nonce and purpose sealed for a 5-minute cookie. */
+export function suiPasskeyChallenge(purpose: SuiPasskeyPurpose, now = Date.now()): { challenge: string; sealed: string } {
   const nonce = randomBytes(32).toString("base64url");
-  return { challenge: challengeText(nonce), sealed: sealPayload({ k: "sui_passkey", nonce }, CHALLENGE_MS, now) };
+  return { challenge: challengeText(purpose, nonce), sealed: sealPayload({ k: "sui_passkey", purpose, nonce }, CHALLENGE_MS, now) };
 }
 
-function challengeText(nonce: string): string {
-  return `${CHALLENGE_PREFIX}${nonce}`;
+function challengeText(purpose: SuiPasskeyPurpose, nonce: string): string {
+  return `${CHALLENGE_PREFIX[purpose]}${nonce}`;
 }
 
 const PublicKeyB64 = z
@@ -92,15 +98,17 @@ function parseBody<T>(schema: z.ZodType<T>, input: unknown): T {
   return r.data;
 }
 
-function openChallenge(sealed: string | undefined, now: number): string {
-  let s: { k?: string; nonce?: string } | null = null;
+/** The challenge's text, rebuilt from the sealed nonce; only a challenge made for this purpose. */
+function openChallenge(sealed: string | undefined, purpose: SuiPasskeyPurpose, now: number): { nonce: string; text: string } {
+  let s: { k?: string; purpose?: string; nonce?: string } | null = null;
   try {
-    s = sealed ? openPayload<{ k?: string; nonce?: string }>(sealed, now) : null;
+    s = sealed ? openPayload<{ k?: string; purpose?: string; nonce?: string }>(sealed, now) : null;
   } catch {
     s = null;
   }
   if (!s || s.k !== "sui_passkey" || typeof s.nonce !== "string" || !s.nonce) throw new SuiPasskeyError("That took too long. Please try again.");
-  return s.nonce;
+  if (s.purpose !== purpose) throw new SuiPasskeyError("That passkey request was for something else. Please try again.");
+  return { nonce: s.nonce, text: challengeText(purpose, s.nonce) };
 }
 
 /**
@@ -108,7 +116,7 @@ function openChallenge(sealed: string | undefined, now: number): string {
  * device, and a valid Sui passkey signature over the challenge by the key at
  * this public key's address. Returns that address.
  */
-async function checkPasskey(signature: string, publicKey: string, nonce: string, rp: PasskeySite): Promise<string> {
+async function checkPasskey(signature: string, publicKey: string, challenge: string, rp: PasskeySite): Promise<string> {
   const refused = new SuiPasskeyError("Your passkey couldn't be checked. Please try again.");
   let address: string;
   let parsed: ReturnType<typeof parseSerializedSignature>;
@@ -135,13 +143,14 @@ async function checkPasskey(signature: string, publicKey: string, nonce: string,
   if (client.type !== "webauthn.get" || client.origin !== rp.origin || client.crossOrigin === true) throw refused;
 
   try {
-    await verifyPersonalMessageSignature(new TextEncoder().encode(challengeText(nonce)), signature, { address });
+    await verifyPersonalMessageSignature(new TextEncoder().encode(challenge), signature, { address });
   } catch {
     throw refused;
   }
   return address;
 }
 
+// The WebAuthn signature counter isn't stored: this single-use nonce already stops a passkey answer being replayed.
 /** Marks the challenge used. A second use is refused. */
 async function useChallenge(db: PrismaClient, nonce: string, now: number): Promise<void> {
   await db.suiPasskeyChallenge.deleteMany({ where: { expiresAt: { lt: new Date(now) } } });
@@ -160,15 +169,27 @@ async function useChallenge(db: PrismaClient, nonce: string, now: number): Promi
  */
 export async function completeSuiSignUp(db: PrismaClient, input: SuiSignUpBody, sealed: string | undefined, opts: Opts = {}): Promise<SuiPasskeyOwner> {
   const now = opts.now ?? Date.now();
-  const nonce = openChallenge(sealed, now);
+  const { nonce, text } = openChallenge(sealed, "signup", now);
   const body = parseBody(SuiSignUpBody, input);
-  const address = await checkPasskey(body.signature, body.publicKey, nonce, opts.rp ?? passkeyConfig());
+  const address = await checkPasskey(body.signature, body.publicKey, text, opts.rp ?? passkeyConfig());
+  const linked = new SuiPasskeyError("That passkey is already linked to another Bursr account.");
+  if (body.credentialId) {
+    const holder = await db.suiPasskey.findUnique({ where: { credentialId: body.credentialId }, select: { address: true } });
+    if (holder && holder.address !== address) throw linked;
+  }
   await useChallenge(db, nonce, now);
-  const row = await db.suiPasskey.upsert({
-    where: { address },
-    create: { address, publicKey: body.publicKey, credentialId: body.credentialId ?? null, lastUsedAt: new Date(now) },
-    update: { lastUsedAt: new Date(now), ...(body.credentialId ? { credentialId: body.credentialId } : {}) },
-  });
+  let row;
+  try {
+    row = await db.suiPasskey.upsert({
+      where: { address },
+      create: { address, publicKey: body.publicKey, credentialId: body.credentialId ?? null, lastUsedAt: new Date(now) },
+      update: { lastUsedAt: new Date(now), ...(body.credentialId ? { credentialId: body.credentialId } : {}) },
+    });
+  } catch (e) {
+    // Another sign-up linked this credential ID in the meantime.
+    if ((e as { code?: unknown }).code === "P2002") throw linked;
+    throw e;
+  }
   return { ownerId: suiOwnerId(address), publicKey: row.publicKey, credentialId: row.credentialId };
 }
 
@@ -179,7 +200,7 @@ export async function completeSuiSignUp(db: PrismaClient, input: SuiSignUpBody, 
  */
 export async function completeSuiSignIn(db: PrismaClient, input: SuiSignInBody, sealed: string | undefined, opts: Opts = {}): Promise<SuiPasskeyOwner> {
   const now = opts.now ?? Date.now();
-  const nonce = openChallenge(sealed, now);
+  const { nonce, text } = openChallenge(sealed, "signin", now);
   const body = parseBody(SuiSignInBody, input);
   const candidates = body.candidates.map((c) => ({ ...c, address: new PasskeyPublicKey(c.publicKey).toSuiAddress() }));
   const rows = await db.suiPasskey.findMany({ where: { address: { in: candidates.map((c) => c.address) } } });
@@ -189,7 +210,7 @@ export async function completeSuiSignIn(db: PrismaClient, input: SuiSignInBody, 
   for (const row of rows) {
     for (const c of candidates.filter((x) => x.address === row.address)) {
       try {
-        await checkPasskey(c.signature, row.publicKey, nonce, rp);
+        await checkPasskey(c.signature, row.publicKey, text, rp);
       } catch (e) {
         if (e instanceof SuiPasskeyError) continue;
         throw e;
