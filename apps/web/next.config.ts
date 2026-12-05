@@ -10,10 +10,12 @@ const rootEnv: Record<string, string> = existsSync(rootEnvFile) ? parse(readFile
 // Cache Components is off: every Bursr page shows live data from the local
 // database, so pages render per request (see `connection()` in each page).
 const nextConfig: NextConfig = {
-  // The Stellar edition (BURSR_CHAIN=stellar) shows Stellar wallets; the browser learns it at build time.
+  // The Stellar edition (BURSR_CHAIN=stellar) shows Stellar wallets, the Sui edition
+  // (BURSR_CHAIN=sui) shows Sui passkey wallets; the browser learns it at build time.
   env: {
     NEXT_PUBLIC_BURSR_CHAIN: process.env.BURSR_CHAIN ?? rootEnv.BURSR_CHAIN ?? "near",
     NEXT_PUBLIC_STELLAR_NETWORK: process.env.STELLAR_NETWORK ?? rootEnv.STELLAR_NETWORK ?? "testnet",
+    NEXT_PUBLIC_SUI_NETWORK: process.env.SUI_NETWORK ?? rootEnv.SUI_NETWORK ?? "testnet",
   },
   // Pages were renamed to match the menu; old links (e.g. in Telegram messages) still work.
   async redirects() {

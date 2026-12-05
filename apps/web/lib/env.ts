@@ -74,7 +74,9 @@ const EnvSchema = z.object({
 
   // Which chain live mode runs on. "stellar": the Stellar edition (testnet): owners sign in with a Stellar
   // wallet and each business's Soroban vault (contracts/bursr-stellar-vault) holds its USDC and enforces the rules.
-  BURSR_CHAIN: z.enum(["near", "stellar"]).default("near"),
+  // "sui": the Sui edition (testnet): owners sign in with a passkey and each business's Move vault
+  // (contracts/bursr-sui-vault) holds its USDC and enforces the rules.
+  BURSR_CHAIN: z.enum(["near", "stellar", "sui"]).default("near"),
   // testnet (default) or mainnet. Contract IDs and URLs per network: lib/stellar-network.ts.
   STELLAR_NETWORK: z.enum(["testnet", "mainnet"]).default("testnet"),
   // Overrides; empty means the network's own (mainnet has no public default RPC: set STELLAR_RPC_URL).
@@ -109,6 +111,18 @@ const EnvSchema = z.object({
   LINQ_API_SECRET: optional,
   // The uploaded vault wasm (public, not a secret). Each business deploys its own vault from it.
   STELLAR_VAULT_WASM_HASH: z.string().default("947b22793dfd1a660bd486f9b3aec2448f892d10f4950064e880b02d76b363d4"),
+
+  // --- Sui edition (testnet only this milestone) ---
+  // testnet (default) or mainnet. URLs and the USDC type per network: lib/sui-network.ts.
+  SUI_NETWORK: z.enum(["testnet", "mainnet"]).default("testnet"),
+  // Overrides; empty means the network's own default (https://fullnode.{network}.sui.io:443).
+  SUI_GRPC_URL: optional,
+  // The published vault package id. Empty on testnet reads contracts/bursr-sui-vault/testnet.json;
+  // mainnet has no published package yet, so it must be set there (or live Sui on mainnet refuses).
+  SUI_VAULT_PACKAGE_ID: optional,
+  // Bursr's sponsor account (a `suiprivkey…` string): pays every network fee for owner and agent
+  // transactions on Sui, sponsoring them (it never sends an owner call). Required for live Sui.
+  SUI_SPONSOR_SECRET: optional,
 });
 
 export type Env = z.infer<typeof EnvSchema>;
