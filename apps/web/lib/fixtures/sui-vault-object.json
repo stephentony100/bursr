@@ -1,0 +1,45 @@
+{
+  "object": {
+    "objectId": "0x52b180b4a1ef8d563cb79b5346bc37d1eaf4e74e3221ff60bd05890e6a1d27ba",
+    "version": "1115892333",
+    "digest": "J5NrKxTvpnfPnMLKzinWsZeo3oHD9Nm36YoScEnZc74Y",
+    "owner": {
+      "$kind": "Shared",
+      "Shared": {
+        "initialSharedVersion": "1"
+      }
+    },
+    "type": "0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628::vault::Vault<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+    "json": {
+      "agent": "0x6a411cdf68903689e7f8039dd84c0a93e7947ac8112e8b47c51038611a3815bf",
+      "balance": "0",
+      "frozen": false,
+      "id": "0x52b180b4a1ef8d563cb79b5346bc37d1eaf4e74e3221ff60bd05890e6a1d27ba",
+      "max_balance": "500000000",
+      "orders": {
+        "id": "0x7888361aac328ab75ba528b7b89f4c54320c15bbfae06936e32ac239396d63f5",
+        "size": "2"
+      },
+      "owners": {
+        "contents": [
+          "0xa4799310895904ab8f3ce43131b67454418ef7f892d533712e8cdb9917b46691"
+        ]
+      },
+      "payees": {
+        "contents": [
+          "0xa4799310895904ab8f3ce43131b67454418ef7f892d533712e8cdb9917b46691"
+        ]
+      },
+      "per_payment_cap": "30000000",
+      "spent_in_window": "40000000",
+      "tz_shifted_min": "900",
+      "used_keys": {
+        "id": "0x6523116ec9694e7a3c7c5a8030455e7841149fa5329d2c51367d030e78a2c6d7",
+        "size": "3"
+      },
+      "version": "1",
+      "weekly_cap": "60000000",
+      "window_start_ms": "1796409575320"
+    }
+  }
+}
