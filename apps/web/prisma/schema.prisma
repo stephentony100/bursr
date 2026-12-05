@@ -298,6 +298,31 @@ model StellarPasskey {
   @@index([contractId])
 }
 
+/// Sui edition: an owner's passkey (secp256r1, Sui SIP-9). The passkey is the
+/// owner's Sui address (`sui:0x…` owner ID), derived from its public key.
+/// Bursr keeps the public key so sign-in takes one passkey prompt. Shared by
+/// every business, like StellarPasskey: sign-in looks a passkey up before any
+/// business is known. Public data only; the private key never leaves the
+/// owner's device.
+model SuiPasskey {
+  /// The owner's Sui address (0x + 64 hex), from the public key.
+  address      String    @id
+  /// 33-byte compressed secp256r1 public key, base64.
+  publicKey    String
+  /// WebAuthn credential ID, base64url (lets the browser ask for this passkey by name).
+  credentialId String?   @unique
+  label        String?
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+}
+
+/// Sui passkey challenges already used (lib/sui-passkey.ts), so each one
+/// signs in once. Rows past expiresAt are cleared as new ones are used.
+model SuiPasskeyChallenge {
+  nonce     String   @id
+  expiresAt DateTime
+}
+
 /// Naira in and out (lib/ramp.ts): one order to add money from naira ("on")
 /// or cash out to a bank ("off"). Amounts are integers: USD in micro-dollars,
 /// naira in kobo.
