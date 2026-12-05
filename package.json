@@ -28,6 +28,7 @@
     "bot": "npm run bot -w apps/web",
     "stellar:e2e": "npm run stellar:e2e -w apps/web",
     "stellar:fee-e2e": "npm run stellar:fee-e2e -w apps/web",
+    "sui:app:e2e": "npm run sui:app:e2e -w apps/web --",
     "vault:sui:build": "cd contracts/bursr-sui-vault && sui move build",
     "vault:sui:test": "cd contracts/bursr-sui-vault && sui move test",
     "vault:sui:e2e": "node contracts/bursr-sui-vault/scripts/testnet-e2e.mjs"

@@ -27,7 +27,8 @@
     "verify:ai": "tsx scripts/verify-ai.ts",
     "bot": "tsx scripts/bot.ts",
     "stellar:e2e": "tsx scripts/stellar-e2e.ts",
-    "stellar:fee-e2e": "tsx scripts/stellar-fee-e2e.ts"
+    "stellar:fee-e2e": "tsx scripts/stellar-fee-e2e.ts",
+    "sui:app:e2e": "tsx scripts/sui-app-e2e.ts"
   },
   "dependencies": {
     "@albedo-link/intent": "0.12.0",

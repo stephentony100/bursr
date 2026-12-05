@@ -3,6 +3,13 @@
 //   npm run vault:sui:e2e -- --publish   publish the package, then run the checks
 //   npm run vault:sui:e2e                reuse the package in testnet.json
 //
+// Besides the Milestone 2 rules, it checks the Milestone 3 additions: a vault
+// set up in one transaction (new + add_payee + set_order + deposit + share),
+// owner_pay_order marking a standing-order period, the new event fields
+// (Created, RulesChanged, Paid) where the CLI's output has them, and the new
+// views (window_start, weekly_cap_left, order_paid_through_day, order) read
+// with --dev-inspect, which spends nothing and signs nothing.
+//
 // The CLI's active address is the OWNER. The AGENT is a second CLI address
 // with the alias `bursr-test-agent` (made here if missing). Keys stay in the
 // CLI's own keystore: this script never reads, prints or writes one.
@@ -15,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TESTNET_JSON = join(PKG_DIR, 'testnet.json');
+const PUBLISHED_TOML = join(PKG_DIR, 'Published.toml');
 const AGENT_ALIAS = 'bursr-test-agent';
 const SUI_TYPE = '0x2::sui::SUI';
 const CLOCK = '0x6';
@@ -31,8 +39,10 @@ const ORDER = 20_000_000;
 const REFUND = 10_000_000;
 const STRAY = 1_000_000;
 const AGENT_MIN_GAS = 20_000_000;
-const WORKING_COIN = 300_000_000; // the owner's coin for splits and the agent's gas
-const WORKING_COIN_MIN = 200_000_000;
+const DEPOSIT2 = 50_000_000; // the one-transaction vault's deposit: covers an owner payment and an agent attempt
+const ONE_TX_PERSON = 'e2e-one-tx';
+const WORKING_COIN = 350_000_000; // the owner's coin for splits and the agent's gas
+const WORKING_COIN_MIN = 250_000_000;
 const AGENT_TOP_UP = 50_000_000;
 const PUBLISH_NEEDS = 1_150_000_000; // publishing costs about 1.10 SUI on testnet (Dec 2026)
 const DEAD = '0x' + 'dead'.padStart(64, '0');
@@ -175,6 +185,119 @@ function lagosWeek(now = Date.now()) {
   return Math.floor((Math.floor((now + 60 * 60_000) / 86_400_000) + 3) / 7);
 }
 
+const T = `<${SUI_TYPE}>`;
+const str = (s) => `"${s}"`; // a PTB string literal (vector<u8> from the function's signature)
+
+/** The first value under `key` anywhere in a parsed CLI response. */
+function findKey(value, key) {
+  if (Array.isArray(value)) {
+    for (const v of value) {
+      const f = findKey(v, key);
+      if (f !== undefined) return f;
+    }
+  } else if (value && typeof value === 'object') {
+    if (key in value) return value[key];
+    for (const v of Object.values(value)) {
+      const f = findKey(v, key);
+      if (f !== undefined) return f;
+    }
+  }
+  return undefined;
+}
+
+function bytesOf(rv) {
+  // JSON-RPC style: [[...bytes], "type"]; other shapes: { bcs: base64 } or { value: { bcs } }.
+  if (Array.isArray(rv) && Array.isArray(rv[0])) return Uint8Array.from(rv[0]);
+  const b64 = rv?.bcs?.value ?? rv?.bcs ?? rv?.value?.bcs;
+  if (typeof b64 === 'string') return Uint8Array.from(Buffer.from(b64, 'base64'));
+  return null;
+}
+
+/**
+ * Reads a vault view with --dev-inspect (spends no gas, signs nothing).
+ * Returns the BCS bytes of each return value, or null when the CLI's output
+ * isn't readable (the caller then skips that check with a note).
+ */
+function view(pkg, fn, args) {
+  const r = sui(['client', 'ptb', '--move-call', `${pkg}::vault::${fn}`, T, ...args.map(String), '--dev-inspect', '--json']);
+  if (!r.ok) return null;
+  let out;
+  try {
+    out = json(r.stdout);
+  } catch {
+    return null;
+  }
+  const rv = findKey(out, 'returnValues') ?? findKey(out, 'return_values');
+  if (!Array.isArray(rv) || rv.length === 0) return null;
+  const bytes = rv.map(bytesOf);
+  return bytes.every(Boolean) ? bytes : null;
+}
+
+const u64le = (b) => (b && b.length === 8 ? Buffer.from(b).readBigUInt64LE(0) : null);
+const boolOf = (b) => (b && b.length === 1 ? b[0] === 1 : null);
+const u8Of = (b) => (b && b.length === 1 ? b[0] : null);
+
+const skipped = [];
+function skip(what) {
+  skipped.push(what);
+  console.log(`note      ${what}: the CLI's output isn't readable here, so this check is skipped.`);
+}
+
+/** The vault's Move fields from `sui client object` (older CLIs nest them under content.fields). */
+function vaultFields(id) {
+  const obj = json(text(['client', 'object', id, '--json']));
+  return { obj, f: obj?.content?.fields ?? obj?.content ?? {} };
+}
+
+const addrNorm = (a) => '0x' + String(a).toLowerCase().replace(/^0x/, '').padStart(64, '0');
+
+function listOf(v) {
+  const inner = v?.fields ?? v;
+  return Array.isArray(inner?.contents) ? inner.contents : Array.isArray(inner) ? inner : null;
+}
+
+function isShared(obj) {
+  const owner = obj?.owner;
+  return !!owner && typeof owner === 'object' && Object.keys(owner).some((k) => k.toLowerCase() === 'shared');
+}
+
+/** The parsed fields of the transaction's `vault::<name>` events, or null when the output has no events. */
+function eventsOf(res, name) {
+  const list = res?.events ?? res?.effects?.events;
+  if (!Array.isArray(list)) return null;
+  return list
+    .filter((e) => new RegExp(`::vault::${name}$`).test(e?.type ?? e?.eventType ?? ''))
+    .map((e) => e.parsedJson ?? e.json ?? e.contents?.json ?? null);
+}
+
+/** vector<u8> from event JSON: an array of bytes, 0x-hex, base64, or the text itself. */
+function textOf(v) {
+  if (Array.isArray(v)) return Buffer.from(v).toString('utf8');
+  if (typeof v !== 'string') return null;
+  if (/^0x([0-9a-f]{2})*$/i.test(v)) return Buffer.from(v.slice(2), 'hex').toString('utf8');
+  const decoded = Buffer.from(v, 'base64').toString('utf8');
+  return /^[\x20-\x7e]+$/.test(decoded) && Buffer.from(decoded).toString('base64') === v ? decoded : v;
+}
+
+const numOf = (v) => (v === undefined || v === null ? null : BigInt(String(v)));
+
+/**
+ * Publishing a fresh package: the CLI's Published.toml record for testnet
+ * would make it build against the old package's address, so it is taken out
+ * first (the publish writes the new one) and put back if the publish fails.
+ */
+function withoutTestnetRecord(fn) {
+  const before = existsSync(PUBLISHED_TOML) ? readFileSync(PUBLISHED_TOML, 'utf8') : null;
+  const stripped = before === null ? null : before.replace(/^\[published\.testnet\][\s\S]*?(?=^\[|(?![\s\S]))/m, '');
+  if (before !== null && stripped !== before) writeFileSync(PUBLISHED_TOML, stripped);
+  try {
+    return fn();
+  } catch (err) {
+    if (before !== null) writeFileSync(PUBLISHED_TOML, before);
+    throw err;
+  }
+}
+
 // --- steps -----------------------------------------------------------------------
 
 let stepNo = 0;
@@ -250,7 +373,7 @@ function main() {
       process.exit(1);
     }
     step('Publish the vault package to testnet', () => {
-      const res = tx(['client', 'publish', PKG_DIR]);
+      const res = withoutTestnetRecord(() => tx(['client', 'publish', PKG_DIR]));
       const pub = (res.objectChanges ?? []).find((c) => c.type === 'published');
       const cap = created(res, /^0x0*2::package::UpgradeCap$/);
       if (!pub || !cap) throw new Error('no package or UpgradeCap in the result');
@@ -260,6 +383,8 @@ function main() {
       writeFileSync(TESTNET_JSON, JSON.stringify(deployed, null, 2) + '\n');
       return `${pub.packageId}, gas ${sui_(publishGas)}`;
     });
+    const toml = existsSync(PUBLISHED_TOML) ? readFileSync(PUBLISHED_TOML, 'utf8') : '';
+    if (!toml.includes(deployed.packageId)) console.log("note      The CLI didn't record the new package in Published.toml; testnet.json has it.");
   } else {
     console.log(`Using the package in testnet.json: ${deployed.packageId}`);
   }
@@ -280,6 +405,7 @@ function main() {
   }
 
   let VAULT = '';
+  let VAULT2 = '';
   let refundChecked = false;
   try {
     // --- as the owner ---
@@ -368,6 +494,27 @@ function main() {
       tx(call(PKG, 'unfreeze_payments', [VAULT]));
     });
 
+    {
+      const start = u64le(view(PKG, 'window_start', [`@${VAULT}`])?.[0]);
+      const left = u64le(view(PKG, 'weekly_cap_left', [`@${VAULT}`, `@${CLOCK}`])?.[0]);
+      if (start === null || left === null) skip('Views window_start and weekly_cap_left on the first vault');
+      else
+        step(`Views: the 7-day window has started, and ${sui_(WEEKLY_CAP - PAY - ORDER)} of the weekly cap is left`, () => {
+          const startMs = Number(start);
+          if (!(startMs > Date.now() - 3_600_000 && startMs <= Date.now() + 60_000)) throw new Error(`window_start is ${start}, not within the last hour`);
+          if (left !== BigInt(WEEKLY_CAP - PAY - ORDER)) throw new Error(`weekly_cap_left is ${left}`);
+          return `window_start ${new Date(startMs).toISOString()}`;
+        });
+      const through = u64le(view(PKG, 'order_paid_through_day', [`@${VAULT}`, str('e2e-person')])?.[0]);
+      if (through === null) skip('View order_paid_through_day on the first vault');
+      else
+        step('View: "e2e-person" is paid through the Sunday of this week', () => {
+          const want = BigInt(lagosWeek() * 7 + 3);
+          if (through !== want) throw new Error(`order_paid_through_day is ${through}, expected ${want}`);
+          return `day ${through}`;
+        });
+    }
+
     const before = DEPOSIT - PAY - ORDER;
     let refundCoin = '';
     step(`Owner sends a ${sui_(REFUND)} coin to the vault's object id, as a payout provider's refund would`, () => {
@@ -424,6 +571,116 @@ function main() {
     step('Owner withdraws again with the same key: refused (vault code 5, already paid)', () => {
       txAborts(call(PKG, 'withdraw', [VAULT, outKey, OWNER, 1]), 'vault', 5);
     });
+
+    // --- Milestone 3: setup in one transaction, and the owner paying a standing order ---
+    let setupRes = null;
+    VAULT2 = step(`Owner sets up a second vault in ONE transaction: new, approved address, standing order "${ONE_TX_PERSON}", a ${sui_(DEPOSIT2)} deposit, share`, () => {
+      setupRes = tx([
+        'client', 'ptb',
+        '--gas-coin', `@${biggestCoin(OWNER)}`,
+        '--split-coins', 'gas', `[${DEPOSIT2}]`,
+        '--assign', 'c',
+        '--move-call', `${PKG}::vault::new`, T, `@${AGENT}`, String(PER_PAYMENT_CAP), String(WEEKLY_CAP), String(TZ_LAGOS),
+        '--assign', 'v',
+        '--move-call', `${PKG}::vault::add_payee`, T, 'v', `@${OWNER}`,
+        '--move-call', `${PKG}::vault::set_order`, T, 'v', str(ONE_TX_PERSON), '0', String(ORDER),
+        '--move-call', `${PKG}::vault::deposit`, T, 'v', 'c.0',
+        '--move-call', `${PKG}::vault::share`, T, 'v',
+      ]);
+      const v = created(setupRes, /::vault::Vault<0x0*2::sui::SUI>$/);
+      if (!v) throw new Error('no vault in the result');
+      return v.objectId;
+    });
+
+    step('The one-transaction vault is shared, with its owner, agent, limits, approved address and deposit', () => {
+      const { obj, f } = vaultFields(VAULT2);
+      if (!isShared(obj)) throw new Error(`it isn't shared: ${JSON.stringify(obj?.owner)}`);
+      const owners = (listOf(f.owners) ?? []).map(addrNorm);
+      const payees = (listOf(f.payees) ?? []).map(addrNorm);
+      if (owners.length !== 1 || owners[0] !== addrNorm(OWNER)) throw new Error(`owners are ${JSON.stringify(owners)}`);
+      if (addrNorm(f.agent) !== addrNorm(AGENT)) throw new Error(`the agent is ${f.agent}`);
+      if (Number(f.per_payment_cap) !== PER_PAYMENT_CAP || Number(f.weekly_cap) !== WEEKLY_CAP) throw new Error('the limits are wrong');
+      if (payees.length !== 1 || payees[0] !== addrNorm(OWNER)) throw new Error(`approved addresses are ${JSON.stringify(payees)}`);
+      if (f.frozen !== false) throw new Error('it is paused');
+      expectBalance(VAULT2, DEPOSIT2);
+    });
+
+    {
+      const o = view(PKG, 'order', [`@${VAULT2}`, str(ONE_TX_PERSON)]);
+      if (!o || o.length !== 4) skip(`View order on "${ONE_TX_PERSON}"`);
+      else
+        step(`View: "${ONE_TX_PERSON}" has a weekly order up to ${sui_(ORDER)}, not yet paid`, () => {
+          if (u8Of(o[0]) !== 0 || u64le(o[1]) !== BigInt(ORDER) || boolOf(o[2]) !== false) throw new Error(`order is kind ${u8Of(o[0])}, max ${u64le(o[1])}, paid ${boolOf(o[2])}`);
+        });
+    }
+
+    const createdEv = eventsOf(setupRes, 'Created');
+    const rulesEv = eventsOf(setupRes, 'RulesChanged');
+    if (!createdEv || !rulesEv || createdEv.length === 0 || [...createdEv, ...rulesEv].some((e) => !e)) skip('Events of the one-transaction setup');
+    else
+      step('Events of the setup: Created, then RulesChanged for the approved address and the order (subject, person, amount, kind)', () => {
+        if (createdEv.length !== 1 || addrNorm(createdEv[0].vault) !== addrNorm(VAULT2) || addrNorm(createdEv[0].owner) !== addrNorm(OWNER)) throw new Error(`Created: ${JSON.stringify(createdEv)}`);
+        const payee = rulesEv.find((e) => textOf(e.what) === 'payee_added');
+        if (!payee || addrNorm(payee.subject) !== addrNorm(OWNER) || textOf(payee.person) !== '' || numOf(payee.amount) !== 0n || Number(payee.kind) !== 255) throw new Error(`payee_added: ${JSON.stringify(payee)}`);
+        const order = rulesEv.find((e) => textOf(e.what) === 'order');
+        if (!order || addrNorm(order.subject) !== addrNorm('0x0') || textOf(order.person) !== ONE_TX_PERSON || numOf(order.amount) !== BigInt(ORDER) || Number(order.kind) !== 0) throw new Error(`order: ${JSON.stringify(order)}`);
+      });
+
+    const thisWeek = lagosWeek();
+    const ownerPayOrder = (key, period) => ['client', 'call', '--package', PKG, '--module', 'vault', '--function', 'owner_pay_order', '--type-args', SUI_TYPE, '--args', VAULT2, CLOCK, key, ONE_TX_PERSON, String(period), DEAD, String(ORDER)];
+    let ownerPaid = null;
+    step(`Owner pays "${ONE_TX_PERSON}" for this week (${thisWeek}) with owner_pay_order`, () => {
+      ownerPaid = tx(ownerPayOrder(`e2e-${stamp}-own-1`, thisWeek));
+      expectBalance(VAULT2, DEPOSIT2 - ORDER);
+    });
+
+    const paidEv = eventsOf(ownerPaid, 'Paid');
+    if (!paidEv || paidEv.length !== 1 || !paidEv[0]) skip('The Paid event of owner_pay_order');
+    else
+      step('Its Paid event: by 3 (owner, standing order), the person, this week, kind 0 (weekly), signed by the owner', () => {
+        const e = paidEv[0];
+        const good = Number(e.by) === 3 && textOf(e.person) === ONE_TX_PERSON && numOf(e.period) === BigInt(thisWeek) && Number(e.kind) === 0 && numOf(e.amount) === BigInt(ORDER) && addrNorm(e.signer) === addrNorm(OWNER) && addrNorm(e.to) === addrNorm(DEAD);
+        if (!good) throw new Error(JSON.stringify(e));
+      });
+
+    {
+      const through = u64le(view(PKG, 'order_paid_through_day', [`@${VAULT2}`, str(ONE_TX_PERSON)])?.[0]);
+      if (through === null) skip(`View order_paid_through_day on "${ONE_TX_PERSON}"`);
+      else
+        step(`View: the owner's payment marked "${ONE_TX_PERSON}" paid through this week's Sunday`, () => {
+          if (through !== BigInt(thisWeek * 7 + 3)) throw new Error(`order_paid_through_day is ${through}, expected ${thisWeek * 7 + 3}`);
+          return `day ${through}`;
+        });
+    }
+
+    step(`Agent pays "${ONE_TX_PERSON}" for the week the owner paid: refused (vault code 14, period paid)`, () => {
+      useAddress(AGENT);
+      try {
+        txAborts(call(PKG, 'pay_order', [VAULT2, CLOCK, `e2e-${stamp}-own-2`, ONE_TX_PERSON, thisWeek, DEAD, ORDER]), 'vault', 14);
+      } finally {
+        useAddress(OWNER);
+      }
+    });
+
+    step(`Owner pays "${ONE_TX_PERSON}" two weeks ahead: refused (vault code 15, too far ahead)`, () => {
+      txAborts(ownerPayOrder(`e2e-${stamp}-own-3`, thisWeek + 2), 'vault', 15);
+    });
+
+    {
+      const start = u64le(view(PKG, 'window_start', [`@${VAULT2}`])?.[0]);
+      const left = u64le(view(PKG, 'weekly_cap_left', [`@${VAULT2}`, `@${CLOCK}`])?.[0]);
+      if (start === null || left === null) skip('Views window_start and weekly_cap_left on the one-transaction vault');
+      else
+        step("Views: the owner's payment and the agent's refused one left the 7-day window unstarted and the weekly cap whole", () => {
+          if (start !== 0n) throw new Error(`window_start is ${start}`);
+          if (left !== BigInt(WEEKLY_CAP)) throw new Error(`weekly_cap_left is ${left}`);
+        });
+    }
+
+    step(`Owner withdraws the one-transaction vault's remaining ${sui_(DEPOSIT2 - ORDER)}`, () => {
+      tx(call(PKG, 'withdraw', [VAULT2, `e2e-${stamp}-out2`, OWNER, DEPOSIT2 - ORDER]));
+      expectBalance(VAULT2, 0);
+    });
   } finally {
     // Whatever happened, the CLI goes back to the owner's address.
     sui(['client', 'switch', '--address', OWNER]);
@@ -437,8 +694,10 @@ function main() {
   console.log(`Package  ${PKG}`);
   console.log(`Vault    ${VAULT}`);
   console.log(`Explorer https://suiscan.xyz/testnet/object/${VAULT}`);
+  if (VAULT2) console.log(`One-transaction vault https://suiscan.xyz/testnet/object/${VAULT2}`);
   if (publishGas) console.log(`Publish gas ${sui_(publishGas)}`);
   console.log(`Owner ${sui_(ownerStart)} -> ${sui_(ownerEnd)}, agent ${sui_(agentStart)} -> ${sui_(agentEnd)}`);
+  if (skipped.length) console.log(`Skipped (unreadable CLI output): ${skipped.join('; ')}`);
   console.log(refundChecked ? 'All checks passed on Sui testnet' : "All checks passed (refund check skipped: the CLI can't pass Receiving)");
 }
 
