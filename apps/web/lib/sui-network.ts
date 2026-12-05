@@ -13,6 +13,8 @@ export interface SuiNetwork {
   grpcUrl: string;
   graphqlUrl: string;
   packageId: string;
+  /** The package id as first published. Vault types (`<id>::vault::Vault<T>`) keep it across upgrades. */
+  originalPackageId: string;
   usdcType: string;
   explorer: (kind: SuiExplorerKind, id: string) => string;
 }
@@ -36,6 +38,7 @@ export function suiNetwork(): SuiNetwork {
     grpcUrl,
     graphqlUrl,
     packageId,
+    originalPackageId: env.SUI_VAULT_ORIGINAL_PACKAGE_ID ?? packageId,
     usdcType: SUI_USDC_TYPES[network],
     explorer: (kind, id) => `https://suiscan.xyz/${network}/${kind}/${id}`,
   };

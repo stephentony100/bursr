@@ -1,8 +1,8 @@
 import { SuiGrpcClient } from "@mysten/sui/grpc";
-import type { SuiClientTypes } from "@mysten/sui/client";
+import { ObjectError, type SuiClientTypes } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
-import { normalizeSuiAddress } from "@mysten/sui/utils";
+import { isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { readEnv } from "./env";
 import { suiNetwork } from "./sui-network";
 import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./sui-vault";
@@ -13,15 +13,32 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 // signatures, and pulls in USDC sent to the vault's address. It never decides
 // anything: the vault enforces the rules.
 //
-// Sponsor key rules: it signs only the exact bytes built here, and it is never
-// the sender of an owner call. The one exception is sweepIntoVault, which only
-// calls vault::receive_refund (it can only add money to the vault).
+// Sponsor key rules:
+// - it signs only the exact bytes built here, after checking them: only calls
+//   into Bursr's vault package (and a few coin commands on the owner's own
+//   inputs), nothing touching the gas coin, no money drawn from anyone's
+//   balance but the sender's, gas paid from its address balance within
+//   SUI_GAS_BUDGET;
+// - it is never the sender of an owner call. The one exception is
+//   sweepIntoVault, which only calls vault::receive_refund (it can only add
+//   money to the vault) and draws nothing from any balance.
 // Never log keys, signatures or transaction bytes.
+//
+// What the sweep can't pull in (a limit of the contract, whose receive_refund
+// takes a Coin<USDC> object): USDC sent with `send_funds` to the vault's
+// address balance rather than as a Coin, and coins other than USDC. Both stay
+// at the vault's address.
 
 /** The most network fee Bursr allows one transaction to burn: 0.05 SUI. Only what is used is charged. */
 export const SUI_GAS_BUDGET = 50_000_000n;
 /** Most coins pulled in by one sweep; the rest wait for the next one. */
 export const SUI_SWEEP_MAX_COINS = 50;
+/**
+ * The only command kinds the sponsor signs. MoveCall must target Bursr's vault
+ * package; the coin commands only on the owner's own inputs (no command may
+ * touch the gas coin). TransferObjects, Publish and Upgrade are never signed.
+ */
+export const SPONSORED_COMMAND_KINDS: readonly string[] = ["MoveCall", "SplitCoins", "MergeCoins", "MakeMoveVec"];
 
 const READ_TIMEOUT_MS = 20_000;
 const BUILD_TIMEOUT_MS = 30_000;
@@ -75,6 +92,12 @@ async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promi
 
 const sameAddress = (a: string, b: string) => normalizeSuiAddress(a) === normalizeSuiAddress(b);
 
+/** Bursr's vault package ids: the current one and the one first published (they differ after an upgrade). */
+function ourPackages(): Set<string> {
+  const { packageId, originalPackageId } = suiNetwork();
+  return new Set([normalizeSuiAddress(packageId), normalizeSuiAddress(originalPackageId)]);
+}
+
 // --- reading the vault -------------------------------------------------------
 
 export interface SuiVaultState {
@@ -93,15 +116,30 @@ export interface SuiVaultState {
   version: number;
 }
 
-const VAULT_TYPE = /::vault::Vault<.+>$/;
-
-async function getVaultObject(vaultId: string, client: SuiGrpcClient) {
-  const { object } = await client.getObject({
-    objectId: vaultId,
-    include: { json: true },
-    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-  });
-  if (!VAULT_TYPE.test(object.type)) throw new Error(`${vaultId} isn't a Bursr vault.`);
+/** A Bursr vault holding `coinType`: `<original package>::vault::Vault<coinType>`. Look-alikes from other packages, or holding another coin, are refused. */
+async function getVaultObject(vaultId: string, client: SuiGrpcClient, coinType: string) {
+  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
+  let object;
+  try {
+    ({ object } = await client.getObject({
+      objectId: vaultId,
+      include: { json: true },
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    }));
+  } catch (err) {
+    if (err instanceof ObjectError && (err.reason === "notFound" || err.reason === "deleted")) {
+      throw new Error("Your Bursr wallet wasn't found on the network.", { cause: err });
+    }
+    throw new Error("Bursr couldn't read your wallet from the network. Try again in a moment.", { cause: err });
+  }
+  const expected = normalizeStructTag(`${suiNetwork().originalPackageId}::vault::Vault<${coinType}>`);
+  let actual: string | null = null;
+  try {
+    actual = normalizeStructTag(object.type);
+  } catch {
+    // not a struct type at all
+  }
+  if (actual !== expected) throw new Error("That address isn't a Bursr wallet.");
   return object;
 }
 
@@ -122,11 +160,17 @@ function addressSet(value: unknown, field: string): string[] {
   return list.map((a) => normalizeSuiAddress(a));
 }
 
-/** The vault's state, read from the network. */
-export async function readVault(vaultId: string, { client = suiClient() }: ClientOption = {}): Promise<SuiVaultState> {
-  const object = await getVaultObject(vaultId, client);
+/**
+ * The vault's state, read from the network. Only a real Bursr vault holding
+ * `coinType` (USDC unless given; tests inject it) is accepted.
+ */
+export async function readVault(
+  vaultId: string,
+  { client = suiClient(), coinType = suiNetwork().usdcType }: ClientOption & { coinType?: string } = {},
+): Promise<SuiVaultState> {
+  const object = await getVaultObject(vaultId, client, coinType);
   const f = object.json;
-  if (!f) throw new Error(`The vault ${vaultId} came back without its fields.`);
+  if (!f) throw new Error("Your Bursr wallet came back without its details. Try again in a moment.");
   if (typeof f.agent !== "string" || typeof f.frozen !== "boolean") throw new Error("The vault's fields aren't readable.");
   return {
     id: normalizeSuiAddress(object.objectId),
@@ -155,11 +199,63 @@ export interface SuiSponsored {
   digest: string;
 }
 
+function touchesGasCoin(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(touchesGasCoin);
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (obj.$kind === "GasCoin" || "GasCoin" in obj) return true;
+    return Object.values(obj).some(touchesGasCoin);
+  }
+  return false;
+}
+
+type BuiltData = ReturnType<Transaction["getData"]>;
+
+/**
+ * What the sponsor checks in the built transaction before it signs. `onlyCalls`
+ * narrows the MoveCalls further to `module::function` names (the sweep).
+ */
+function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: string[]) {
+  const refuse = (why: string): never => {
+    throw new Error(`Bursr won't pay the fee for this transaction: ${why}`);
+  };
+  if (!data.sender || !sameAddress(data.sender, sender)) refuse("it has the wrong sender.");
+  if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
+  if (data.gasData.payment?.length !== 0) refuse("it pays its fee with coins, not Bursr's balance.");
+  if (!/^\d+$/.test(String(data.gasData.budget ?? "")) || BigInt(data.gasData.budget!) > SUI_GAS_BUDGET) {
+    refuse("its fee limit is too high.");
+  }
+
+  const senderIsSponsor = sameAddress(sender, sponsorAddress);
+  for (const input of data.inputs) {
+    if (input.$kind !== "FundsWithdrawal") continue;
+    // Only the sender's own balance, and never the sponsor's (directly, or as the sender of a sweep).
+    if (input.FundsWithdrawal.withdrawFrom.$kind !== "Sender" || senderIsSponsor) {
+      refuse("it would withdraw money from the sponsor's balance or someone else's.");
+    }
+  }
+
+  const packages = ourPackages();
+  for (const command of data.commands) {
+    if (!SPONSORED_COMMAND_KINDS.includes(command.$kind)) refuse(`it has a ${command.$kind} command.`);
+    if (touchesGasCoin(command)) refuse("it uses the gas coin that pays the fee.");
+    if (command.$kind === "MoveCall") {
+      const call = command.MoveCall;
+      if (!packages.has(normalizeSuiAddress(call.package))) refuse("it calls a package that isn't Bursr's vault.");
+      if (onlyCalls && !onlyCalls.includes(`${call.module}::${call.function}`)) refuse(`it calls ${call.module}::${call.function}.`);
+    } else if (onlyCalls) {
+      refuse(`it has a ${command.$kind} command.`);
+    }
+  }
+}
+
 async function buildAndSponsor(
   tx: Transaction,
   sender: string,
   { client = suiClient(), sponsor = sponsorKeypair() }: SponsorOption,
+  onlyCalls?: string[],
 ): Promise<SuiSponsored> {
+  if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsorAddress = sponsor.toSuiAddress();
   tx.setSender(normalizeSuiAddress(sender));
   tx.setGasOwner(sponsorAddress);
@@ -168,13 +264,7 @@ async function buildAndSponsor(
   const bytes = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
 
   // Check what is about to be signed, after the network filled in the rest.
-  const data = Transaction.from(bytes).getData();
-  if (!data.sender || !sameAddress(data.sender, sender)) throw new Error("The built transaction has the wrong sender.");
-  if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) {
-    throw new Error("The built transaction isn't paid by Bursr's sponsor.");
-  }
-  if (data.gasData.payment?.length !== 0) throw new Error("The built transaction pays its fee with coins, not Bursr's balance.");
-  if (BigInt(data.gasData.budget ?? 0) > SUI_GAS_BUDGET) throw new Error("The built transaction's fee limit is too high.");
+  checkBeforeSigning(Transaction.from(bytes).getData(), sender, sponsorAddress, onlyCalls);
 
   const { signature } = await sponsor.signTransaction(bytes);
   return { bytes, sponsorSignature: signature, digest: await Transaction.from(bytes).getDigest() };
@@ -184,9 +274,11 @@ async function buildAndSponsor(
  * Build an owner transaction sponsored by Bursr: sender = owner, gas owner =
  * sponsor, gas from the sponsor's address balance. Returns the bytes for the
  * passkey to sign and the sponsor's signature over exactly those bytes.
- * Refuses a transaction whose sender is the sponsor.
+ * Refuses a transaction whose sender is the sponsor, or that does anything but
+ * call Bursr's vault package (see checkBeforeSigning).
  */
 export async function buildSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<SuiSponsored> {
+  if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsor = options.sponsor ?? sponsorKeypair();
   if (sameAddress(sender, sponsor.toSuiAddress())) {
     throw new Error("Bursr's sponsor account can't be the sender of an owner's transaction.");
@@ -221,11 +313,15 @@ const VAULT_MODULES = new Set<string>(["vault", "periods"]);
 
 function vaultAbort(error: SuiClientTypes.ExecutionError): { code: number; module: SuiAbortModule } | null {
   // gRPC returns the abort structured; its message ("MoveAbort in 1st command, abort code: 8, in '0x…::vault::…'")
-  // isn't one of the shapes suiAbortCode reads, so prefer the structured fields.
+  // isn't one of the shapes suiAbortCode reads, so read the structured fields, and only from Bursr's package.
   if (error.$kind === "MoveAbort" && error.MoveAbort) {
-    const module = error.MoveAbort.location?.module;
-    const code = Number(error.MoveAbort.abortCode);
-    if (module && VAULT_MODULES.has(module) && Number.isSafeInteger(code)) return { code, module: module as SuiAbortModule };
+    const { location, abortCode } = error.MoveAbort;
+    const code = Number(abortCode);
+    const ours = location?.package ? ourPackages().has(normalizeSuiAddress(location.package)) : false;
+    if (ours && location?.module && VAULT_MODULES.has(location.module) && Number.isSafeInteger(code)) {
+      return { code, module: location.module as SuiAbortModule };
+    }
+    return null;
   }
   return suiAbortCode(error.message);
 }
@@ -239,12 +335,17 @@ export async function executeSigned(
   { client = suiClient() }: ClientOption = {},
 ): Promise<SuiExecuted> {
   if (signatures.length === 0) throw new Error("A Sui transaction needs at least one signature.");
-  const result = await client.executeTransaction({
-    transaction: bytes,
-    signatures,
-    include: EXECUTE_INCLUDE,
-    signal: AbortSignal.timeout(EXECUTE_TIMEOUT_MS),
-  });
+  let result;
+  try {
+    result = await client.executeTransaction({
+      transaction: bytes,
+      signatures,
+      include: EXECUTE_INCLUDE,
+      signal: AbortSignal.timeout(EXECUTE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new Error("The network refused the transaction. Nothing was paid.", { cause: err });
+  }
 
   if (result.$kind === "FailedTransaction") {
     const failed = result.FailedTransaction;
@@ -254,10 +355,18 @@ export async function executeSigned(
       const refusal = refusalForSuiVaultError(abort.code);
       throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
     }
-    throw new Error(`The Sui transaction failed: ${error?.message ?? "unknown error"} (${failed.digest}).`);
+    throw new Error(`The network refused the transaction (${failed.digest}).`, {
+      cause: new Error(error?.message ?? "unknown error"),
+    });
   }
 
-  const settled = await client.waitForTransaction({ result, include: EXECUTE_INCLUDE, timeout: WAIT_TIMEOUT_MS });
+  let settled;
+  try {
+    settled = await client.waitForTransaction({ result, include: EXECUTE_INCLUDE, timeout: WAIT_TIMEOUT_MS });
+  } catch (err) {
+    // It was accepted; only the confirmation is late. Don't call it a failure.
+    throw new Error(`Sent, but the network hasn't confirmed it yet (${result.Transaction.digest}).`, { cause: err });
+  }
   const tx = settled.Transaction ?? result.Transaction;
   const types = tx.objectTypes ?? {};
   return {
@@ -271,25 +380,52 @@ export async function executeSigned(
 
 // --- pulling in USDC sent to the vault's address ---------------------------------
 
+export interface SuiSweep {
+  swept: number;
+  amount: bigint;
+  /** More coins are waiting than one sweep takes. */
+  more: boolean;
+}
+
+const sweeps = new Map<string, Promise<SuiSweep>>();
+
 /**
  * Bursr calls vault::receive_refund for every Coin<USDC> sent to the vault's
  * address (anyone may call it; it only adds money). Bursr is sender and gas
- * owner here, paying the fee. Up to SUI_SWEEP_MAX_COINS per run.
+ * owner here, paying the fee. Up to SUI_SWEEP_MAX_COINS per run. One sweep per
+ * vault at a time in this process: a second call joins the one running.
  */
-export async function sweepIntoVault(vaultId: string, options: SponsorOption = {}): Promise<{ swept: number; amount: bigint }> {
+export function sweepIntoVault(vaultId: string, options: SponsorOption = {}): Promise<SuiSweep> {
+  if (!isValidSuiObjectId(vaultId)) return Promise.reject(new Error("That isn't a Bursr wallet address."));
+  const key = normalizeSuiAddress(vaultId);
+  const running = sweeps.get(key);
+  if (running) return running;
+  const sweep = sweepOnce(vaultId, options).finally(() => sweeps.delete(key));
+  sweeps.set(key, sweep);
+  return sweep;
+}
+
+async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSweep> {
   const client = options.client ?? suiClient();
   const { packageId, usdcType } = suiNetwork();
   // listCoins is listOwnedObjects filtered to 0x2::coin::Coin<usdcType>, with each coin's balance typed.
-  const { objects: coins } = await client.listCoins({
-    owner: vaultId,
-    coinType: usdcType,
-    limit: SUI_SWEEP_MAX_COINS,
-    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-  });
-  if (coins.length === 0) return { swept: 0, amount: 0n };
+  let page;
+  try {
+    page = await client.listCoins({
+      owner: vaultId,
+      coinType: usdcType,
+      limit: SUI_SWEEP_MAX_COINS,
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new Error("Bursr couldn't check for money sent to your wallet. Try again in a moment.", { cause: err });
+  }
+  const coins = page.objects.slice(0, SUI_SWEEP_MAX_COINS);
+  const more = page.hasNextPage || page.objects.length > coins.length;
+  if (coins.length === 0) return { swept: 0, amount: 0n, more: false };
 
-  const vault = await getVaultObject(vaultId, client);
-  if (vault.owner.$kind !== "Shared") throw new Error(`The vault ${vaultId} isn't shared.`);
+  const vault = await getVaultObject(vaultId, client, usdcType);
+  if (vault.owner.$kind !== "Shared") throw new Error("That address isn't a Bursr wallet.");
   const initialSharedVersion = vault.owner.Shared.initialSharedVersion;
 
   const sponsor = options.sponsor ?? sponsorKeypair();
@@ -297,15 +433,20 @@ export async function sweepIntoVault(vaultId: string, options: SponsorOption = {
   const vaultArg = tx.sharedObjectRef({ objectId: vaultId, initialSharedVersion, mutable: true });
   let amount = 0n;
   for (const coin of coins) {
+    if (typeof coin.balance !== "string" || !/^\d+$/.test(coin.balance)) {
+      throw new Error("A coin sent to your wallet has a balance Bursr can't read.");
+    }
+    amount += BigInt(coin.balance);
     tx.moveCall({
       target: `${packageId}::vault::receive_refund`,
       typeArguments: [usdcType],
       arguments: [vaultArg, tx.receivingRef({ objectId: coin.objectId, version: coin.version, digest: coin.digest })],
     });
-    amount += BigInt(coin.balance);
   }
 
-  const { bytes, sponsorSignature } = await buildAndSponsor(tx, sponsor.toSuiAddress(), { client, sponsor });
+  const { bytes, sponsorSignature } = await buildAndSponsor(tx, sponsor.toSuiAddress(), { client, sponsor }, [
+    "vault::receive_refund",
+  ]);
   await executeSigned(bytes, [sponsorSignature], { client });
-  return { swept: coins.length, amount };
+  return { swept: coins.length, amount, more };
 }

@@ -50,6 +50,19 @@ describe("sui network", () => {
     });
   });
 
+  it("the original package id (the one vault types are named after) is the package id unless overridden", () => {
+    withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: undefined, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
+      expect(suiNetwork().originalPackageId).toBe(testnetDeploy.packageId);
+    });
+    withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: "0xupgraded", SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
+      expect(suiNetwork().originalPackageId).toBe("0xupgraded");
+    });
+    withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: "0xupgraded", SUI_VAULT_ORIGINAL_PACKAGE_ID: "0xfirst" }, () => {
+      expect(suiNetwork().packageId).toBe("0xupgraded");
+      expect(suiNetwork().originalPackageId).toBe("0xfirst");
+    });
+  });
+
   it("refuses mainnet without a package id, since none is published yet", () => {
     withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: undefined }, () => {
       expect(() => suiNetwork()).toThrow(/SUI_VAULT_PACKAGE_ID/);

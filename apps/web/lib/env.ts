@@ -120,6 +120,8 @@ const EnvSchema = z.object({
   // The published vault package id. Empty on testnet reads contracts/bursr-sui-vault/testnet.json;
   // mainnet has no published package yet, so it must be set there (or live Sui on mainnet refuses).
   SUI_VAULT_PACKAGE_ID: optional,
+  // The package id as first published: vault types keep this id across upgrades. Empty means the package id.
+  SUI_VAULT_ORIGINAL_PACKAGE_ID: optional,
   // Bursr's sponsor account (a `suiprivkey…` string): pays every network fee for owner and agent
   // transactions on Sui, sponsoring them (it never sends an owner call). Required for live Sui.
   SUI_SPONSOR_SECRET: optional,
