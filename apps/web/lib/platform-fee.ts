@@ -2,6 +2,7 @@ import type { PrismaClient } from "./generated/prisma/client";
 import { getBusiness } from "./store";
 import { readEnv } from "./env";
 import { findPayoutToken, payoutTokens } from "./tokens";
+import { isSuiEdition } from "./sui-network";
 
 // Bursr's own fee is the platform's term, set by whoever runs Bursr
 // (BURSAR_FEE_BPS, BURSAR_FEE_ACCOUNT_ID), not by the agent. A business set up
@@ -12,6 +13,8 @@ import { findPayoutToken, payoutTokens } from "./tokens";
 export async function applyPlatformFee(db: PrismaClient): Promise<boolean> {
   const env = readEnv();
   if (env.BURSAR_MODE !== "live" || env.BURSAR_FEE_BPS <= 0 || !env.BURSAR_FEE_ACCOUNT_ID) return false;
+  // The Sui edition (testnet) has no Bursr fee: the fee account is a NEAR account (lib/starter-rules.ts suiStarterRules).
+  if (isSuiEdition()) return false;
   const business = await getBusiness(db);
   if (!business) return false;
   const current = business.rules.fee;

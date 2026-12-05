@@ -24,6 +24,11 @@ import { agentAccount } from "../agent-account";
 import { sealGrant } from "../grant-store";
 import { createTestDb } from "../test-db";
 import { rules } from "../test-fixtures";
+import { setupBusiness } from "../owner-actions";
+import { telegramOwnerSession } from "../owner";
+import { starterRules } from "../starter-rules";
+import { getBusiness } from "../store";
+import { payoutTokens } from "../tokens";
 import { randomBytes } from "node:crypto";
 
 const VAULT_ID = "0x" + "77".repeat(32);
@@ -224,5 +229,28 @@ describe("agentAccount() picks the Sui backend", () => {
 
   it("refuses when there's no wallet row yet", async () => {
     await expect(agentAccount(t.db)).rejects.toThrow("Set up your Bursr wallet first (Limits page).");
+  });
+});
+
+describe("a business set up in the Sui edition shows its vault balance", () => {
+  const t = createTestDb();
+  const keep = { ...process.env };
+  afterAll(() => {
+    process.env = keep;
+    t.close();
+  });
+
+  it("setupBusiness with the starter rules makes the treasury Sui USDC, so the balance reads the vault", async () => {
+    await t.reset();
+    Object.assign(process.env, { BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "testnet" });
+    const owner = telegramOwnerSession("sui:0x" + "ab".repeat(32));
+    await setupBusiness(t.db, owner, { name: "Mama Put", rules: starterRules(await payoutTokens()) });
+    const business = (await getBusiness(t.db))!;
+    expect(business.rules.treasury).toEqual(USDC());
+    expect(business.rules.payoutTokens).toEqual([USDC()]);
+
+    h.readVault.mockResolvedValue(fixtureVault({ balance: 12_340_000n }));
+    const s = await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 }).status();
+    expect(s.balances[business.rules.treasury.assetId]).toBe(12_340_000n);
   });
 });
