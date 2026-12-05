@@ -26,12 +26,9 @@ describe("sui network", () => {
     });
   });
 
-  it("uses Circle's USDC type for each network", () => {
+  it("uses Circle's USDC type on testnet", () => {
     withEnv({ SUI_NETWORK: "testnet" }, () => {
       expect(suiNetwork().usdcType).toBe("0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC");
-    });
-    withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: "0xdeadbeef" }, () => {
-      expect(suiNetwork().usdcType).toBe("0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC");
     });
   });
 
@@ -65,24 +62,20 @@ describe("sui network", () => {
     });
   });
 
-  it("refuses mainnet without a package id, since none is published yet", () => {
+  it("refuses mainnet for now, even with a package id (real money needs the human's OK)", () => {
     withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: undefined }, () => {
-      expect(() => suiNetwork()).toThrow(/SUI_VAULT_PACKAGE_ID/);
+      expect(() => suiNetwork()).toThrow("The Sui edition runs on testnet only for now.");
+    });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: "0xdeadbeef" }, () => {
+      expect(() => suiNetwork()).toThrow("The Sui edition runs on testnet only for now.");
+      expect(() => suiUsdcToken()).toThrow("The Sui edition runs on testnet only for now.");
     });
   });
 
-  it("suiUsdcToken is native USDC for each network, as a PayoutToken", () => {
+  it("suiUsdcToken is native testnet USDC, as a PayoutToken", () => {
     withEnv({ SUI_NETWORK: "testnet" }, () => {
       expect(suiUsdcToken()).toEqual({
         assetId: "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC",
-        symbol: "USDC",
-        chain: "sui",
-        decimals: 6,
-      });
-    });
-    withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: "0xdeadbeef" }, () => {
-      expect(suiUsdcToken()).toEqual({
-        assetId: "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
         symbol: "USDC",
         chain: "sui",
         decimals: 6,
@@ -98,6 +91,18 @@ describe("sui network", () => {
       expect(isSuiEdition()).toBe(false);
     });
     withEnv({ BURSAR_MODE: "live", BURSR_CHAIN: "stellar" }, () => {
+      expect(isSuiEdition()).toBe(false);
+    });
+  });
+
+  it("the live Sui edition refuses mainnet; other editions don't care about SUI_NETWORK", () => {
+    withEnv({ BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet" }, () => {
+      expect(() => isSuiEdition()).toThrow("The Sui edition runs on testnet only for now.");
+    });
+    withEnv({ BURSAR_MODE: "live", BURSR_CHAIN: "near", SUI_NETWORK: "mainnet" }, () => {
+      expect(isSuiEdition()).toBe(false);
+    });
+    withEnv({ BURSAR_MODE: "dry-run", BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet" }, () => {
       expect(isSuiEdition()).toBe(false);
     });
   });

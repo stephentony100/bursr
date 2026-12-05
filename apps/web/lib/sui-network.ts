@@ -25,10 +25,16 @@ const SUI_USDC_TYPES: Record<SuiNetworkName, string> = {
   mainnet: "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
 };
 
-/** The network this build runs on (testnet unless SUI_NETWORK=mainnet). */
+export const SUI_TESTNET_ONLY = "The Sui edition runs on testnet only for now.";
+
+/**
+ * The network this build runs on. Testnet only for now: mainnet would move real
+ * money, which needs the human's explicit OK (AGENTS.md rule 2), so it is refused here.
+ */
 export function suiNetwork(): SuiNetwork {
   const env = readEnv();
   const network = env.SUI_NETWORK;
+  if (network !== "testnet") throw new Error(SUI_TESTNET_ONLY);
   const grpcUrl = env.SUI_GRPC_URL ?? `https://fullnode.${network}.sui.io:443`;
   const graphqlUrl = `https://graphql.${network}.sui.io/graphql`;
   const packageId = env.SUI_VAULT_PACKAGE_ID ?? (network === "testnet" ? testnetDeploy.packageId : undefined);
@@ -53,7 +59,10 @@ export function suiUsdcToken(): PayoutToken {
   return { assetId: suiNetwork().usdcType, symbol: "USDC", chain: "sui", decimals: 6 };
 }
 
+/** True in the live Sui edition. Throws there if SUI_NETWORK isn't testnet (see suiNetwork). */
 export function isSuiEdition(): boolean {
   const env = readEnv();
-  return env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui";
+  const sui = env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui";
+  if (sui && env.SUI_NETWORK !== "testnet") throw new Error(SUI_TESTNET_ONLY);
+  return sui;
 }
