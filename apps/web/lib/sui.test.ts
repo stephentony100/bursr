@@ -521,8 +521,12 @@ describe("readVault", () => {
   const SUI_VAULT = { coinType: SUI }; // the recorded fixture is a Vault<SUI>
 
   it("parses a real testnet vault object", async () => {
+    // The fixture was recorded from the first published package; point the build at it so the exact-type check still runs.
+    const recordedPackage = fixture.object.type.split("::")[0];
     const { client, calls } = fakeClient();
-    const v = await readVault(VAULT_ID, { client, ...SUI_VAULT });
+    const v = await withEnvAsync({ SUI_VAULT_PACKAGE_ID: recordedPackage, SUI_VAULT_ORIGINAL_PACKAGE_ID: recordedPackage }, () =>
+      readVault(VAULT_ID, { client, ...SUI_VAULT }),
+    );
     expect((calls[0].args as any).objectId).toBe(VAULT_ID);
     expect((calls[0].args as any).include).toMatchObject({ json: true });
     expect(v).toEqual({
