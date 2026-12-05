@@ -105,6 +105,8 @@ describe("SuiVaultAccount.status", () => {
     const a = new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
     const s = await a.status();
     expect(s.spentThisWeekUsd).toBe(0n);
+    // The old window's end has passed: the next one starts with the next payment, so there's no reset date to show.
+    expect(s.weekResetsAt).toBeNull();
   });
 
   it("has no reset date when the window never started", async () => {
@@ -186,6 +188,18 @@ describe("SuiVaultAccount.shieldArrivals", () => {
   it("never throws into the engine: a sweep failure comes back as nothing swept", async () => {
     h.sweepIntoVault.mockRejectedValue(new Error("network down"));
     await expect(account().shieldArrivals()).resolves.toEqual([]);
+  });
+
+  it("logs only the error's own message, never its cause chain", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      h.sweepIntoVault.mockRejectedValue(new Error("network down", { cause: { secret: "suiprivkey-should-not-be-logged" } }));
+      await account().shieldArrivals();
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls[0]).toEqual(["Bursr couldn't pull money sent to your Sui wallet into its balance:", "network down"]);
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 

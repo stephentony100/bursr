@@ -43,7 +43,8 @@ export class SuiVaultAccount implements AgentAccount {
       policy: { ...this.cfg.policy, frozen: v.frozen },
       policyRevision: this.cfg.policyRevision,
       spentThisWeekUsd: expired ? 0n : rescale(v.spentInWindow, usdc.decimals, USD_DECIMALS),
-      weekResetsAt: windowStarted ? new Date(windowEndMs) : null,
+      // An expired window has no reset date: the next one starts with the next payment.
+      weekResetsAt: windowStarted && !expired ? new Date(windowEndMs) : null,
       balances: { [usdc.assetId]: v.balance },
     };
   }
@@ -89,7 +90,8 @@ export class SuiVaultAccount implements AgentAccount {
       if (swept.amount <= 0n) return [];
       return [{ asset: usdc.assetId, amount: swept.amount }];
     } catch (e) {
-      console.error("Bursr couldn't pull money sent to your Sui wallet into its balance:", e);
+      // The message only: an error's cause chain could carry request details.
+      console.error("Bursr couldn't pull money sent to your Sui wallet into its balance:", e instanceof Error ? e.message : String(e));
       return [];
     }
   }
