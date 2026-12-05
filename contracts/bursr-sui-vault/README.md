@@ -150,6 +150,7 @@ Gas is paid from one coin or from the address balance, not both, so publishing n
 `testnet.json` holds the published package's public ids:
 
 - Package: `0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628`
+- Original package (`originalPackageId`, which vault types keep across upgrades): the same id until the package is upgraded
 - UpgradeCap: `0x401e99acaa2d63cc69eb44b065c3c4291101827a52c6688281b811ea5e9eecbb`
 - Explorer: https://suiscan.xyz/testnet/object/0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628
 

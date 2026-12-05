@@ -52,7 +52,9 @@ describe("sui network", () => {
 
   it("the original package id (the one vault types are named after) is the package id unless overridden", () => {
     withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: undefined, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
-      expect(suiNetwork().originalPackageId).toBe(testnetDeploy.packageId);
+      // testnet.json records it; today it is the same as the package id (no upgrade yet).
+      expect(testnetDeploy.originalPackageId).toBe(testnetDeploy.packageId);
+      expect(suiNetwork().originalPackageId).toBe(testnetDeploy.originalPackageId);
     });
     withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: "0xupgraded", SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
       expect(suiNetwork().originalPackageId).toBe("0xupgraded");

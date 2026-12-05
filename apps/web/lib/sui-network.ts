@@ -38,7 +38,11 @@ export function suiNetwork(): SuiNetwork {
     grpcUrl,
     graphqlUrl,
     packageId,
-    originalPackageId: env.SUI_VAULT_ORIGINAL_PACKAGE_ID ?? packageId,
+    // testnet.json's record applies only when its package id is the one in use.
+    originalPackageId:
+      env.SUI_VAULT_ORIGINAL_PACKAGE_ID ??
+      (network === "testnet" && !env.SUI_VAULT_PACKAGE_ID ? testnetDeploy.originalPackageId : undefined) ??
+      packageId,
     usdcType: SUI_USDC_TYPES[network],
     explorer: (kind, id) => `https://suiscan.xyz/${network}/${kind}/${id}`,
   };

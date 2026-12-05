@@ -1,7 +1,7 @@
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { ObjectError, type SuiClientTypes } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
-import { Transaction } from "@mysten/sui/transactions";
+import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { readEnv } from "./env";
 import { suiNetwork } from "./sui-network";
@@ -15,7 +15,7 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //
 // Sponsor key rules:
 // - it signs only the exact bytes built here, after checking them: only calls
-//   into Bursr's vault package (and a few coin commands on the owner's own
+//   into Bursr's current vault package (and a few coin commands on the owner's own
 //   inputs), nothing touching the gas coin, no money drawn from anyone's
 //   balance but the sender's, gas paid from its address balance within
 //   SUI_GAS_BUDGET;
@@ -34,8 +34,8 @@ export const SUI_GAS_BUDGET = 50_000_000n;
 /** Most coins pulled in by one sweep; the rest wait for the next one. */
 export const SUI_SWEEP_MAX_COINS = 50;
 /**
- * The only command kinds the sponsor signs. MoveCall must target Bursr's vault
- * package; the coin commands only on the owner's own inputs (no command may
+ * The only command kinds the sponsor signs. MoveCall must target Bursr's
+ * current vault package (never the original id, whose old code may still run); the coin commands only on the owner's own inputs (no command may
  * touch the gas coin). TransferObjects, Publish and Upgrade are never signed.
  */
 export const SPONSORED_COMMAND_KINDS: readonly string[] = ["MoveCall", "SplitCoins", "MergeCoins", "MakeMoveVec"];
@@ -92,7 +92,7 @@ async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promi
 
 const sameAddress = (a: string, b: string) => normalizeSuiAddress(a) === normalizeSuiAddress(b);
 
-/** Bursr's vault package ids: the current one and the one first published (they differ after an upgrade). */
+/** Bursr's vault package ids, current and first published (they differ after an upgrade): for type checks and reading aborts. Calls go to the current one only. */
 function ourPackages(): Set<string> {
   const { packageId, originalPackageId } = suiNetwork();
   return new Set([normalizeSuiAddress(packageId), normalizeSuiAddress(originalPackageId)]);
@@ -235,13 +235,13 @@ function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: str
     }
   }
 
-  const packages = ourPackages();
+  const current = normalizeSuiAddress(suiNetwork().packageId);
   for (const command of data.commands) {
     if (!SPONSORED_COMMAND_KINDS.includes(command.$kind)) refuse(`it has a ${command.$kind} command.`);
-    if (touchesGasCoin(command)) refuse("it uses the gas coin that pays the fee.");
+    if (touchesGasCoin(command)) refuse("it uses the gas coin, which pays the fee.");
     if (command.$kind === "MoveCall") {
       const call = command.MoveCall;
-      if (!packages.has(normalizeSuiAddress(call.package))) refuse("it calls a package that isn't Bursr's vault.");
+      if (normalizeSuiAddress(call.package) !== current) refuse("it calls a package that isn't Bursr's current vault.");
       if (onlyCalls && !onlyCalls.includes(`${call.module}::${call.function}`)) refuse(`it calls ${call.module}::${call.function}.`);
     } else if (onlyCalls) {
       refuse(`it has a ${command.$kind} command.`);
@@ -328,6 +328,61 @@ function vaultAbort(error: SuiClientTypes.ExecutionError): { code: number; modul
 
 const EXECUTE_INCLUDE = { effects: true, events: true, objectTypes: true } as const;
 
+/**
+ * Sent, or maybe sent, but not confirmed either way: a timeout or a dropped
+ * connection. Never tell the owner it failed; call checkOutcome(digest) later.
+ */
+export class SuiOutcomeUnknown extends Error {
+  constructor(
+    readonly digest: string,
+    options?: { cause?: unknown },
+  ) {
+    super("We couldn't confirm the payment yet. It may still go through; we'll check again.", options);
+    this.name = "SuiOutcomeUnknown";
+  }
+}
+
+/**
+ * Whether an executeTransaction throw is the network turning the transaction
+ * down as invalid, so it can't run. The gRPC transport throws an RpcError
+ * (@protobuf-ts/runtime-rpc, read by shape as grpc/transport.ts does) whose
+ * `code` is the gRPC status name. Only INVALID_ARGUMENT is taken as a sure
+ * rejection; timeouts (DEADLINE_EXCEEDED, TimeoutError), CANCELLED,
+ * UNAVAILABLE, INTERNAL, UNKNOWN and plain fetch errors leave the outcome unknown.
+ */
+function isRejection(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: unknown; code?: unknown };
+  return e.name === "RpcError" && e.code === "INVALID_ARGUMENT";
+}
+
+type AnyResult = SuiClientTypes.TransactionResult<typeof EXECUTE_INCLUDE>;
+
+/** What a finished transaction did, or the vault's refusal, or the network's. */
+function outcome(result: AnyResult): SuiExecuted {
+  if (result.$kind === "FailedTransaction") {
+    const failed = result.FailedTransaction;
+    const error = failed.status.success ? null : failed.status.error;
+    const abort = error ? vaultAbort(error) : null;
+    if (abort) {
+      const refusal = refusalForSuiVaultError(abort.code);
+      throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
+    }
+    throw new Error(`The network refused the transaction (${failed.digest}).`, {
+      cause: new Error(error?.message ?? "unknown error"),
+    });
+  }
+  const tx = result.Transaction;
+  const types = tx.objectTypes ?? {};
+  return {
+    digest: tx.digest,
+    created: (tx.effects?.changedObjects ?? [])
+      .filter((o) => o.idOperation === "Created")
+      .map((o) => ({ objectId: o.objectId, type: types[o.objectId] ?? null })),
+    events: (tx.events ?? []).map((e) => ({ type: e.eventType, json: e.json })),
+  };
+}
+
 /** Execute with every signer's signature (owner and sponsor for a sponsored transaction), then wait for it to settle. */
 export async function executeSigned(
   bytes: Uint8Array,
@@ -344,38 +399,36 @@ export async function executeSigned(
       signal: AbortSignal.timeout(EXECUTE_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new Error("The network refused the transaction. Nothing was paid.", { cause: err });
+    if (isRejection(err)) throw new Error("The network refused the transaction. Nothing was paid.", { cause: err });
+    // The digest is the hash of the signed bytes (what Transaction.from(bytes).getDigest() gives), without re-parsing them.
+    throw new SuiOutcomeUnknown(TransactionDataBuilder.getDigestFromBytes(bytes), { cause: err });
   }
 
-  if (result.$kind === "FailedTransaction") {
-    const failed = result.FailedTransaction;
-    const error = failed.status.success ? null : failed.status.error;
-    const abort = error ? vaultAbort(error) : null;
-    if (abort) {
-      const refusal = refusalForSuiVaultError(abort.code);
-      throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
-    }
-    throw new Error(`The network refused the transaction (${failed.digest}).`, {
-      cause: new Error(error?.message ?? "unknown error"),
-    });
-  }
+  if (result.$kind === "FailedTransaction") return outcome(result);
+  return checkOutcome(result.Transaction.digest, { client }, result);
+}
 
-  let settled;
+/**
+ * Wait for a transaction by digest and say what it did: after SuiOutcomeUnknown,
+ * or right after executing. Throws SuiVaultRefusal or a plain error if it
+ * failed, and SuiOutcomeUnknown again if the network still can't confirm it.
+ */
+export async function checkOutcome(
+  digest: string,
+  { client = suiClient() }: ClientOption = {},
+  executed?: AnyResult,
+): Promise<SuiExecuted> {
+  let settled: AnyResult;
   try {
-    settled = await client.waitForTransaction({ result, include: EXECUTE_INCLUDE, timeout: WAIT_TIMEOUT_MS });
+    settled = await client.waitForTransaction({ digest, include: EXECUTE_INCLUDE, timeout: WAIT_TIMEOUT_MS });
   } catch (err) {
-    // It was accepted; only the confirmation is late. Don't call it a failure.
-    throw new Error(`Sent, but the network hasn't confirmed it yet (${result.Transaction.digest}).`, { cause: err });
+    throw new SuiOutcomeUnknown(digest, { cause: err });
   }
-  const tx = settled.Transaction ?? result.Transaction;
-  const types = tx.objectTypes ?? {};
-  return {
-    digest: tx.digest,
-    created: (tx.effects?.changedObjects ?? [])
-      .filter((o) => o.idOperation === "Created")
-      .map((o) => ({ objectId: o.objectId, type: types[o.objectId] ?? null })),
-    events: (tx.events ?? []).map((e) => ({ type: e.eventType, json: e.json })),
-  };
+  // Prefer the settled copy; fall back to what execution returned if the node left fields out.
+  if (settled.$kind === "Transaction" && executed?.$kind === "Transaction" && !settled.Transaction.effects) {
+    return outcome(executed);
+  }
+  return outcome(settled);
 }
 
 // --- pulling in USDC sent to the vault's address ---------------------------------

@@ -4,7 +4,7 @@ import { ObjectError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
-import { buildSponsored, executeSigned, readVault, sponsorKeypair, SuiVaultRefusal, sweepIntoVault } from "./sui";
+import { buildSponsored, checkOutcome, executeSigned, readVault, sponsorKeypair, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
 import { suiNetwork } from "./sui-network";
 
 // No network here: every test injects a fake client that records its calls.
@@ -37,6 +37,22 @@ function withEnv<T>(vars: Record<string, string | undefined>, run: () => T): T {
     process.env = keep;
   }
 }
+
+async function withEnvAsync<T>(vars: Record<string, string | undefined>, run: () => Promise<T>): Promise<T> {
+  const keep = { ...process.env };
+  try {
+    for (const [k, v] of Object.entries(vars)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    return await run();
+  } finally {
+    process.env = keep;
+  }
+}
+
+/** What the gRPC transport throws: an RpcError (from @protobuf-ts) with a gRPC status name as `code`. */
+const rpcError = (code: string, message: string) => Object.assign(new Error(message), { name: "RpcError", code, meta: {} });
 
 /**
  * A stand-in for the gRPC client. Its resolver fills in what the real one asks
@@ -216,6 +232,16 @@ describe("buildSponsored", () => {
       await refusedWithoutSigning(transferTx);
     });
 
+    it("refuses a call to the original package once it differs from the current one (only the current code may run)", async () => {
+      const original = "0x" + "0f".repeat(32);
+      await withEnvAsync({ SUI_VAULT_ORIGINAL_PACKAGE_ID: original }, async () => {
+        const tx = ownerTx();
+        tx.moveCall({ target: `${original}::vault::freeze_payments`, typeArguments: [SUI], arguments: [vaultRef(tx)] });
+        const err = await refusedWithoutSigning(tx);
+        expect(err.message).toMatch(/package/i);
+      });
+    });
+
     it("refuses a TransferObjects command", async () => {
       const tx = ownerTx();
       tx.transferObjects([tx.objectRef({ objectId: "0x" + "c1".repeat(32), version: "5", digest: DIGEST })], OWNER);
@@ -226,7 +252,7 @@ describe("buildSponsored", () => {
       const tx = ownerTx();
       tx.splitCoins(tx.gas, [1]);
       const err = await refusedWithoutSigning(tx);
-      expect(err.message).toMatch(/fee|gas/i);
+      expect(err.message).toMatch(/gas coin/i);
     });
   });
 
@@ -306,11 +332,86 @@ describe("executeSigned", () => {
     expect(String(err.cause?.message ?? err.cause)).toMatch(/InsufficientGas/);
   });
 
-  it("gives a plain error when the network rejects the transaction outright", async () => {
-    const { client } = fakeClient({ executeThrows: new Error("Invalid user signature: bad bytes") });
+  it("says nothing was paid only when the network rejects the transaction as invalid", async () => {
+    const rejected = rpcError("INVALID_ARGUMENT", "Invalid user signature: bad bytes");
+    const { client } = fakeClient({ executeThrows: rejected });
     const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
-    expect(err.message).toMatch(/^The network refused the transaction/);
-    expect(err.cause.message).toMatch(/Invalid user signature/);
+    expect(err).not.toBeInstanceOf(SuiOutcomeUnknown);
+    expect(err.message).toBe("The network refused the transaction. Nothing was paid.");
+    expect(err.cause).toBe(rejected);
+  });
+
+  /** Real transaction bytes, so the digest can be worked out from them. */
+  async function realBytes() {
+    const { client } = fakeClient();
+    return (await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() })).bytes;
+  }
+
+  it.each([
+    ["the call timing out (AbortSignal.timeout)", () => new DOMException("The operation was aborted due to timeout", "TimeoutError")],
+    ["a gRPC deadline", () => rpcError("DEADLINE_EXCEEDED", "The operation was aborted due to timeout")],
+    ["the connection dropping", () => new TypeError("fetch failed")],
+    ["the node being unavailable", () => rpcError("UNAVAILABLE", "upstream connect error")],
+  ])("doesn't claim nothing was paid after %s: the outcome is unknown, with the digest to check", async (_, makeError) => {
+    const bytes = await realBytes();
+    const thrown = makeError();
+    const { client } = fakeClient({ executeThrows: thrown });
+    const err = await executeSigned(bytes, ["A", "B"], { client }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiOutcomeUnknown);
+    expect(err.digest).toBe(await Transaction.from(bytes).getDigest());
+    expect(err.message).toBe("We couldn't confirm the payment yet. It may still go through; we'll check again.");
+    expect(err.message).not.toMatch(/nothing was paid/i);
+    expect(err.cause).toBe(thrown);
+  });
+
+  it("an accepted transaction whose confirmation is late is also unknown, not failed", async () => {
+    const { client } = fakeClient();
+    (client as any).waitForTransaction = async () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    };
+    const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiOutcomeUnknown);
+    expect(err.digest).toBe("DIGEST1");
+  });
+});
+
+describe("checkOutcome", () => {
+  it("waits for the transaction by digest and returns what it did", async () => {
+    const { client, calls } = fakeClient();
+    const out = await checkOutcome("DIGEST1", { client });
+    const wait = calls.find((c) => c.method === "waitForTransaction")!.args as any;
+    expect(wait.digest).toBe("DIGEST1");
+    expect(wait.include).toMatchObject({ effects: true, events: true, objectTypes: true });
+    expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    expect(out.digest).toBe("DIGEST1");
+    expect(out.created).toHaveLength(1);
+  });
+
+  it("reports a vault refusal found on the later check", async () => {
+    const failed = {
+      $kind: "FailedTransaction",
+      FailedTransaction: {
+        digest: "DIGEST4",
+        status: {
+          success: false,
+          error: { $kind: "MoveAbort", message: "MoveAbort", MoveAbort: { abortCode: "3", location: { package: suiNetwork().packageId, module: "vault" } } },
+        },
+      },
+    };
+    const { client } = fakeClient({ executed: failed });
+    const err = await checkOutcome("DIGEST4", { client }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.code).toBe(3);
+  });
+
+  it("is still unknown if the network can't find it yet", async () => {
+    const { client } = fakeClient();
+    (client as any).waitForTransaction = async () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    };
+    const err = await checkOutcome("DIGEST9", { client }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiOutcomeUnknown);
+    expect(err.digest).toBe("DIGEST9");
   });
 });
 

@@ -256,7 +256,7 @@ function main() {
       if (!pub || !cap) throw new Error('no package or UpgradeCap in the result');
       const g = res.effects.gasUsed;
       publishGas = BigInt(g.computationCost) + BigInt(g.storageCost) - BigInt(g.storageRebate);
-      deployed = { network: 'testnet', packageId: pub.packageId, upgradeCapId: cap.objectId, publishedAt: new Date().toISOString(), publisher: OWNER };
+      deployed = { network: 'testnet', packageId: pub.packageId, originalPackageId: pub.packageId, upgradeCapId: cap.objectId, publishedAt: new Date().toISOString(), publisher: OWNER };
       writeFileSync(TESTNET_JSON, JSON.stringify(deployed, null, 2) + '\n');
       return `${pub.packageId}, gas ${sui_(publishGas)}`;
     });
