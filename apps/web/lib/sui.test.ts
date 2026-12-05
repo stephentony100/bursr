@@ -18,6 +18,8 @@ import {
   sponsorBudgetCheck,
   sponsorChargeOf,
   sponsorSpentToday,
+  buildAgentSponsored,
+  SUI_SWEEP_MAX_PAGES,
   SUI_AGENT_CALLS,
   SUI_DAILY_FEE_BUDGET,
   SUI_FEE_BUDGET_USED_UP,
@@ -108,6 +110,8 @@ function fakeClient(
     objects?: Record<string, Uint8Array>;
     epoch?: string;
     getTransaction?: () => Promise<unknown>;
+    /** Pages of coins at the vault's address, read with a cursor (instead of `coins`). */
+    pages?: Coin[][];
   } = {},
 ) {
   const calls: Call[] = [];
@@ -168,6 +172,11 @@ function fakeClient(
     },
     listCoins: async (args: unknown) => {
       calls.push({ method: "listCoins", args });
+      if (opts.pages) {
+        const i = Number((args as { cursor?: string | null }).cursor ?? 0);
+        const more = i + 1 < opts.pages.length;
+        return { objects: opts.pages[i], hasNextPage: more, cursor: more ? String(i + 1) : null };
+      }
       return { objects: opts.coins ?? [], hasNextPage: opts.more ?? false, cursor: opts.more ? "next" : null };
     },
     executeTransaction: async (args: unknown) => {
@@ -788,60 +797,127 @@ describe("currentEpoch", () => {
 
 // --- Milestone 4: the agent's transactions, the daily fee limit -------------------
 
-function agentTx(fn: string): Transaction {
+function agentTx(fn: string, typeArg = suiNetwork().usdcType): Transaction {
   const tx = new Transaction();
   tx.moveCall({
     target: `${suiNetwork().packageId}::vault::${fn}`,
-    typeArguments: [suiNetwork().usdcType],
+    typeArguments: [typeArg],
     arguments: [vaultRef(tx), tx.pure.u64(1)],
   });
   return tx;
 }
 
-describe("buildSponsored for the agent (onlyCalls)", () => {
-  it("lists exactly pay, pay_order and freeze_payments for the agent", () => {
+// Two businesses in a test database, for the daily fee allowance.
+const feeDb = createTestDb();
+afterAll(() => feeDb.close());
+const lagosRules = (): Rules => ({
+  weeklyCapUsd: "1000000000",
+  perPaymentCapUsd: "400000000",
+  approvalThresholdUsd: "250000000",
+  treasury: suiUsdcToken(),
+  payoutTokens: [suiUsdcToken()],
+  paydayWeekday: 5,
+  monthlyPayday: 0,
+  timeZone: "Africa/Lagos",
+  frozen: false,
+  autopilot: true,
+  invoiceTiming: "due",
+  fee: null,
+});
+const A = () => scoped(feeDb.db, "b_alpha");
+const B = () => scoped(feeDb.db, "b_beta");
+async function seedBusinesses() {
+  await feeDb.reset();
+  await A().business.create({ data: { name: "Alpha", ownerAccountId: "sui:alpha", rules: JSON.stringify(lagosRules()) } });
+  await B().business.create({ data: { name: "Beta", ownerAccountId: "sui:beta", rules: JSON.stringify(lagosRules()) } });
+}
+
+describe("buildAgentSponsored: the agent's one door", () => {
+  beforeEach(seedBusinesses);
+
+  it("lists exactly pay, pay_order and freeze_payments, frozen so nothing can add to it", () => {
     expect([...SUI_AGENT_CALLS]).toEqual(["vault::pay", "vault::pay_order", "vault::freeze_payments"]);
+    expect(Object.isFrozen(SUI_AGENT_CALLS)).toBe(true);
+    expect(() => (SUI_AGENT_CALLS as string[]).push("vault::withdraw")).toThrow();
   });
 
-  it.each(["pay", "pay_order", "freeze_payments"])("sponsors the agent's vault::%s", async (fn) => {
+  it.each(["pay", "pay_order", "freeze_payments"])("sponsors the agent's vault::%s, always holding its fee from the allowance", async (fn) => {
     const { client } = fakeClient();
-    const { bytes, gasBudget } = await buildSponsored(agentTx(fn), OWNER, { client, sponsor: Ed25519Keypair.generate(), onlyCalls: SUI_AGENT_CALLS });
-    expect(Transaction.from(bytes).getData().commands[0].MoveCall!.function).toBe(fn);
-    expect(gasBudget).toBe(3_900_000n);
+    const built = await buildAgentSponsored(agentTx(fn), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() });
+    expect(Transaction.from(built.bytes).getData().commands[0].MoveCall!.function).toBe(fn);
+    expect(built.gasBudget).toBe(3_900_000n);
+    expect(built.hold.mist).toBe(3_900_000n);
+    built.hold.release();
   });
 
-  it.each(["withdraw", "set_order", "add_payee", "unfreeze_payments", "owner_pay", "set_limits"])(
+  it.each(["new", "share", "deposit", "withdraw", "set_order", "add_payee", "unfreeze_payments", "owner_pay", "set_limits", "receive_refund"])(
     "refuses, without signing, an agent transaction that calls vault::%s",
     async (fn) => {
       const sponsor = Ed25519Keypair.generate();
       const sign = vi.spyOn(sponsor, "signTransaction");
       const { client } = fakeClient();
-      const err = await buildSponsored(agentTx(fn), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS }).catch((e) => e);
+      const err = await buildAgentSponsored(agentTx(fn), OWNER, A(), { client, sponsor }).catch((e) => e);
       expect(err.message).toBe("Bursr can't approve this change.");
       expect(err.cause.message).toMatch(new RegExp(`vault::${fn}`));
       expect(sign).not.toHaveBeenCalled();
     },
   );
 
-  it("refuses an allowed call next to a forbidden one, and any coin command", async () => {
+  it("refuses an allowed call next to a forbidden one, and any SplitCoins", async () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client } = fakeClient();
     const mixed = agentTx("pay");
     mixed.moveCall({ target: `${suiNetwork().packageId}::vault::withdraw`, typeArguments: [suiNetwork().usdcType], arguments: [vaultRef(mixed)] });
-    await expect(buildSponsored(mixed, OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS })).rejects.toThrow("Bursr can't approve this change.");
+    await expect(buildAgentSponsored(mixed, OWNER, A(), { client, sponsor })).rejects.toThrow("Bursr can't approve this change.");
     const coins = agentTx("pay");
     coins.splitCoins(coins.objectRef({ objectId: "0x" + "c1".repeat(32), version: "5", digest: DIGEST }), [1]);
-    await expect(buildSponsored(coins, OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS })).rejects.toThrow("Bursr can't approve this change.");
+    const err = await buildAgentSponsored(coins, OWNER, A(), { client, sponsor }).catch((e) => e);
+    expect(err.cause.message).toMatch(/SplitCoins/);
     expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("refuses an allowed call on any coin type but USDC", async () => {
+    const { client } = fakeClient();
+    const err = await buildAgentSponsored(agentTx("pay", SUI), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    expect(err.message).toBe("Bursr can't approve this change.");
+    expect(err.cause.message).toMatch(/type/);
   });
 
   it("still refuses an allowed name in another package", async () => {
     const tx = new Transaction();
-    tx.moveCall({ target: `0x${"ba".repeat(32)}::vault::pay`, typeArguments: [SUI], arguments: [vaultRef(tx)] });
+    tx.moveCall({ target: `0x${"ba".repeat(32)}::vault::pay`, typeArguments: [suiNetwork().usdcType], arguments: [vaultRef(tx)] });
     const { client } = fakeClient();
-    const err = await buildSponsored(tx, OWNER, { client, sponsor: Ed25519Keypair.generate(), onlyCalls: SUI_AGENT_CALLS }).catch((e) => e);
+    const err = await buildAgentSponsored(tx, OWNER, A(), { client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err.cause.message).toMatch(/package/);
+  });
+
+  it("refuses the sponsor as the agent", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const { client } = fakeClient();
+    await expect(buildAgentSponsored(agentTx("pay"), sponsor.toSuiAddress(), A(), { client, sponsor })).rejects.toThrow("Bursr can't approve this change.");
+  });
+
+  it("always charges the allowance: refused, without signing, once it's used up", async () => {
+    await recordSponsorSpend(A(), 197_000_000n);
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client } = fakeClient();
+    const err = await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFeeBudgetUsedUp);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("buildSponsored (owner actions) takes no allowlist or allowance: they can't be narrowed, widened or refused there", async () => {
+    await recordSponsorSpend(A(), 300_000_000n); // far past the allowance
+    const { client } = fakeClient();
+    const sponsor = Ed25519Keypair.generate();
+    // @ts-expect-error onlyCalls isn't an option of buildSponsored
+    const a = await buildSponsored(ownerTx(), OWNER, { client, sponsor, onlyCalls: [] });
+    // @ts-expect-error feeBudget isn't an option of buildSponsored
+    const b = await buildSponsored(ownerTx(), OWNER, { client, sponsor, feeBudget: A() });
+    expect(a.bytes.length).toBeGreaterThan(0);
+    expect(b).not.toHaveProperty("hold");
   });
 });
 
@@ -937,6 +1013,21 @@ describe("transactions that can never happen", () => {
     expect(await transactionStatus("D", { client: fakeClient({ epoch: "99", getTransaction: notFound }).client })).toEqual({ state: "pending" });
   });
 
+  it("transactionStatus with maxEpoch: a transaction that lands between the reads is pending, never failed", async () => {
+    let reads = 0;
+    const { client, calls } = fakeClient({
+      epoch: "12",
+      getTransaction: async () => {
+        reads += 1;
+        if (reads === 1) throw new TransactionError("notFound", "D");
+        return { $kind: "Transaction", Transaction: { digest: "D" } }; // it landed after the first read
+      },
+    });
+    expect(await transactionStatus("D", { client, maxEpoch: "11" })).toEqual({ state: "pending" });
+    // The epoch first, then not-found read again after it.
+    expect(calls.map((c) => c.method)).toEqual(["getTransaction", "getCurrentSystemState", "getTransaction"]);
+  });
+
   it("transactionStatus with maxEpoch stays pending when the epoch can't be read", async () => {
     const { client } = fakeClient({ getTransaction: notFound });
     (client as any).getCurrentSystemState = async () => {
@@ -946,57 +1037,74 @@ describe("transactions that can never happen", () => {
   });
 });
 
+
+
 describe("sweep dust minimum", () => {
-  const dust = (balances: string[]): Coin[] => balances.map((b, i) => ({ objectId: "0x" + `d${i}`.repeat(32), version: "5", digest: DIGEST, balance: b }));
+  const coin = (id: string, balance: string): Coin => ({ objectId: "0x" + id.padStart(64, "0"), version: "5", digest: DIGEST, balance });
+  const dust = (n: number, from = 0): Coin[] => Array.from({ length: n }, (_, i) => coin(`d${(from + i).toString(16)}`, "1"));
+  beforeEach(seedBusinesses);
 
   it("leaves less than $0.01 where it is: Bursr won't pay a fee to pull in dust", async () => {
     expect(SUI_SWEEP_MIN_UNITS).toBe(10_000n);
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
-    const { client, calls } = fakeClient({ coins: dust(["5000", "4999"]), more: true, vaultObject: usdcVault() });
+    const { client, calls } = fakeClient({ coins: [coin("a1", "5000"), coin("a2", "4999")], vaultObject: usdcVault() });
     expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, skippedDust: true });
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
     expect(sign).not.toHaveBeenCalled();
   });
 
   it("sweeps once the coins add up to $0.01", async () => {
-    const { client } = fakeClient({ coins: dust(["5000", "5000"]), vaultObject: usdcVault() });
+    const { client } = fakeClient({ coins: [coin("a1", "5000"), coin("a2", "5000")], vaultObject: usdcVault() });
     expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 2, amount: 10_000n, more: false });
+  });
+
+  it("dust can't hide a refund: it reads further pages, then sweeps the largest coins (50 at most) and says more are waiting", async () => {
+    const refund = coin("ee", "1000000");
+    const { client, calls } = fakeClient({ pages: [dust(50), [...dust(10, 50), refund]], vaultObject: usdcVault() });
+    const out = await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() });
+    expect(out).toEqual({ swept: 50, amount: 1_000_049n, more: true });
+    expect(calls.filter((c) => c.method === "listCoins")).toHaveLength(2);
+    const exec = calls.find((c) => c.method === "executeTransaction")!.args as any;
+    const data = Transaction.from(exec.transaction).getData();
+    const received = data.commands.map((cmd) => data.inputs[(cmd.MoveCall!.arguments[1] as any).Input].Object!.Receiving!.objectId);
+    expect(received).toHaveLength(50);
+    expect(received).toContain(refund.objectId);
+  });
+
+  it("reads at most SUI_SWEEP_MAX_PAGES pages of dust, then leaves it", async () => {
+    const pages = Array.from({ length: SUI_SWEEP_MAX_PAGES + 1 }, (_, p) => dust(50, p * 50));
+    const { client, calls } = fakeClient({ pages, vaultObject: usdcVault() });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, skippedDust: true });
+    expect(calls.filter((c) => c.method === "listCoins")).toHaveLength(SUI_SWEEP_MAX_PAGES);
+  });
+
+  it("counts a coin listed twice only once", async () => {
+    // A node that hands back the same page again can't make dust look like a refund.
+    const { client } = fakeClient({ coins: [coin("a1", "6000")], more: true, vaultObject: usdcVault() });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, skippedDust: true });
+  });
+
+  it("counts the sweep's fee against the vault's business, and is never refused by the allowance", async () => {
+    await recordSponsorSpend(A(), 300_000_000n); // far past it
+    const before = await sponsorSpentToday(A());
+    const { client } = fakeClient({ coins: [coin("a1", "1500000")], vaultObject: usdcVault() });
+    expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate(), db: A() })).swept).toBe(1);
+    // The fake network leaves the fee out, so the fee limit counts: 1.3 x (1000000 + 2000000).
+    expect((await sponsorSpentToday(A())) - before).toBe(3_900_000n);
+    expect(await sponsorSpentToday(B())).toBe(0n);
   });
 });
 
 // --- the daily fee limit per business ----------------------------------------------
 
-const feeDb = createTestDb();
-const lagosRules = (): Rules => ({
-  weeklyCapUsd: "1000000000",
-  perPaymentCapUsd: "400000000",
-  approvalThresholdUsd: "250000000",
-  treasury: suiUsdcToken(),
-  payoutTokens: [suiUsdcToken()],
-  paydayWeekday: 5,
-  monthlyPayday: 0,
-  timeZone: "Africa/Lagos",
-  frozen: false,
-  autopilot: true,
-  invoiceTiming: "due",
-  fee: null,
-});
-
 describe("daily network-fee limit per business", () => {
   // 23:30 UTC on Sun 15 Nov 2026 is already Mon 16 Nov in Lagos.
   const NOW = new Date(1794785400000);
   const NEXT_DAY = new Date(NOW.getTime() + 86_400_000);
-  const A = () => scoped(feeDb.db, "b_alpha");
-  const B = () => scoped(feeDb.db, "b_beta");
   type Hold = Awaited<ReturnType<typeof sponsorBudgetCheck>>;
 
-  beforeEach(async () => {
-    await feeDb.reset();
-    await A().business.create({ data: { name: "Alpha", ownerAccountId: "sui:alpha", rules: JSON.stringify(lagosRules()) } });
-    await B().business.create({ data: { name: "Beta", ownerAccountId: "sui:beta", rules: JSON.stringify(lagosRules()) } });
-  });
-  afterAll(() => feeDb.close());
+  beforeEach(seedBusinesses);
 
   it("is 0.2 SUI a day unless SUI_DAILY_FEE_BUDGET (MIST) says otherwise", () => {
     expect(SUI_DAILY_FEE_BUDGET).toBe(200_000_000n);
@@ -1059,19 +1167,5 @@ describe("daily network-fee limit per business", () => {
     await recordSponsorSpend(A(), 4_000_000n, { now: NOW }); // the owner's approval, past the limit
     expect(await sponsorSpentToday(A(), { now: NOW })).toBe(203_000_000n);
     await expect(sponsorBudgetCheck(A(), 1n, { now: NOW })).rejects.toBeInstanceOf(SuiFeeBudgetUsedUp);
-  });
-
-  it("buildSponsored with feeBudget checks the allowance before the sponsor signs, and returns the hold", async () => {
-    await recordSponsorSpend(A(), 197_000_000n);
-    const sponsor = Ed25519Keypair.generate();
-    const sign = vi.spyOn(sponsor, "signTransaction");
-    const { client } = fakeClient();
-    const err = await buildSponsored(agentTx("pay"), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: A() }).catch((e) => e);
-    expect(err).toBeInstanceOf(SuiFeeBudgetUsedUp);
-    expect(sign).not.toHaveBeenCalled();
-
-    const ok = await buildSponsored(agentTx("pay"), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: B() });
-    expect(ok.hold?.mist).toBe(3_900_000n);
-    ok.hold!.release();
   });
 });

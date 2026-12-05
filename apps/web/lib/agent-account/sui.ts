@@ -1,4 +1,5 @@
 import type { Policy } from "@near-intents-agent-api/sdk";
+import type { PrismaClient } from "../generated/prisma/client";
 import { rescale, USD_DECIMALS } from "../money";
 import { readVault, sweepIntoVault, transactionStatus } from "../sui";
 import { suiUsdcToken } from "../sui-network";
@@ -19,6 +20,8 @@ export interface SuiVaultConfig {
   /** The policy the owner last signed (payee names, caps in USD) as Bursr stores it. */
   policy: Policy;
   policyRevision: number;
+  /** The business's database (a client limited to it): what Bursr's sponsor pays in fees for it counts toward its daily allowance. */
+  db?: PrismaClient;
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -86,7 +89,7 @@ export class SuiVaultAccount implements AgentAccount {
   async shieldArrivals(): Promise<{ asset: string; amount: bigint }[]> {
     const usdc = suiUsdcToken();
     try {
-      const swept = await sweepIntoVault(this.cfg.vaultId);
+      const swept = await sweepIntoVault(this.cfg.vaultId, { db: this.cfg.db });
       if (swept.amount <= 0n) return [];
       return [{ asset: usdc.assetId, amount: swept.amount }];
     } catch (e) {

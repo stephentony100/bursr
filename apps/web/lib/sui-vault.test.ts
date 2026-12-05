@@ -86,6 +86,17 @@ describe("suiPeriodIndex: Bursr's pay periods as the wallet counts them", () => 
     }
   });
 
+  it("a monthly pay moved back from a weekend is for next month: the vault's current + 1", () => {
+    // Monthly payday the 1st; Sat 1 Aug 2026 is paid on Fri 31 Jul.
+    const monthly = { amountUsd: "1", every: "month" as const };
+    const period = payPeriodOf(monthly, { paydayWeekday: 5, monthlyPayday: 1 }, "2026-07-31");
+    expect(period).toBe("2026-08");
+    const paidAt = Date.parse("2026-07-31T09:00:00Z"); // 10:00 in Lagos, on Friday the 31st
+    const current = suiPeriodFor("month", paidAt, LAGOS);
+    expect(current).toBe(2026 * 12 + 6); // July
+    expect(suiPeriodIndex("month", period)).toBe(current + 1);
+  });
+
   it("every day for three years: payPeriodOf's week is the vault's week of that day", () => {
     const weekly = { amountUsd: "1", every: "week" as const };
     const rules = { paydayWeekday: 5, monthlyPayday: 0 };

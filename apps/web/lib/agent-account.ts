@@ -37,7 +37,7 @@ export async function agentAccount(db: PrismaClient): Promise<AgentAccount> {
     if (!record) throw new Error("Set up your Bursr wallet first (Limits page).");
     if (record.backend === "sui-pending") throw new Error("Your Bursr wallet is still being set up.");
     if (record.backend !== "sui") throw new Error("Set up your Bursr wallet first (Limits page).");
-    return new SuiVaultAccount({ vaultId: record.agentId, agentSecret: readGrant(record), policy: record.policy, policyRevision: record.policyRevision });
+    return new SuiVaultAccount({ vaultId: record.agentId, agentSecret: readGrant(record), policy: record.policy, policyRevision: record.policyRevision, db });
   }
 
   return new AgentApiAccount(await liveAgentConfig(db));

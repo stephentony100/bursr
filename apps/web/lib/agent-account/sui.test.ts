@@ -180,6 +180,13 @@ describe("SuiVaultAccount.shieldArrivals", () => {
     expect(await account().shieldArrivals()).toEqual([{ asset: USDC().assetId, amount: 3_000_000n }]);
   });
 
+  it("gives the sweep the business's database, so its fee counts against that business", async () => {
+    const db = { marker: "the business's db" } as never;
+    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false });
+    await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1, db }).shieldArrivals();
+    expect(h.sweepIntoVault).toHaveBeenCalledWith(VAULT_ID, { db });
+  });
+
   it("reports nothing swept when the sweep found no coins", async () => {
     h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false });
     expect(await account().shieldArrivals()).toEqual([]);

@@ -26,10 +26,11 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 // - it is never the sender of an owner call. The one exception is
 //   sweepIntoVault, which only calls vault::receive_refund (it can only add
 //   money to the vault) and draws nothing from any balance;
-// - for the agent's own transactions it signs only vault::pay, pay_order and
-//   freeze_payments (SUI_AGENT_CALLS, passed as onlyCalls), within a daily fee
-//   allowance per business (SUI_DAILY_FEE_BUDGET). Owner actions count toward
-//   that allowance but are never refused by it.
+// - the agent's own transactions go through one door, buildAgentSponsored,
+//   which always allows only vault::pay, pay_order and freeze_payments on USDC
+//   (SUI_AGENT_CALLS) and always charges the business's daily fee allowance
+//   (SUI_DAILY_FEE_BUDGET). Neither can be switched off by a caller. Owner
+//   actions and sweeps count toward that allowance but are never refused by it.
 // Never log keys, signatures or transaction bytes.
 //
 // What the sweep can't pull in (a limit of the contract, whose receive_refund
@@ -65,7 +66,9 @@ export const SUI_SWEEP_MAX_COINS = 50;
 /** Less than this ($0.01 in USDC units) waiting at the vault's address isn't worth a network fee to pull in. */
 export const SUI_SWEEP_MIN_UNITS = 10_000n;
 /** The only vault calls the sponsor signs for the agent (AGENTS.md rule 3): it pays, and it can pause. */
-export const SUI_AGENT_CALLS: readonly string[] = ["vault::pay", "vault::pay_order", "vault::freeze_payments"];
+export const SUI_AGENT_CALLS: readonly string[] = Object.freeze(["vault::pay", "vault::pay_order", "vault::freeze_payments"]);
+/** Most pages of coins one sweep reads looking past dust for a real refund. */
+export const SUI_SWEEP_MAX_PAGES = 5;
 /**
  * The only command kinds the sponsor signs. MoveCall must target Bursr's
  * current vault package (never the original id, whose old code may still run); the coin commands only on the owner's own inputs (no command may
@@ -107,16 +110,15 @@ export function sponsorKeypair(): Ed25519Keypair {
 interface ClientOption {
   client?: SuiGrpcClient;
 }
+/** What a caller of buildSponsored / buildAgentSponsored may choose: the network client and the sponsor key (tests inject both). Nothing that loosens the rules. */
 interface SponsorOption extends ClientOption {
   sponsor?: Ed25519Keypair;
-  /** Narrows the MoveCalls to these `module::function` names in Bursr's current package, and allows no other command (the agent: SUI_AGENT_CALLS). */
+}
+/** Internal only: never exported, so no caller can narrow, widen or skip the agent's rules. */
+interface SponsorRules extends SponsorOption {
+  /** Narrows the MoveCalls to these `module::function` names in Bursr's current package, on USDC only, and allows no other command. */
   onlyCalls?: readonly string[];
-  /**
-   * The agent's transactions: the business (a client limited to it) whose daily
-   * fee allowance must cover this transaction's fee limit. Checked before the
-   * sponsor signs; the estimate is held until recordSponsorSpend. Owner
-   * actions leave it out: they are never refused for fees.
-   */
+  /** The business (a client limited to it) whose daily fee allowance must cover the fee limit; held until recordSponsorSpend. */
   feeBudget?: PrismaClient;
 }
 
@@ -343,7 +345,8 @@ export async function transactionStatus(
     return abort ? { state: "failed", abortCode: abort.code, module: abort.module } : { state: "failed" };
   } catch (err) {
     if (!(err instanceof TransactionError && err.reason === "notFound")) throw err;
-    return (await pastEpoch(maxEpoch, client)) ? { state: "failed", neverHappened: true } : { state: "pending" };
+    // The epoch first, then not-found read again after it: a transaction that landed in between is never called failed.
+    return (await neverHappened(digest, maxEpoch, { client })) ? { state: "failed", neverHappened: true } : { state: "pending" };
   }
 }
 
@@ -395,7 +398,7 @@ export interface SuiSponsored {
   digest: string;
   /** The fee limit signed (MIST): the most this transaction can cost the sponsor. */
   gasBudget: bigint;
-  /** With `feeBudget`: the business's allowance held for this transaction, until recordSponsorSpend (or release, if it is never sent). */
+  /** The agent's transactions: the business's allowance held for this one, until recordSponsorSpend (or release, if it is never sent). */
   hold?: SuiFeeHold;
 }
 
@@ -444,16 +447,27 @@ function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: str
       const call = command.MoveCall;
       if (normalizeSuiAddress(call.package) !== current) refuse("it calls a package that isn't Bursr's current vault.");
       if (onlyCalls && !onlyCalls.includes(`${call.module}::${call.function}`)) refuse(`it calls ${call.module}::${call.function}.`);
+      if (onlyCalls && !onlyUsdc(call.typeArguments)) refuse(`it calls ${call.module}::${call.function} with a coin type that isn't USDC.`);
     } else if (onlyCalls) {
       refuse(`it has a ${command.$kind} command.`);
     }
   }
 }
 
+/** Exactly one type argument, and it is this network's USDC. */
+function onlyUsdc(typeArguments: readonly string[]): boolean {
+  if (typeArguments.length !== 1) return false;
+  try {
+    return normalizeStructTag(typeArguments[0]) === normalizeStructTag(suiNetwork().usdcType);
+  } catch {
+    return false;
+  }
+}
+
 async function buildAndSponsor(
   tx: Transaction,
   sender: string,
-  { client = suiClient(), sponsor = sponsorKeypair(), onlyCalls, feeBudget }: SponsorOption,
+  { client = suiClient(), sponsor = sponsorKeypair(), onlyCalls, feeBudget }: SponsorRules,
 ): Promise<SuiSponsored> {
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsorAddress = sponsor.toSuiAddress();
@@ -493,21 +507,49 @@ async function buildAndSponsor(
   }
 }
 
-/**
- * Build a transaction sponsored by Bursr: sender = the owner (or the agent),
- * gas owner = sponsor, gas from the sponsor's address balance. Returns the
- * bytes for the sender to sign and the sponsor's signature over exactly those
- * bytes. Refuses a transaction whose sender is the sponsor, or that does
- * anything but call Bursr's vault package (see checkBeforeSigning). The
- * agent's transactions pass `onlyCalls: SUI_AGENT_CALLS` and `feeBudget`.
- */
-export async function buildSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<SuiSponsored> {
+/** The sponsor key, refusing a sender that is the sponsor itself. */
+function sponsorFor(sender: string, options: SponsorOption): Ed25519Keypair {
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsor = options.sponsor ?? sponsorKeypair();
   if (sameAddress(sender, sponsor.toSuiAddress())) {
-    throw new Error("Bursr can't approve this change.", { cause: new Error("Bursr's sponsor account can't be the sender of an owner's transaction.") });
+    throw new Error("Bursr can't approve this change.", { cause: new Error("Bursr's sponsor account can't be the sender of a sponsored transaction.") });
   }
-  return buildAndSponsor(tx, sender, { ...options, sponsor });
+  return sponsor;
+}
+
+/**
+ * Build an owner transaction sponsored by Bursr: sender = owner, gas owner =
+ * sponsor, gas from the sponsor's address balance. Returns the bytes for the
+ * passkey to sign and the sponsor's signature over exactly those bytes.
+ * Refuses a transaction whose sender is the sponsor, or that does anything but
+ * call Bursr's vault package (see checkBeforeSigning). Never refused for the
+ * daily fee allowance. Only `client` and `sponsor` are read from `options`.
+ */
+export async function buildSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<SuiSponsored> {
+  const sponsor = sponsorFor(sender, options);
+  return buildAndSponsor(tx, sender, { client: options.client, sponsor });
+}
+
+/**
+ * The agent's one door to Bursr's sponsor: always only SUI_AGENT_CALLS on
+ * USDC in the current package (no other command), and always within `db`'s
+ * business's daily fee allowance, checked and held before the sponsor signs
+ * (SuiFeeBudgetUsedUp when it's used up). The caller records what sending
+ * cost with recordSponsorSpend(db, sponsorChargeOf(...), { hold }), or
+ * releases the hold if it never sends. Only `client` and `sponsor` are read
+ * from `options`.
+ */
+export async function buildAgentSponsored(
+  tx: Transaction,
+  agentAddress: string,
+  db: PrismaClient,
+  options: SponsorOption = {},
+): Promise<SuiSponsored & { hold: SuiFeeHold }> {
+  const sponsor = sponsorFor(agentAddress, options);
+  const built = await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: db });
+  const { hold } = built;
+  if (!hold) throw new Error("Bursr can't approve this change.", { cause: new Error("The fee allowance wasn't held.") });
+  return { ...built, hold };
 }
 
 // --- executing ------------------------------------------------------------------
@@ -701,6 +743,11 @@ export async function checkOutcome(
 
 // --- pulling in USDC sent to the vault's address ---------------------------------
 
+interface SweepOption extends SponsorOption {
+  /** The vault's business (a client limited to it): the sweep's fee counts toward its daily allowance, never refusing it. */
+  db?: PrismaClient;
+}
+
 export interface SuiSweep {
   swept: number;
   amount: bigint;
@@ -718,7 +765,7 @@ const sweeps = new Map<string, Promise<SuiSweep>>();
  * owner here, paying the fee. Up to SUI_SWEEP_MAX_COINS per run. One sweep per
  * vault at a time in this process: a second call joins the one running.
  */
-export function sweepIntoVault(vaultId: string, options: SponsorOption = {}): Promise<SuiSweep> {
+export function sweepIntoVault(vaultId: string, options: SweepOption = {}): Promise<SuiSweep> {
   if (!isValidSuiObjectId(vaultId)) return Promise.reject(new Error("That isn't a Bursr wallet address."));
   const key = normalizeSuiAddress(vaultId);
   const running = sweeps.get(key);
@@ -728,34 +775,50 @@ export function sweepIntoVault(vaultId: string, options: SponsorOption = {}): Pr
   return sweep;
 }
 
-async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSweep> {
+async function sweepOnce(vaultId: string, options: SweepOption): Promise<SuiSweep> {
   const client = options.client ?? suiClient();
   const { packageId, usdcType } = suiNetwork();
-  // listCoins is listOwnedObjects filtered to 0x2::coin::Coin<usdcType>, with each coin's balance typed.
-  let page;
-  try {
-    page = await client.listCoins({
-      owner: vaultId,
-      coinType: usdcType,
-      limit: SUI_SWEEP_MAX_COINS,
-      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-    });
-  } catch (err) {
-    throw new Error("Bursr couldn't check for money sent to your wallet. Try again in a moment.", { cause: err });
-  }
-  const coins = page.objects.slice(0, SUI_SWEEP_MAX_COINS);
-  const more = page.hasNextPage || page.objects.length > coins.length;
-  if (coins.length === 0) return { swept: 0, amount: 0n, more: false };
 
-  let amount = 0n;
-  for (const coin of coins) {
-    if (typeof coin.balance !== "string" || !/^\d+$/.test(coin.balance)) {
-      throw new Error("A coin sent to your wallet has a balance Bursr can't read.");
+  // Read pages until the coins add up to the minimum (so dust in front can't hide a refund), at most SUI_SWEEP_MAX_PAGES.
+  // listCoins is listOwnedObjects filtered to 0x2::coin::Coin<usdcType>, with each coin's balance typed.
+  const found = new Map<string, { objectId: string; version: string; digest: string; balance: bigint }>();
+  let total = 0n;
+  let cursor: string | null = null;
+  let hasNextPage = false;
+  for (let pages = 0; pages < SUI_SWEEP_MAX_PAGES; pages++) {
+    let page;
+    try {
+      page = await client.listCoins({
+        owner: vaultId,
+        coinType: usdcType,
+        limit: SUI_SWEEP_MAX_COINS,
+        cursor,
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new Error("Bursr couldn't check for money sent to your wallet. Try again in a moment.", { cause: err });
     }
-    amount += BigInt(coin.balance);
+    for (const coin of page.objects) {
+      if (typeof coin.balance !== "string" || !/^\d+$/.test(coin.balance)) {
+        throw new Error("A coin sent to your wallet has a balance Bursr can't read.");
+      }
+      // A coin listed twice counts once.
+      if (found.has(coin.objectId)) continue;
+      found.set(coin.objectId, { objectId: coin.objectId, version: coin.version, digest: coin.digest, balance: BigInt(coin.balance) });
+      total += BigInt(coin.balance);
+    }
+    hasNextPage = page.hasNextPage && Boolean(page.cursor);
+    cursor = page.cursor ?? null;
+    if (total >= SUI_SWEEP_MIN_UNITS || !hasNextPage) break;
   }
+  if (found.size === 0) return { swept: 0, amount: 0n, more: false };
   // Dust isn't worth a fee (and sending dust can't make Bursr pay fees over and over). It waits until more arrives.
-  if (amount < SUI_SWEEP_MIN_UNITS) return { swept: 0, amount: 0n, more: false, skippedDust: true };
+  if (total < SUI_SWEEP_MIN_UNITS) return { swept: 0, amount: 0n, more: false, skippedDust: true };
+
+  // The largest coins first, up to SUI_SWEEP_MAX_COINS in one transaction; the rest wait for the next sweep.
+  const coins = [...found.values()].sort((a, b) => (a.balance === b.balance ? 0 : a.balance > b.balance ? -1 : 1)).slice(0, SUI_SWEEP_MAX_COINS);
+  const amount = coins.reduce((sum, c) => sum + c.balance, 0n);
+  const more = hasNextPage || found.size > coins.length;
 
   const vault = await getVaultObject(vaultId, client, usdcType);
   if (vault.owner.$kind !== "Shared") throw new Error("That address isn't a Bursr wallet.");
@@ -773,8 +836,25 @@ async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSw
   }
 
   const { bytes, sponsorSignature } = await buildAndSponsor(tx, sponsor.toSuiAddress(), { client, sponsor, onlyCalls: ["vault::receive_refund"] });
-  await executeSigned(bytes, [sponsorSignature], { client });
+  let sent: unknown;
+  try {
+    sent = await executeSigned(bytes, [sponsorSignature], { client });
+  } catch (err) {
+    sent = err;
+    throw err;
+  } finally {
+    // Counts toward the vault's business's allowance; never refused by it, and a lost count never fails the sweep.
+    if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes));
+  }
   return { swept: coins.length, amount, more };
+}
+
+async function countSweepFee(db: PrismaClient, mist: bigint) {
+  try {
+    await recordSponsorSpend(db, mist);
+  } catch (e) {
+    console.error("Bursr couldn't count a network fee it paid:", e instanceof Error ? e.message : String(e));
+  }
 }
 
 // --- the daily network-fee allowance per business ---------------------------------
