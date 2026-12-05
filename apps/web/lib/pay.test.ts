@@ -201,6 +201,43 @@ describe("weekly plan → approval → payment (practice mode)", () => {
     expect(rows.every((r) => r.attempts === 0)).toBe(true);
   });
 
+  it("a refusal that may have come before the used-key check (Sui: paused) keeps its key, so a replay can't pay twice", async () => {
+    const plan = await prepareWeeklyPlan(t.db, new Date(), fakeQuote);
+    await approvePlan(t.db, owner, plan.id);
+    const real = await agentAccount(t.db);
+    const keys: string[] = [];
+    const pausedAccount = (keepKey: boolean): AgentAccount => ({
+      backend: real.backend,
+      status: () => real.status(),
+      preview: (req) => real.preview(req),
+      outcome: (id) => real.outcome(id),
+      execute: async (_req, key) => {
+        keys.push(key);
+        const refusal = { code: "wallet_frozen" as const, layer: "policy" as const, message: "Payments are paused." };
+        return { status: "refused", refusal: keepKey ? { ...refusal, keepKey: true } : refusal };
+      },
+    });
+    const item = plan.items.find((i) => i.placement === "in")!;
+    const only = { where: { id: item.id } };
+    const onlyThis = async (account: AgentAccount) => {
+      await t.db.planItem.updateMany({ where: { planId: plan.id, NOT: { id: item.id } }, data: { payStatus: "delivered" } });
+      await payApprovedPlan(t.db, account, plan.id, fakeQuote);
+    };
+
+    await onlyThis(pausedAccount(true));
+    expect((await t.db.planItem.findUnique(only))!).toMatchObject({ payStatus: "waiting", attempts: 0 });
+    await t.db.planItem.update({ ...only, data: { payStatus: "planned" } });
+    await onlyThis(pausedAccount(true));
+    expect((await t.db.planItem.findUnique(only))!.attempts).toBe(0);
+    expect(keys.length).toBe(2);
+    expect(keys[1]).toBe(keys[0]); // the same key replayed
+
+    // Without keepKey (NEAR, Stellar, practice mode), paused counts as a try, as before.
+    await t.db.planItem.update({ ...only, data: { payStatus: "planned" } });
+    await onlyThis(pausedAccount(false));
+    expect((await t.db.planItem.findUnique(only))!.attempts).toBe(1);
+  });
+
   it("the agent cannot approve: approval needs the owner's session", async () => {
     const plan = await prepareWeeklyPlan(t.db, new Date(), fakeQuote);
     await expect(approvePlan(t.db, {} as never, plan.id)).rejects.toThrow(/Only the owner/);

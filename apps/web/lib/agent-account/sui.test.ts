@@ -310,18 +310,21 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     [8, "spend_budget_exceeded", "budget", word(8)],
     [7, "policy_transaction_limit_exceeded", "policy", word(7)],
     [13, "policy_transaction_limit_exceeded", "policy", word(13)],
-    [3, "wallet_frozen", "policy", word(3)],
+    [3, "wallet_frozen", "policy", word(3), true],
     [6, "policy_destination_denied", "policy", word(6)],
     [12, "policy_destination_denied", "policy", word(12)],
     [14, "policy_action_denied", "policy", "Already paid for that week or month."],
     [15, "policy_action_denied", "policy", "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait."],
     [20, "policy_action_denied", "policy", "That week or month has passed: pay it yourself from the chat."],
-    [2, "policy_action_denied", "policy", word(2)],
-    [19, "policy_action_denied", "policy", word(19)],
-  ])("maps the vault's refusal %i to %s (%s layer), in plain words", async (code, refusalCode, layer, message) => {
+    [2, "policy_action_denied", "policy", word(2), true],
+    [4, "policy_action_denied", "policy", word(4), true],
+    [19, "policy_action_denied", "policy", word(19), true],
+  ] as [number, string, string, string, boolean?][])("maps the vault's refusal %i to %s (%s layer), in plain words", async (code, refusalCode, layer, message, keepKey) => {
     const { client } = fakeClient({ executed: abort(code) });
     const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
-    expect(out).toEqual({ status: "refused", refusal: { code: refusalCode, layer, message } });
+    // The vault checks its version, the agent, paused and the amount before the used key: a replay of a payment that
+    // already landed can be refused for those, so the retry must reuse the key (keepKey), never pay under a new one.
+    expect(out).toEqual({ status: "refused", refusal: keepKey ? { code: refusalCode, layer, message, keepKey: true } : { code: refusalCode, layer, message } });
   });
 
   it("refuses the same way when the simulation already shows the vault's refusal, sending and holding nothing", async () => {
@@ -371,6 +374,10 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     h.transactionStatus.mockResolvedValueOnce({ state: "failed", abortCode: 14, module: "vault" });
     expect(await account.outcome(id)).toEqual({ state: "failed", txHash: digest, reason: "Already paid for that week or month." });
 
+    // EAlreadyPaid: this transaction failed because an earlier one with the same key paid it.
+    h.transactionStatus.mockResolvedValueOnce({ state: "failed", abortCode: 5, module: "vault" });
+    expect(await account.outcome(id)).toEqual({ state: "done" });
+
     h.transactionStatus.mockResolvedValueOnce({ state: "failed", neverHappened: true });
     expect(await account.outcome(id)).toEqual({ state: "failed", txHash: digest, reason: "The payment failed on Sui, so nothing was sent." });
   });
@@ -381,6 +388,38 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
     const digest = await Transaction.from(sentCall(calls).bytes).getDigest();
     expect(out).toEqual({ status: "accepted", correlationId: `${digest}@11`, simulated: false });
+    // It may have run: the most it can cost is counted, as for an unknown outcome.
+    expect(await sponsorSpentToday(BIZ())).toBe(FEE_LIMIT);
+  });
+
+  /** The agent's real secret with one character changed: its bech32 checksum fails, and the SDK's error quotes it. */
+  function oneCharOff(): string {
+    const secret = agentKey.getSecretKey();
+    const i = 30;
+    const swap = secret[i] === "q" ? "p" : "q";
+    return secret.slice(0, i) + swap + secret.slice(i + 1);
+  }
+  const KEY_UNUSABLE = "Bursr can't use the agent's key for this wallet. Contact us.";
+
+  it("never lets a broken agent key show in a refusal, a preview or an error", async () => {
+    const bad = oneCharOff();
+    const body = bad.slice("suiprivkey1".length, "suiprivkey1".length + 20);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { client, calls } = fakeClient();
+      const account = new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: bad, policy: policy(), policyRevision: 1, db: BIZ(), client, sponsor: sponsorKey });
+      const paid = await account.execute(withdraw(), "item-1:withdraw");
+      expect(paid).toEqual({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: KEY_UNUSABLE } });
+      const previewed = await account.preview(withdraw()).catch((e: unknown) => e);
+      expect(previewed).toEqual({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: KEY_UNUSABLE } });
+      const seen = JSON.stringify([paid, previewed], (_, v) => (typeof v === "bigint" ? v.toString() : v)) + JSON.stringify(log.mock.calls);
+      expect(seen).not.toContain(body);
+      expect(seen).not.toContain(bad);
+      expect(calls).toEqual([]);
+      expect(await sponsorSpentToday(BIZ())).toBe(0n);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("refuses, transient until tomorrow, once Bursr's daily fee allowance is used up; nothing signed or sent", async () => {

@@ -65,6 +65,12 @@ export interface Refusal {
   message: string;
   /** When it can go through, if the account knows (Sui's daily fee allowance): the agent waits until then without counting a try. */
   retryAt?: Date;
+  /**
+   * The account may have refused before checking the payment key (Sui: the vault checks its version, the agent,
+   * paused and the amount first), so a payment that already went through can come back refused: the next try
+   * must reuse the same key, never a new one that could pay twice.
+   */
+  keepKey?: true;
 }
 
 export type Verdict = { ok: true; usdMicros: bigint } | { ok: false; refusal: Refusal };

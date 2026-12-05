@@ -712,6 +712,23 @@ describe("sponsorKeypair", () => {
       expect(msg).not.toContain("notreallyakey");
     });
   });
+
+  it("never echoes a real key with one character off (the SDK's checksum error quotes it), not even in `cause`", () => {
+    const secret = Ed25519Keypair.generate().getSecretKey();
+    const bad = secret.slice(0, 30) + (secret[30] === "q" ? "p" : "q") + secret.slice(31);
+    withEnv({ SUI_SPONSOR_SECRET: bad }, () => {
+      let err: unknown;
+      try {
+        sponsorKeypair();
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe("SUI_SPONSOR_SECRET isn't a valid Sui Ed25519 key (it should start with suiprivkey).");
+      expect((err as Error).cause).toBeUndefined();
+      expect(String((err as Error).stack)).not.toContain(bad.slice(11, 31));
+    });
+  });
 });
 
 describe("readVaultOrders", () => {

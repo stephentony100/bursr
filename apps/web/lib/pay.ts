@@ -44,14 +44,18 @@ function refusedText(o: ActionOutcome): string | null {
     : `Blocked by your spending rules: ${o.refusal.message}`;
 }
 
-/** Self-repair: why a payment didn't go out decides whether the agent waits and tries again, or hands it to the owner. */
-type Problem =
+/**
+ * Self-repair: why a payment didn't go out decides whether the agent waits and tries again, or hands it to the owner.
+ * `keepKey`: the refusal can't prove the key was never used (Refusal.keepKey), so the try isn't counted and the key stays.
+ */
+type Problem = { keepKey?: true } & (
   | { kind: "funds"; message: string } // not enough money in the Bursr wallet: retry when it arrives
   | { kind: "budget"; message: string; until: Date | null } // weekly limit used up: retry when it refills
   | { kind: "paused"; message: string } // owner paused payments: retry when they're back on
   | { kind: "payee"; message: string } // their NEAR account can't hold the token yet: check again daily
   | { kind: "transient"; message: string; definite: boolean; soon?: boolean; until?: Date } // network or service trouble: retry with backoff (or at `until`)
-  | { kind: "final"; message: string }; // needs the owner (removed payee, changed details, rule refusal)
+  | { kind: "final"; message: string } // needs the owner (removed payee, changed details, rule refusal)
+);
 
 const QUOTE_FAILED = "I couldn't get a price for this payment from the exchange service, so nothing was sent. I'll try again shortly.";
 const MINUTE = 60_000;
@@ -59,6 +63,11 @@ const BACKOFF_MIN = [1, 5, 15, 60, 180];
 export const MAX_ATTEMPTS = BACKOFF_MIN.length + 1;
 
 function problemFromRefusal(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date | null): Problem {
+  const p = problemOf(o, weekResetsAt);
+  return o.refusal.keepKey ? { ...p, keepKey: true } : p;
+}
+
+function problemOf(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date | null): Problem {
   const text = refusedText(o)!;
   // The account says when it can go through (Sui's daily fee allowance): wait until then. Nothing was sent, and it
   // isn't counted as a try, so the same keys are replayed and it never gives up for this.
@@ -95,7 +104,7 @@ export async function payItem(
   let needed: bigint | null = null;
 
   const stop = async (p: Problem) => {
-    const definite = p.kind !== "transient" || p.definite;
+    const definite = !p.keepKey && (p.kind !== "transient" || p.definite);
     const nextAttempts = definite ? attempts + 1 : attempts;
     const giveUp = p.kind === "final" || (p.kind === "transient" && !p.until && nextAttempts >= MAX_ATTEMPTS);
     const retryAt =

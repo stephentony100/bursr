@@ -66,6 +66,8 @@ const ALREADY_PAID = "already-paid:";
 const U64_MAX = 2n ** 64n - 1n;
 
 const NO_RECORDS = "Can't pay without the business's records.";
+/** Fixed words: the SDK's own error for a broken key quotes the key, so it never goes anywhere. */
+const KEY_UNUSABLE = "Bursr can't use the agent's key for this wallet. Contact us.";
 const NOT_USDC_ON_SUI = "Bursr on Sui pays in USDC on Sui only.";
 const ONLY_SENDS = "Your Bursr wallet on Sui only sends USDC; it doesn't exchange currencies.";
 const NOT_SUI_ADDRESS = "That isn't a Sui address, so nothing was sent.";
@@ -76,6 +78,7 @@ const refused = (code: Refusal["code"], layer: Refusal["layer"], message: string
   status: "refused",
   refusal: retryAt ? { code, layer, message, retryAt } : { code, layer, message },
 });
+const keyUnusable = (): ActionOutcome => refused("policy_action_denied", "policy", KEY_UNUSABLE);
 const accepted = (correlationId: string): ActionOutcome => ({ status: "accepted", correlationId, simulated: false });
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
@@ -95,8 +98,14 @@ export function refusalForSuiVaultCode(code: number): Refusal {
     case SUI_VAULT_ERRORS.EOverPaymentCap:
     case SUI_VAULT_ERRORS.EOverOrder:
       return { code: "policy_transaction_limit_exceeded", layer: "policy", message: reason };
+    // vault.move agent_spend checks the version, the agent, paused and the amount before the used key: a replay of a
+    // payment that already went through can be refused for these, so the next try keeps the same key.
     case SUI_VAULT_ERRORS.EFrozen:
-      return { code: "wallet_frozen", layer: "policy", message: reason };
+      return { code: "wallet_frozen", layer: "policy", message: reason, keepKey: true };
+    case SUI_VAULT_ERRORS.EWrongVersion:
+    case SUI_VAULT_ERRORS.ENotAgent:
+    case SUI_VAULT_ERRORS.EBadAmount:
+      return { code: "policy_action_denied", layer: "policy", message: reason, keepKey: true };
     case SUI_VAULT_ERRORS.ENotPayee:
     case SUI_VAULT_ERRORS.ENoOrder:
       return { code: "policy_destination_denied", layer: "policy", message: reason };
@@ -180,8 +189,16 @@ export class SuiVaultAccount implements AgentAccount {
   /** The vault's refusal: an already-used key means an earlier try paid it. */
   private vaultRefused(e: SuiVaultRefusal, key: Uint8Array): ActionOutcome {
     if (e.code === SUI_VAULT_ERRORS.EAlreadyPaid) return accepted(`${ALREADY_PAID}${hex(key)}`);
-    const r = refusalForSuiVaultCode(e.code);
-    return refused(r.code, r.layer, r.message);
+    return { status: "refused", refusal: refusalForSuiVaultCode(e.code) };
+  }
+
+  /** The agent's key, or null if it can't be read. The SDK's error quotes the key (bech32 checksum), so it is dropped here, unread. */
+  private agentKeypair(): Ed25519Keypair | null {
+    try {
+      return Ed25519Keypair.fromSecretKey(this.cfg.agentSecret);
+    } catch {
+      return null;
+    }
   }
 
   /** Nothing was sent: the network, the sponsor or the key couldn't take it just now. Retried with backoff. */
@@ -218,11 +235,11 @@ export class SuiVaultAccount implements AgentAccount {
     // Never sponsor outside the business's fee allowance.
     if (!db) return refused("policy_action_denied", "policy", NO_RECORDS);
     const key = suiPaymentKey(idempotencyKey);
+    const agent = this.agentKeypair();
+    if (!agent) return keyUnusable();
 
-    let agent: Ed25519Keypair;
     let built: SuiSponsored & { hold: SuiFeeHold };
     try {
-      agent = Ed25519Keypair.fromSecretKey(this.cfg.agentSecret);
       built = await buildAgentSponsored(this.transaction(req, key), agent.toSuiAddress(), db, { client: this.cfg.client, sponsor: this.cfg.sponsor });
     } catch (e) {
       // Nothing was signed or held.
@@ -254,7 +271,9 @@ export class SuiVaultAccount implements AgentAccount {
       if (e instanceof SuiOutcomeUnknown) return accepted(ref(e.digest));
       // Certainly not paid: turned away unrun, or it ran and failed (the network then reports the fee it burned).
       if (isRejection((e as { cause?: unknown } | null)?.cause) || (e instanceof Error && Object.hasOwn(e, "gasUsed"))) return this.notSent(e);
-      // Anything else after sending may have gone through: never "not paid"; outcome() finds out.
+      // Anything else after sending may have gone through: never "not paid"; outcome() finds out. Counted like an
+      // unknown outcome: the most it can cost.
+      result = new SuiOutcomeUnknown(built.digest, { cause: e });
       return accepted(ref(built.digest));
     } finally {
       if (sending) await this.countFee(db, sponsorChargeOf(result, built.bytes), built.hold);
@@ -268,7 +287,8 @@ export class SuiVaultAccount implements AgentAccount {
     if (bad) return bad;
     if (req.kind !== "withdraw") return refused("policy_action_denied", "policy", ONLY_SENDS);
     const key = suiPaymentKey(`preview:${Date.now()}`);
-    const agent = Ed25519Keypair.fromSecretKey(this.cfg.agentSecret);
+    const agent = this.agentKeypair();
+    if (!agent) return keyUnusable();
     try {
       await simulateSponsored(this.transaction(req, key), agent.toSuiAddress(), { client: this.cfg.client, sponsor: this.cfg.sponsor });
     } catch (e) {
@@ -295,6 +315,8 @@ export class SuiVaultAccount implements AgentAccount {
     const s = await transactionStatus(digest, options);
     if (s.state === "pending") return { state: "pending", reason: "NOT_FOUND" };
     if (s.state === "done") return { state: "done", txHash: digest };
+    // This one failed because an earlier transaction with the same key already paid: the payment was made.
+    if (s.abortCode === SUI_VAULT_ERRORS.EAlreadyPaid) return { state: "done" };
     const reason = s.abortCode !== undefined ? refusalForSuiVaultCode(s.abortCode).message : "The payment failed on Sui, so nothing was sent.";
     return { state: "failed", txHash: digest, reason };
   }
