@@ -164,7 +164,7 @@ async function checkPasskey(signature: string, publicKey: string, challenge: str
 
 // The WebAuthn signature counter isn't stored: this single-use nonce already stops a passkey answer being replayed.
 /** Marks the challenge used. A second use is refused. */
-async function useChallenge(db: PrismaClient, nonce: string, now: number): Promise<void> {
+async function spendChallenge(db: PrismaClient, nonce: string, now: number): Promise<void> {
   await db.suiPasskeyChallenge.deleteMany({ where: { expiresAt: { lt: new Date(now) } } });
   try {
     await db.suiPasskeyChallenge.create({ data: { nonce, expiresAt: new Date(now + CHALLENGE_MS) } });
@@ -189,7 +189,7 @@ export async function completeSuiSignUp(db: PrismaClient, input: SuiSignUpBody, 
     const holder = await db.suiPasskey.findUnique({ where: { credentialId: body.credentialId }, select: { address: true } });
     if (holder && holder.address !== address) throw linked;
   }
-  await useChallenge(db, nonce, now);
+  await spendChallenge(db, nonce, now);
   let row;
   try {
     row = await db.suiPasskey.upsert({
@@ -227,7 +227,7 @@ export async function completeSuiSignIn(db: PrismaClient, input: SuiSignInBody, 
         if (e instanceof SuiPasskeyError) continue;
         throw e;
       }
-      await useChallenge(db, nonce, now);
+      await spendChallenge(db, nonce, now);
       await db.suiPasskey.update({ where: { address: row.address }, data: { lastUsedAt: new Date(now) } });
       return { ownerId: suiOwnerId(row.address), publicKey: row.publicKey, credentialId: row.credentialId };
     }

@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- fakes that reach into the Sui SDK client and its transaction builder internals (resolver data, call arguments), which the tests only poke at */
 import { Transaction } from "@mysten/sui/transactions";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { ObjectError, TransactionError } from "@mysten/sui/client";
