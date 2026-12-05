@@ -360,10 +360,20 @@ export function prepareSui(kind: SuiOwnerKind, amount?: bigint): Promise<Prepare
 
 /** The passkey signs the prepared bytes (one prompt); only the signature goes back to Bursr, which sends it. */
 export async function signAndSubmitSui(prepared: PreparedSui): Promise<SuiOwnerResult> {
+  return (await approveSui(prepared)).result;
+}
+
+/**
+ * signAndSubmitSui, keeping what's needed to ask again: when the result is
+ * `unknown`, `check()` submits the same approval again, and Bursr only checks
+ * the network for it (lib/sui-owner.ts never sends an approval twice).
+ */
+export async function approveSui(prepared: PreparedSui): Promise<{ result: SuiOwnerResult; check: () => Promise<SuiOwnerResult> }> {
   const { suiSignTransaction } = await import("./sui-passkey");
   const bytes = Uint8Array.from(atob(prepared.bytes), (ch) => ch.charCodeAt(0));
   const signature = await suiSignTransaction(bytes, prepared.publicKey, prepared.rpId, prepared.credentialId);
-  return post<SuiOwnerResult>("/api/owner/intent", { chain: "sui", step: "submit", correlationId: prepared.correlationId, signature });
+  const submit = () => post<SuiOwnerResult>("/api/owner/intent", { chain: "sui", step: "submit", correlationId: prepared.correlationId, signature });
+  return { result: await submit(), check: submit };
 }
 
 /** One owner action on Sui: prepare, passkey, send. `state: "unknown"` means it may still go through: don't say it failed. */

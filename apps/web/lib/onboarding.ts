@@ -4,6 +4,7 @@ import { grantState } from "./grant-store";
 import type { OwnerSession } from "./owner";
 import { policyNeedsSigning } from "./owner-actions";
 import { getAccountRecord, getBusiness } from "./store";
+import { suiSetupPending } from "./sui-setup";
 
 // The new-owner flow (/welcome). Where an owner is in it is worked out from
 // what exists (signed in? business? agent wallet and its pass?) plus a few
@@ -50,7 +51,8 @@ export interface OnboardingState {
 export async function onboardingState(db: PrismaClient, owner: OwnerSession | null): Promise<OnboardingState> {
   const live = readEnv().BURSAR_MODE === "live";
   const [business, m, record] = await Promise.all([getBusiness(db), marks(db), getAccountRecord(db)]);
-  const agentOn = live ? Boolean(record) && !(await policyNeedsSigning(db)) && grantState(record).usable : Boolean(m.agent);
+  // A Sui setup the network hasn't confirmed yet isn't a wallet the agent can use.
+  const agentOn = live ? Boolean(record) && !suiSetupPending(record) && !(await policyNeedsSigning(db)) && grantState(record).usable : Boolean(m.agent);
   const done: Record<Step, boolean> = {
     wallet: Boolean(owner),
     business: Boolean(business),

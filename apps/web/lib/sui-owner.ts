@@ -581,6 +581,16 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
 }
 
 /**
+ * The screens' check on a setup the network hadn't confirmed: the welcome and
+ * Limits pages call this while they show "being set up" (each load asks the
+ * network once). Safe to repeat; only the business's owner can call it.
+ */
+export async function checkSuiSetup(db: PrismaClient, owner: OwnerSession): Promise<"none" | "done" | "failed" | "unknown"> {
+  await assertSuiOwner(db, owner);
+  return settlePendingVault(db, owner);
+}
+
+/**
  * A setup the network hadn't confirmed (backend "sui-pending"): ask the
  * network again. Confirmed → the wallet is saved with its agent key resealed
  * to the vault's id. Failed on the network, or past its last valid epoch AND

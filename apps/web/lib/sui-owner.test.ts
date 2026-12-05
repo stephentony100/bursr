@@ -9,7 +9,9 @@ import { NAIRA_BANK } from "./naira-payee";
 import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { checkSuiSetup, prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { SUI_SETUP_FAILED, suiPanelState } from "./sui-screens";
+import { onboardingState } from "./onboarding";
 import { policyNeedsSigning } from "./owner-actions";
 import { pendingChanges } from "./pending-changes";
 import { suiPaymentKey } from "./sui-vault";
@@ -710,5 +712,53 @@ describe("when the network can't confirm", () => {
     const again = await prepareSuiOwnerTx(t.db, owner, "vault_create");
     expect(again.kind).toBe("vault_create");
     expect(await t.db.agentAccount.count()).toBe(0);
+  });
+});
+
+describe("the screens' check on a setup being set up", () => {
+  async function sentButUnconfirmed() {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    return p;
+  }
+
+  it("nothing pending: nothing to check, and the welcome step offers Create", async () => {
+    await expect(checkSuiSetup(t.db, owner)).resolves.toBe("none");
+    expect(h.checkOutcome).not.toHaveBeenCalled();
+    await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "create", note: null, vaultId: null });
+  });
+
+  it("while the network can't say: 'being set up', no second Create, and the setup step isn't done", async () => {
+    const p = await sentButUnconfirmed();
+    h.checkOutcome.mockRejectedValue(new SuiOutcomeUnknown(digestOf(p)));
+    await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "setting_up", note: null, vaultId: null });
+
+    const before = process.env.BURSAR_MODE;
+    process.env.BURSAR_MODE = "live";
+    try {
+      const state = await onboardingState(t.db, owner);
+      expect(state.done.agent).toBe(false);
+      expect(state.current).not.toBe("money");
+    } finally {
+      process.env.BURSAR_MODE = before;
+    }
+  });
+
+  it("once the network confirms: ready, with the wallet's address", async () => {
+    const p = await sentButUnconfirmed();
+    h.checkOutcome.mockResolvedValueOnce(created(digestOf(p)));
+    await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "ready", note: null, vaultId: VAULT_ID });
+    expect(await getAccountRecord(t.db)).toMatchObject({ backend: "sui", agentId: VAULT_ID });
+  });
+
+  it("if it didn't go through: Create again, with a plain note", async () => {
+    await sentButUnconfirmed();
+    h.checkOutcome.mockRejectedValueOnce(new Error("The network refused the transaction (x)."));
+    await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "create", note: SUI_SETUP_FAILED, vaultId: null });
+  });
+
+  it("only the business's owner can ask", async () => {
+    await expect(checkSuiSetup(t.db, strangerSession)).rejects.toThrow();
   });
 });

@@ -6,10 +6,12 @@ import { Logo } from "@/components/logo";
 import { connection } from "next/server";
 import { readEnv } from "@/lib/env";
 import { getOwner, appDb } from "@/lib/session";
-import { getBusiness } from "@/lib/store";
+import { getAccountRecord, getBusiness } from "@/lib/store";
 import { pendingChanges } from "@/lib/pending-changes";
 import { getOwnerPasskey } from "@/lib/passkey";
 import { PendingChangesBar } from "@/components/pending-changes-bar";
+import { isSuiEdition } from "@/lib/sui-network";
+import { suiSetupPending } from "@/lib/sui-setup";
 
 /** A business's own pages stay out of search engines. */
 export const metadata = { robots: { index: false, follow: false } };
@@ -34,8 +36,11 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   if (!dryRun && !owner) redirect("/signin");
   if (!dryRun && !business) redirect("/welcome");
   // Live: changes made in Bursr that the owner's wallet hasn't confirmed yet, shown on every page.
-  const pending = !dryRun && business ? await pendingChanges(await appDb()) : null;
-  const withPasskey = pending ? Boolean(await getOwnerPasskey(await appDb())) : false;
+  // Sui edition: nothing to confirm while the Bursr wallet is still being set up, and every change is confirmed with the passkey.
+  const sui = !dryRun && isSuiEdition();
+  const suiSettingUp = sui && suiSetupPending(await getAccountRecord(await appDb()));
+  const pending = !dryRun && business && !suiSettingUp ? await pendingChanges(await appDb()) : null;
+  const withPasskey = pending ? sui || Boolean(await getOwnerPasskey(await appDb())) : false;
   return (
     <div className="min-h-[100dvh] lg:grid lg:grid-cols-[240px_minmax(0,1fr)]">
       <a href="#main" className="skip-link">

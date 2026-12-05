@@ -4,6 +4,9 @@ import { saveRules, telegramLinkAction, testRule, toggleFreeze } from "@/app/act
 import { linkedChat } from "@/lib/telegram";
 import { ActionForm, RuleTester } from "@/components/forms";
 import { WalletPanel } from "@/components/wallet-panel";
+import { SuiWalletPanel } from "@/components/sui-wallet-panel";
+import { isSuiEdition } from "@/lib/sui-network";
+import { suiPanelState } from "@/lib/sui-screens";
 import { agentAccount, type AccountStatus } from "@/lib/agent-account";
 import { readEnv } from "@/lib/env";
 import { formatUnits, USD_DECIMALS } from "@/lib/money";
@@ -21,6 +24,9 @@ export default async function SetupPage() {
   await connection();
   const env = readEnv();
   const dryRun = env.BURSAR_MODE === "dry-run";
+  const sui = !dryRun && isSuiEdition();
+  // Sui edition: checked first, so a setup the network has since confirmed shows as ready below.
+  const suiPanel = sui ? await suiPanelState(await appDb(), await getOwner()) : null;
   const [business, owner, record, tokens] = await Promise.all([getBusiness((await appDb())), getOwner(), getAccountRecord((await appDb())), payoutTokens()]);
 
   let status: AccountStatus | null = null;
@@ -35,7 +41,8 @@ export default async function SetupPage() {
   const needsSigning = !dryRun && (await policyNeedsSigning((await appDb())));
   const passkey = dryRun ? null : await getOwnerPasskey(await appDb());
   // A Stellar passkey owner (passkey account, `stellar:C…`) confirms with the passkey too.
-  const signWith = passkey || !record || owner?.accountId.startsWith("stellar:C") ? "your passkey" : "your wallet";
+  // Sui edition: every change is confirmed with the passkey.
+  const signWith = sui || passkey || !record || owner?.accountId.startsWith("stellar:C") ? "your passkey" : "your wallet";
   const telegram = env.TELEGRAM_BOT_TOKEN ? await linkedChat((await appDb())) : null;
   const r = business?.rules;
   const usd = (micros: string) => formatUnits(BigInt(micros), USD_DECIMALS);
@@ -47,7 +54,9 @@ export default async function SetupPage() {
         <p className="mt-1 text-muted">Locked in your wallet. The AI can&apos;t change them.</p>
       </div>
 
-      {!dryRun && (
+      {suiPanel && <SuiWalletPanel view={suiPanel.view} note={suiPanel.note} ownerAccountId={owner?.accountId ?? null} frozen={r?.frozen ?? false} />}
+
+      {!dryRun && !suiPanel && (
         <WalletPanel
           ownerAccountId={owner?.accountId ?? null}
           businessExists={Boolean(business)}

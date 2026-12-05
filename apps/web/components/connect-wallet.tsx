@@ -5,21 +5,26 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { friendlyError } from "@/lib/errors";
 import { PasskeyDoor } from "./passkey-door";
+import { SuiPasskeyDoor } from "./sui-passkey-door";
+import { SUI_EDITION } from "@/lib/edition";
 import { nearWallets, signInWithNear, signInWithStellar, signInWithSui, STELLAR_EDITION, STELLAR_WALLETS, watchSuiWallets, type WalletChoice } from "./wallet";
 
 // Live mode sign-in: choose a chain, then a wallet on that chain. A new chain
 // is one more entry in CHAINS with its own wallet list and sign-in. The Stellar
 // edition offers Stellar only: it opens on the passkey (no wallet needed), with
-// the Stellar wallets one tap away.
+// the Stellar wallets one tap away. The Sui edition does the same with Sui: a
+// passkey first, the Sui wallets one tap away.
 
 type Chain = "near" | "sui" | "stellar";
 
 const CHAINS: { id: Chain; name: string; beta?: boolean }[] = STELLAR_EDITION
   ? [{ id: "stellar", name: "Stellar" }]
-  : [
-      { id: "near", name: "NEAR" },
-      { id: "sui", name: "Sui", beta: true },
-    ];
+  : SUI_EDITION
+    ? [{ id: "sui", name: "Sui" }]
+    : [
+        { id: "near", name: "NEAR" },
+        { id: "sui", name: "Sui", beta: true },
+      ];
 
 const NO_WALLET: Record<Chain, string> = {
   near: "No NEAR wallet found. Install HOT Wallet, create an account, then come back.",
@@ -80,6 +85,7 @@ export function ConnectWallet({ next = "/welcome" }: { next?: string }) {
   const shown = chain === "stellar" ? STELLAR_WALLETS : wallets;
 
   if (STELLAR_EDITION && !walletInstead) return <PasskeyDoor next={next} onWallet={() => setWalletInstead(true)} />;
+  if (SUI_EDITION && !walletInstead) return <SuiPasskeyDoor next={next} onWallet={() => setWalletInstead(true)} />;
 
   return (
     <div className="max-w-md">
@@ -140,7 +146,7 @@ export function ConnectWallet({ next = "/welcome" }: { next?: string }) {
         </p>
       )}
 
-      {STELLAR_EDITION && (
+      {(STELLAR_EDITION || SUI_EDITION) && (
         <button onClick={() => setWalletInstead(false)} disabled={busy !== null} className="mt-5 text-sm text-muted underline hover:text-ink">
           Use a passkey instead
         </button>

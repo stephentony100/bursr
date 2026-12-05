@@ -10,6 +10,13 @@ import { InvitesList } from "@/components/invites-list";
 import { ConnectWallet, DisconnectWallet, InviteForm, LimitsForm, TimeZoneField } from "@/components/onboarding";
 import { DetailFields, PayoutFields } from "@/components/payee-fields";
 import { WalletPanel } from "@/components/wallet-panel";
+import { SuiWalletPanel } from "@/components/sui-wallet-panel";
+import { UsdcDeposit } from "@/components/usdc-deposit";
+import { readEnv } from "@/lib/env";
+import { isSuiEdition } from "@/lib/sui-network";
+import { suiPanelState } from "@/lib/sui-screens";
+import { SUI_STEP_TITLES } from "@/lib/sui-setup";
+import QRCode from "qrcode";
 import { comingUp } from "@/lib/agent/view";
 import { grantState } from "@/lib/grant-store";
 import { listInvites } from "@/lib/invites";
@@ -47,6 +54,8 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
   const shownDone = signedOut ? (Object.fromEntries(STEPS.map((s) => [s, false])) as Record<Step, boolean>) : state.done;
   // Practice restaurant loaded: offer to start a business of your own instead.
   const onSample = !state.live && business?.name === SAMPLE_NAME;
+  // Sui edition: a passkey instead of a wallet app, and the last setup step creates the Bursr wallet.
+  const titles: Record<Step, string> = state.live && isSuiEdition() ? { ...STEP_TITLES, ...SUI_STEP_TITLES } : STEP_TITLES;
 
   return (
     <div className="min-h-screen bg-paper">
@@ -69,7 +78,7 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
                   <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-xs font-semibold ${shownDone[s] ? "bg-ledger text-white" : here ? "bg-ink text-white" : "bg-paper-2 text-muted"}`}>
                     {shownDone[s] ? <Check size={13} weight="bold" aria-hidden /> : i + 1}
                   </span>
-                  {STEP_TITLES[s]}
+                  {titles[s]}
                 </>
               );
               return (
@@ -104,7 +113,7 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
             </div>
           ) : (
             <>
-              <h1 className="display text-3xl">{STEP_TITLES[step]}</h1>
+              <h1 className="display text-3xl">{titles[step]}</h1>
               <div className="mt-6">{await StepBody({ step, live: state.live, businessName: signedOut ? null : (business?.name ?? null), signedInAs: state.live ? (owner?.accountId ?? null) : null })}</div>
             </>
           )}
@@ -116,23 +125,30 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
 
 async function StepBody({ step, live, businessName, signedInAs }: { step: Step; live: boolean; businessName: string | null; signedInAs: string | null }) {
   const stellar = isStellarEdition();
+  const sui = live && isSuiEdition();
   const business = await getBusiness((await appDb()));
   switch (step) {
     case "wallet":
       return (
         <div className="space-y-4 text-muted">
           <p>
-            Your wallet is how Bursr knows it&apos;s you. Only your wallet can change your limits or who gets paid; your agent never can. Connecting is free and moves no money.
+            {sui
+              ? "Your passkey is how Bursr knows it's you. Only your passkey can change your limits or who gets paid; your agent never can. Signing up is free and moves no money."
+              : "Your wallet is how Bursr knows it's you. Only your wallet can change your limits or who gets paid; your agent never can. Connecting is free and moves no money."}
           </p>
           <p className="text-sm">
-            {stellar
+            {sui
+              ? readEnv().SUI_NETWORK === "testnet"
+                ? "Bursr runs on the Sui test network: practice money only."
+                : ""
+              : stellar
               ? "No Stellar wallet yet? Install Freighter (freighter.app), or choose Albedo, which works in your browser with nothing to install. Bursr runs on the Stellar test network."
               : "No wallet yet? Install HOT Wallet (NEAR) or Slush (Sui), create an account, then come back here."}
           </p>
           {signedInAs ? (
             <>
               <p className="text-ink">
-                Connected as <span className="num font-semibold">{ownerLabel(signedInAs)}</span>.
+                {sui ? "Signed in as" : "Connected as"} <span className="num font-semibold">{ownerLabel(signedInAs)}</span>.
               </p>
               <div className="flex flex-wrap gap-3">
                 <Link href="/welcome" className="inline-block rounded-xl bg-ledger px-5 py-3 font-semibold text-white hover:bg-indigo">
@@ -247,6 +263,22 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
         );
       }
       const owner = await getOwner();
+      if (sui) {
+        const panel = await suiPanelState(await appDb(), owner);
+        const qrSvg = panel.vaultId ? await QRCode.toString(panel.vaultId, { type: "svg", margin: 1, width: 192 }) : null;
+        return (
+          <SuiWalletPanel onboarding view={panel.view} note={panel.note} ownerAccountId={owner?.accountId ?? null} frozen={business!.rules.frozen}>
+            {panel.vaultId && qrSvg && (
+              <>
+                <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={readEnv().SUI_NETWORK === "testnet"} />
+                <Link href="/welcome" className="inline-block rounded-xl bg-ledger px-5 py-3 font-semibold text-white hover:bg-indigo">
+                  Continue
+                </Link>
+              </>
+            )}
+          </SuiWalletPanel>
+        );
+      }
       const record = await getAccountRecord((await appDb()));
       const grant = grantState(record);
       const passkey = await getOwnerPasskey(await appDb());
@@ -277,7 +309,15 @@ async function StepBody({ step, live, businessName, signedInAs }: { step: Step; 
       return (
         <div className="space-y-5">
           <p className="text-muted">Your agent pays from its own wallet, never from yours. Put in enough for the first payday; it tells you when the money arrives and when it&apos;s running low.</p>
-          {stellar && (await getOwner())?.accountId.startsWith("stellar:C") ? (
+          {sui ? (
+            // Sui edition: USDC goes straight to the Bursr wallet's address, or one tap from the owner's own Sui wallet, on the Wallet page.
+            <div className="rounded-2xl border border-line bg-card p-5 text-sm">
+              <p>Send USDC on Sui to your Bursr wallet address, or add it from your own Sui wallet.</p>
+              <Link href="/add-money" className="mt-3 inline-block rounded-xl bg-ledger px-4 py-2 font-semibold text-white hover:bg-indigo">
+                Add money
+              </Link>
+            </div>
+          ) : stellar && (await getOwner())?.accountId.startsWith("stellar:C") ? (
             // A passkey owner has no Stellar wallet to send from: naira or USDC go straight in on the Wallet page.
             <div className="rounded-2xl border border-line bg-card p-5 text-sm">
               <p>Add money from naira by bank transfer, or send USDC to your Bursr wallet&apos;s address from any Stellar wallet or exchange.</p>
