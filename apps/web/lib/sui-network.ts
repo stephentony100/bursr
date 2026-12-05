@@ -2,6 +2,7 @@
 // here (the sponsor key is read in lib/sui.ts). Testnet only this milestone;
 // mainnet has no published vault package yet.
 import testnetDeploy from "../../../contracts/bursr-sui-vault/testnet.json";
+import type { PayoutToken } from "./domain";
 import { readEnv } from "./env";
 
 export type SuiNetworkName = "testnet" | "mainnet";
@@ -38,6 +39,11 @@ export function suiNetwork(): SuiNetwork {
     usdcType: SUI_USDC_TYPES[network],
     explorer: (kind, id) => `https://suiscan.xyz/${network}/${kind}/${id}`,
   };
+}
+
+/** Native USDC on this build's Sui network (lib/sui-network.ts), as a PayoutToken. 6 decimals, like Circle's USDC everywhere else. */
+export function suiUsdcToken(): PayoutToken {
+  return { assetId: suiNetwork().usdcType, symbol: "USDC", chain: "sui", decimals: 6 };
 }
 
 export function isSuiEdition(): boolean {

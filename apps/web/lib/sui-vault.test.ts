@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Policy } from "@near-intents-agent-api/sdk";
+import { suiUsdcToken } from "./sui-network";
 import {
   SUI_VAULT_MAX_BALANCE,
   SUI_VAULT_ERRORS,
@@ -46,7 +47,30 @@ describe("period maths matches periods_tests.move", () => {
   });
 });
 
+/** Stubs Intl.DateTimeFormat so suiTzShifted sees a fixed UTC offset (in minutes), even beyond any real IANA zone. */
+function stubIntlOffset(offsetMinutes: number) {
+  class FakeDateTimeFormat {
+    formatToParts(date: Date) {
+      const shifted = new Date(date.getTime() + offsetMinutes * 60_000);
+      const two = (n: number) => String(n).padStart(2, "0");
+      return [
+        { type: "year", value: String(shifted.getUTCFullYear()) },
+        { type: "month", value: two(shifted.getUTCMonth() + 1) },
+        { type: "day", value: two(shifted.getUTCDate()) },
+        { type: "hour", value: two(shifted.getUTCHours()) },
+        { type: "minute", value: two(shifted.getUTCMinutes()) },
+        { type: "second", value: two(shifted.getUTCSeconds()) },
+      ];
+    }
+  }
+  vi.stubGlobal("Intl", { ...Intl, DateTimeFormat: FakeDateTimeFormat });
+}
+
 describe("suiTzShifted", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("is 900 for Africa/Lagos", () => {
     expect(suiTzShifted("Africa/Lagos", new Date("2026-11-15T23:30:00Z"))).toBe(900);
   });
@@ -55,9 +79,13 @@ describe("suiTzShifted", () => {
     expect(suiTzShifted("UTC", new Date("2026-11-15T23:30:00Z"))).toBe(840);
   });
 
-  it("clamps to 0..1680", () => {
-    expect(suiTzShifted("Pacific/Kiritimati", new Date("2026-11-15T23:30:00Z"))).toBeLessThanOrEqual(1680);
-    expect(suiTzShifted("Etc/GMT+12", new Date("2026-11-15T23:30:00Z"))).toBeGreaterThanOrEqual(0);
+  it("clamps an offset beyond any real IANA zone to 0..1680", () => {
+    // No real time zone goes past UTC+-14:00, so this clamp only bites with an
+    // offset Intl itself could never report; stub it to hit the clamp directly.
+    stubIntlOffset(20 * 60); // +20:00
+    expect(suiTzShifted("Fake/Extreme", new Date("2026-11-15T00:00:00Z"))).toBe(1680);
+    stubIntlOffset(-20 * 60); // -20:00
+    expect(suiTzShifted("Fake/Extreme", new Date("2026-11-15T00:00:00Z"))).toBe(0);
   });
 });
 
@@ -156,6 +184,7 @@ describe("payment keys", () => {
 });
 
 describe("suiVaultLimits", () => {
+  const token = suiUsdcToken(); // native Sui USDC, the vault's own treasury token
   const policy = {
     frozen: false,
     actions: ["transfer"],
@@ -163,7 +192,7 @@ describe("suiVaultLimits", () => {
     owner_approval: false,
     assets: "any",
     limits: {
-      per_transaction: { "nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near": "50000000" },
+      per_transaction: { [token.assetId]: "50000000" },
     },
     max_actions_per_hour: null,
     destinations: { mode: "any", list: [] },
@@ -171,11 +200,12 @@ describe("suiVaultLimits", () => {
     timelock_ms: 0,
   } as unknown as Policy;
 
-  it("round-trips the USD caps into 6-decimal units", () => {
+  it("round-trips the USD caps into 6-decimal units, keyed by the native Sui USDC token", () => {
     expect(suiVaultLimits(policy)).toEqual({ perPaymentCap: 50_000_000n, weeklyCap: 250_000_000n });
+    expect(suiVaultLimits(policy, token)).toEqual({ perPaymentCap: 50_000_000n, weeklyCap: 250_000_000n });
   });
 
-  it("throws a plain error when the policy has no per-payment cap", () => {
+  it("throws a plain error when the policy has no per-payment cap for the given token", () => {
     const bad = { ...policy, limits: { per_transaction: {} } } as unknown as Policy;
     expect(() => suiVaultLimits(bad)).toThrow();
   });

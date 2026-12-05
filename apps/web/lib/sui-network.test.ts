@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import testnetDeploy from "../../../contracts/bursr-sui-vault/testnet.json";
-import { isSuiEdition, suiNetwork } from "./sui-network";
+import { isSuiEdition, suiNetwork, suiUsdcToken } from "./sui-network";
 
 function withEnv(vars: Record<string, string | undefined>, run: () => void) {
   const keep = { ...process.env };
@@ -53,6 +53,25 @@ describe("sui network", () => {
   it("refuses mainnet without a package id, since none is published yet", () => {
     withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: undefined }, () => {
       expect(() => suiNetwork()).toThrow(/SUI_VAULT_PACKAGE_ID/);
+    });
+  });
+
+  it("suiUsdcToken is native USDC for each network, as a PayoutToken", () => {
+    withEnv({ SUI_NETWORK: "testnet" }, () => {
+      expect(suiUsdcToken()).toEqual({
+        assetId: "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC",
+        symbol: "USDC",
+        chain: "sui",
+        decimals: 6,
+      });
+    });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_VAULT_PACKAGE_ID: "0xdeadbeef" }, () => {
+      expect(suiUsdcToken()).toEqual({
+        assetId: "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        symbol: "USDC",
+        chain: "sui",
+        decimals: 6,
+      });
     });
   });
 

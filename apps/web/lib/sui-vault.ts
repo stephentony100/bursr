@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Policy } from "@near-intents-agent-api/sdk";
+import type { PayoutToken } from "./domain";
 import { parseUnits } from "./money";
+import { suiUsdcToken } from "./sui-network";
 
 // The pure half of the Sui edition: payment keys, parsing the vault's abort
 // codes, plain-English refusals, and the pay-period maths, worked out exactly
@@ -210,20 +212,16 @@ export function suiPeriodFor(every: "week" | "month", ms: number, tzShifted: num
 
 // --- mapping the signed policy's limits to the vault's arguments ---
 
-/** Circle's USDC on Sui, as the policy sees it (bridged through NEAR Intents; lib/sui-network.ts, lib/funding-sui.ts). 6 decimals, same as the vault's USDC. */
-const SUI_USDC_POLICY_ASSET_ID = "nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near";
-const SUI_USDC_DECIMALS = 6;
-
 export interface SuiVaultLimits {
   perPaymentCap: bigint;
   weeklyCap: bigint;
 }
 
-/** What the vault's `per_payment_cap`/`weekly_cap` should be for this policy. Both are USDC's smallest units (6 decimals), the same units the policy's USD caps already use. */
-export function suiVaultLimits(policy: Policy): SuiVaultLimits {
-  const per = policy.limits.per_transaction?.[SUI_USDC_POLICY_ASSET_ID];
+/** What the vault's `per_payment_cap`/`weekly_cap` should be for this policy. Both are the token's smallest units (6 decimals for native Sui USDC), the same units the policy's USD caps already use. */
+export function suiVaultLimits(policy: Policy, token: PayoutToken = suiUsdcToken()): SuiVaultLimits {
+  const per = policy.limits.per_transaction?.[token.assetId];
   if (per === undefined) throw new Error("Your rules have no single-payment limit for USDC on Sui.");
   const weekly = policy.budget.weekly_usd;
   if (weekly === null) throw new Error("Your rules have no weekly limit.");
-  return { perPaymentCap: BigInt(per), weeklyCap: parseUnits(weekly, SUI_USDC_DECIMALS) };
+  return { perPaymentCap: BigInt(per), weeklyCap: parseUnits(weekly, token.decimals) };
 }
