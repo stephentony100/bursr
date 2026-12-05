@@ -327,7 +327,9 @@ function main() {
     console.log('This script only runs on Sui testnet.');
     process.exit(1);
   }
-  const chainId = text(['client', 'chain-identifier']);
+  // CLI 1.70 prints just the hex id; 1.85 prints "Base58: …" and "Hex: …" lines.
+  const chainOut = text(['client', 'chain-identifier']);
+  const chainId = (chainOut.match(/Hex:\s*([0-9a-f]+)/i)?.[1] ?? chainOut).trim();
   if (chainId !== TESTNET_CHAIN_ID) {
     console.log(`The active env's chain identifier is ${chainId}, not testnet's ${TESTNET_CHAIN_ID}. Refusing to run.`);
     process.exit(1);
