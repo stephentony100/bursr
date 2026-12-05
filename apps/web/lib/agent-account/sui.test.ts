@@ -313,7 +313,7 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     [3, "wallet_frozen", "policy", word(3), true],
     [6, "policy_destination_denied", "policy", word(6)],
     [12, "policy_destination_denied", "policy", word(12)],
-    [14, "policy_action_denied", "policy", "Already paid for that week or month."],
+    [14, "period_already_paid", "policy", "Already paid for that week or month."],
     [15, "policy_action_denied", "policy", "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait."],
     [20, "policy_action_denied", "policy", "That week or month has passed: pay it yourself from the chat."],
     [2, "policy_action_denied", "policy", word(2), true],

@@ -172,7 +172,7 @@ export default async function PlanPage() {
                             {i.kind !== "fee" && <ItemButton action={removeItemAction} itemId={i.id} label="Not this week" />}
                           </>
                         ) : (
-                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{PAY_STATUS[i.payStatus].label}</Badge>
+                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{i.payStatus === "waiting" && i.payCode === "owner" ? "Pay it yourself" : PAY_STATUS[i.payStatus].label}</Badge>
                         )}
                       </div>
                     </td>

@@ -4,9 +4,10 @@ import { PayoutSchema, type Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
-import { closeFinishedPlans, payItem, refreshPayments } from "../pay";
+import { closeFinishedPlans, OWNER_PAYS, payItem, refreshPayments, suiAgentRoute, waitForOwner } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
+import { SUI_OTHER_CHAINS_LATER } from "../sui-route";
 import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
@@ -253,9 +254,22 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
           continue;
         }
       }
-      // Only payments not tried yet (or last refused for money) need the wallet's money now. One already under
-      // way (e.g. its exchange ran) may send what it already holds: payItem decides, and handles a shortfall itself.
-      const fresh = row.payStatus === "planned" || row.payCode === "funds";
+      // Sui: a payment the wallet won't let the agent make (lib/sui-route.ts) waits for the owner, who pays it: never
+      // tried, never retried. Asked again each run (no network, no try), so it goes out once the owner's wallet allows it.
+      if (account.backend === "sui") {
+        const view = (await getPlan(db, row.planId))?.items.find((i) => i.id === row.id);
+        const route = view ? await suiAgentRoute(db, view, now) : null;
+        if (view && route && route.via !== "direct" && route.via !== "order") {
+          // Other chains come with mainnet (Task 5): until then the owner decides.
+          await waitForOwner(db, view, route.via === "owner" ? route.reason : SUI_OTHER_CHAINS_LATER);
+          report.needsOwner++;
+          continue;
+        }
+      }
+      // Only payments not tried yet (or last refused for money, or just let through by the owner's wallet) need the
+      // wallet's money now. One already under way (e.g. its exchange ran) may send what it already holds: payItem
+      // decides, and handles a shortfall itself.
+      const fresh = row.payStatus === "planned" || row.payCode === "funds" || row.payCode === OWNER_PAYS;
       if (fresh && BigInt(row.amountUsd) > left) {
         await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
         continue;

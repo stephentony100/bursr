@@ -109,10 +109,14 @@ export function refusalForSuiVaultCode(code: number): Refusal {
     case SUI_VAULT_ERRORS.ENotPayee:
     case SUI_VAULT_ERRORS.ENoOrder:
       return { code: "policy_destination_denied", layer: "policy", message: reason };
+    case SUI_VAULT_ERRORS.EPeriodPaid:
+      // Not this payment's own earlier try (agent_spend checks the used key first, and that comes back as paid):
+      // another payment covered the period, so this one is done without paying (lib/pay.ts).
+      return { code: "period_already_paid", layer: "policy", message: reason };
     case SUI_VAULT_ERRORS.EPeriodTooFar:
       return { code: "policy_action_denied", layer: "policy", message: TOO_FAR };
     default:
-      // EPeriodPaid (another payment covered that period), EPeriodPast (the owner pays it), and the rest.
+      // EPeriodPast (the owner pays it), and the rest.
       return { code: "policy_action_denied", layer: "policy", message: reason };
   }
 }

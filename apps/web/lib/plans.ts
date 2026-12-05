@@ -35,6 +35,8 @@ export interface PlanItemView {
   /** The week ("YYYY-MM-DD" of its Monday) or month ("YYYY-MM") a regular pay is for (lib/schedule.ts payPeriodOf); null on invoices, one-offs and older rows. */
   payPeriod: string | null;
   payReason: string | null;
+  /** Why it waits (lib/pay.ts Problem kinds), or "owner": only the owner can pay it (lib/pay.ts OWNER_PAYS). */
+  payCode: string | null;
   sentAt: Date | null;
   amountSent: bigint | null;
   amountReceived: bigint | null;
@@ -84,6 +86,7 @@ function planFromRow(r: PlanRow): PlanView {
       quoteError: i.quoteError,
       payStatus: i.payStatus as PlanItemView["payStatus"],
       payReason: i.payReason,
+      payCode: i.payCode,
       sentAt: i.sentAt,
       amountSent: i.amountSent ? BigInt(i.amountSent) : null,
       amountReceived: i.amountReceived ? BigInt(i.amountReceived) : null,

@@ -23,7 +23,8 @@ export interface NeedsYou {
   itemId: string;
   /** The person the payment is for ("" for an invite or Bursr's fee). */
   payeeId: string;
-  kind: "approve" | "failed" | "funds" | "payee" | "invite" | "wallet" | "naira";
+  /** owner: only the owner can pay it (Sui: the wallet won't let the agent; lib/sui-route.ts). */
+  kind: "approve" | "failed" | "funds" | "payee" | "invite" | "wallet" | "naira" | "owner";
   payeeName: string;
   forWhat: string;
   amountUsd: bigint;
@@ -79,7 +80,7 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       OR: [
         { needsOwnTap: true, ownTapAt: null, payStatus: "planned" },
         { payStatus: "failed" },
-        { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient"] } },
+        { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient", "owner"] } },
       ],
     },
     orderBy: { id: "asc" },
@@ -122,7 +123,7 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       return {
         itemId: r.id,
         payeeId: r.payeeId,
-        kind: waitsForWallet ? "wallet" : r.payStatus === "failed" ? "failed" : r.payStatus === "waiting" ? (r.payCode as "funds" | "payee") : "approve",
+        kind: waitsForWallet ? "wallet" : r.payStatus === "failed" ? "failed" : r.payStatus === "waiting" ? (r.payCode as "funds" | "payee" | "owner") : "approve",
         payeeName: r.payeeName,
         forWhat: r.forWhat,
         amountUsd: BigInt(r.amountUsd),

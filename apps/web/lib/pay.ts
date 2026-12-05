@@ -2,16 +2,19 @@ import { isLiveBackend } from "./agent-account/types";
 import { hasUsdcTrustline } from "./stellar";
 import { agentAccount, type ActionOutcome, type AgentAccount } from "./agent-account";
 import { readEnv } from "./env";
-import { isOnPayoutHold, normaliseAddress, type Payout } from "./domain";
+import { isOnPayoutHold, normaliseAddress, type Payee, type Payout, type Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { canReceiveOnNear, notRegisteredText } from "./near-storage";
 import { getPlan, type PlanItemView } from "./plans";
 import { amountOutFor, quotePayout } from "./quotes";
-import { getBusiness, listPayees } from "./store";
+import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { chainName } from "./tokens";
 import { friendlyError } from "./errors";
 import { isNairaPayout } from "./naira-payee";
+import { suiNetwork, suiUsdcToken } from "./sui-network";
+import { SUI_OTHER_CHAINS_LATER, suiRoute, type SuiRoute } from "./sui-route";
+import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 
 // Pays an approved plan, item by item, through the agent account
 // (lib/agent-account.ts). Bursr re-checks each item against the payee record
@@ -82,6 +85,55 @@ function problemOf(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date 
     default:
       return o.refusal.layer === "request" ? { kind: "transient", message: text, definite: true } : { kind: "final", message: text };
   }
+}
+
+/** Waiting for the owner: the agent may not pay this one (Sui: lib/sui-route.ts), so it is never tried or retried. */
+export const OWNER_PAYS = "owner";
+
+type RoutePayee = { id?: string; payout: Payout; recurring?: Payee["recurring"] };
+
+async function routeFor(db: PrismaClient, item: PlanItemView, payee: RoutePayee, rules: Rules, now: Date): Promise<SuiRoute> {
+  const [record, state, maybeSigned] = await Promise.all([getAccountRecord(db), signedSuiState(db), maybeSignedSuiState(db)]);
+  return suiRoute({
+    item,
+    payee,
+    // What the owner last signed into the vault: the vault enforces that, not what they want next.
+    signed: { payees: record ? suiPayees(record.policy) : [], state },
+    maybeSigned,
+    today: now,
+    timeZone: rules.timeZone,
+    network: suiNetwork().network,
+    usdc: suiUsdcToken(),
+  });
+}
+
+/**
+ * Sui edition: the way the agent may pay this item now, from what the owner last signed. Null when the item's payee
+ * or details changed since it was planned (payItem says why). The engine asks this before trying an item, so one the
+ * owner pays is never tried, and one that waited for the owner is paid once their wallet allows it.
+ */
+export async function suiAgentRoute(db: PrismaClient, item: PlanItemView, now = new Date()): Promise<SuiRoute | null> {
+  const business = await getBusiness(db);
+  if (!business || !item.payout) return null;
+  const payee: RoutePayee | null = item.kind === "fee" ? business.rules.fee && { payout: business.rules.fee.payout } : await getPayee(db, item.payeeId);
+  if (!payee || !samePayout(payee.payout, item.payout)) return null;
+  return routeFor(db, item, payee, business.rules, now);
+}
+
+/** Hands a payment to the owner in plain words: not failed, not retried; said once (until the reason changes). */
+export async function waitForOwner(db: PrismaClient, item: Pick<PlanItemView, "id" | "payeeName" | "amountUsd" | "forWhat">, reason: string): Promise<"waiting"> {
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, payReason: true } });
+  if (row?.payStatus === "waiting" && row.payCode === OWNER_PAYS && row.payReason === reason) return "waiting";
+  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: OWNER_PAYS, payReason: reason, retryAt: null, neededUsd: null } });
+  await db.auditEvent.create({
+    data: {
+      kind: "needs_owner",
+      actor: "agent",
+      message: `I can't pay ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}) from your Bursr wallet. ${reason}`,
+      data: JSON.stringify({ itemId: item.id }),
+    },
+  });
+  return "waiting";
 }
 
 /** Where a payment stands after one try: paid, waiting for the agent's next try, or failed (the owner decides). */
@@ -167,12 +219,23 @@ export async function payItem(
     const token = planned.token;
     const amountOut = amountOutFor(item.amountUsd, token);
 
+    // Sui edition: each payment takes the route the vault allows (lib/sui-route.ts), always to the saved address.
+    // USDC on Sui goes straight out of the vault, so there is no exchange and no quote.
+    let sui: { recipient: string; order?: { person: string; period: number } } | null = null;
+    if (account.backend === "sui") {
+      const route = await routeFor(db, item, "id" in payee ? { id: payee.id, payout: payee.payout, recurring: payee.recurring } : { payout: payee.payout }, rules, now);
+      if (route.via === "owner") return waitForOwner(db, item, route.reason);
+      // Paying people on other chains comes with mainnet (Task 5); until then the owner decides.
+      if (route.via === "cross-chain") return waitForOwner(db, item, SUI_OTHER_CHAINS_LATER);
+      sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
+    }
+
     // The business pays the network fee, so they receive the full amount: send what they're owed plus
     // the fee 1Click's quote estimates for their network (its withdrawFee is "already accounted for in
     // the final amountOut", so the quote's amountIn buys both). NEAR payments in the treasury token
     // need no quote and carry no bridge fee.
     let q: Awaited<ReturnType<typeof quote>> | null = null;
-    if (token.assetId !== treasury.assetId) {
+    if (!sui && token.assetId !== treasury.assetId) {
       q = await quote(treasury, planned, item.amountUsd);
       // A price request can fail once (e.g. the first one after start-up): ask again before waiting.
       if (!q.ok) {
@@ -245,9 +308,12 @@ export async function payItem(
     }
     needed = token.assetId === treasury.assetId ? rescale(withdrawAmount, token.decimals, USD_DECIMALS) : null;
     const withdraw = await account.execute(
-      { kind: "withdraw", asset: token.assetId, amount: withdrawAmount, chain: token.chain, recipient: planned.address, memo: planned.memo },
+      sui
+        ? { kind: "withdraw", asset: token.assetId, amount: withdrawAmount, chain: token.chain, recipient: sui.recipient, memo: null, ...(sui.order ? { order: sui.order } : {}) }
+        : { kind: "withdraw", asset: token.assetId, amount: withdrawAmount, chain: token.chain, recipient: planned.address, memo: planned.memo },
       key("withdraw"),
     );
+    if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, item);
     if (withdraw.status === "refused") return stop(problemFromRefusal(withdraw, status?.weekResetsAt ?? null));
     references.push(withdraw.correlationId);
 
@@ -279,6 +345,26 @@ export async function payItem(
     // Network or service trouble: the result is unclear, so the next try replays the same keys.
     return stop({ kind: "transient", message: `I couldn't finish this payment just now (${friendlyError(e)}) I'll try again shortly.`, definite: false });
   }
+}
+
+/**
+ * Sui: the vault says another payment already covered this standing order's week or month (EPeriodPaid; this item's own
+ * earlier try would have come back as paid, lib/agent-account/sui.ts). Nothing was sent: the item is set aside as
+ * done, like a twin for the same payday (lib/agent/engine.ts), with plain words and nothing for the owner to do.
+ */
+async function alreadyPaidForPeriod(db: PrismaClient, item: PlanItemView): Promise<PlanItemView["payStatus"]> {
+  const period = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  const reason = `Already paid for that ${period}.`;
+  await db.planItem.update({ where: { id: item.id }, data: { placement: "held", reason, payStatus: "planned", payReason: null, payCode: null, retryAt: null, neededUsd: null } });
+  await db.auditEvent.create({
+    data: {
+      kind: "payment_skipped",
+      actor: "agent",
+      message: `${item.payeeName} was already paid for that ${period} (${item.forWhat}), so I didn't pay again.`,
+      data: JSON.stringify({ itemId: item.id }),
+    },
+  });
+  return "planned";
 }
 
 /** Pays every item of an approved plan that has not been paid yet, one at a time. */
