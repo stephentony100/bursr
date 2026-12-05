@@ -1,0 +1,193 @@
+import { describe, expect, it } from "vitest";
+import type { Policy } from "@near-intents-agent-api/sdk";
+import {
+  SUI_VAULT_MAX_BALANCE,
+  SUI_VAULT_ERRORS,
+  suiPaymentKey,
+  suiPersonKey,
+  suiAbortCode,
+  refusalForSuiVaultError,
+  suiTzShifted,
+  suiLocalDay,
+  suiWeekIndex,
+  suiMonthIndex,
+  suiPeriodFor,
+  suiVaultLimits,
+} from "./sui-vault";
+
+const UTC = 840;
+const LAGOS = 900;
+
+describe("period maths matches periods_tests.move", () => {
+  it("weeks start on Monday", () => {
+    expect(suiWeekIndex(4)).toBe(1); // Mon 5 Jan 1970
+    expect(suiWeekIndex(20766)).toBe(2967); // Mon 9 Nov 2026
+    expect(suiWeekIndex(20772)).toBe(2967); // Sun 15 Nov 2026
+    expect(suiWeekIndex(20773)).toBe(2968); // Mon 16 Nov 2026
+  });
+
+  it("months follow the calendar", () => {
+    expect(suiMonthIndex(20770)).toBe(24322); // 13 Nov 2026
+    expect(suiMonthIndex(20818)).toBe(24323); // 31 Dec 2026
+    expect(suiMonthIndex(20819)).toBe(24324); // 1 Jan 2027
+    expect(suiMonthIndex(21243)).toBe(24337); // 29 Feb 2028 (leap year)
+    expect(suiMonthIndex(21244)).toBe(24338); // 1 Mar 2028
+  });
+
+  it("the business time zone decides the day (Lagos boundary)", () => {
+    // 23:30 UTC on Sun 15 Nov 2026 is already Mon 16 Nov in Lagos.
+    expect(suiLocalDay(1794785400000, UTC)).toBe(20772);
+    expect(suiLocalDay(1794785400000, LAGOS)).toBe(20773);
+    expect(suiPeriodFor("week", 1794785400000, UTC)).toBe(2967);
+    expect(suiPeriodFor("week", 1794785400000, LAGOS)).toBe(2968);
+    // 23:30 UTC on 31 Dec 2026 is January in Lagos.
+    expect(suiPeriodFor("month", 1798759800000, UTC)).toBe(24323);
+    expect(suiPeriodFor("month", 1798759800000, LAGOS)).toBe(24324);
+  });
+});
+
+describe("suiTzShifted", () => {
+  it("is 900 for Africa/Lagos", () => {
+    expect(suiTzShifted("Africa/Lagos", new Date("2026-11-15T23:30:00Z"))).toBe(900);
+  });
+
+  it("is 840 for UTC", () => {
+    expect(suiTzShifted("UTC", new Date("2026-11-15T23:30:00Z"))).toBe(840);
+  });
+
+  it("clamps to 0..1680", () => {
+    expect(suiTzShifted("Pacific/Kiritimati", new Date("2026-11-15T23:30:00Z"))).toBeLessThanOrEqual(1680);
+    expect(suiTzShifted("Etc/GMT+12", new Date("2026-11-15T23:30:00Z"))).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("suiAbortCode", () => {
+  it("parses the MoveAbort(MoveLocation ...) shape", () => {
+    const msg =
+      'MoveAbort(MoveLocation { module: ModuleId { address: 8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a62, name: Identifier("vault") }, function: 12, instruction: 34, function_name: Some("pay") }, 14)';
+    expect(suiAbortCode(msg)).toEqual({ code: 14, module: "vault" });
+  });
+
+  it("parses the 'aborted within function' shape", () => {
+    const msg =
+      "MoveAbort error in the transaction: aborted within function '0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a62::vault::pay_order' at offset 10 with code 14";
+    expect(suiAbortCode(msg)).toEqual({ code: 14, module: "vault" });
+  });
+
+  it("parses the periods module", () => {
+    const msg =
+      "aborted within function '0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a62::periods::check_tz' at offset 2 with code 100";
+    expect(suiAbortCode(msg)).toEqual({ code: 100, module: "periods" });
+  });
+
+  it("handles an Error object", () => {
+    const err = new Error(
+      'MoveAbort(MoveLocation { module: ModuleId { address: 8b61, name: Identifier("vault") }, function: 1 }, 9)',
+    );
+    expect(suiAbortCode(err)).toEqual({ code: 9, module: "vault" });
+  });
+
+  it("returns null for anything else", () => {
+    expect(suiAbortCode("insufficient gas")).toBeNull();
+    expect(suiAbortCode(new Error("network timeout"))).toBeNull();
+    expect(suiAbortCode(null)).toBeNull();
+    expect(suiAbortCode(42)).toBeNull();
+  });
+});
+
+describe("refusalForSuiVaultError", () => {
+  it("gives plain English for the documented codes", () => {
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EFrozen)).toEqual({ reason: "Payments are paused.", retry: false });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EOverPaymentCap)).toEqual({
+      reason: "That's more than your largest single payment.",
+      retry: false,
+    });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EOverWeeklyCap)).toEqual({
+      reason: "That would go over your weekly limit.",
+      retry: false,
+    });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.ELowBalance)).toEqual({
+      reason: "Not enough money in your Bursr wallet.",
+      retry: true,
+    });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EPeriodPaid)).toEqual({
+      reason: "Already paid for that week or month.",
+      retry: false,
+    });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EPeriodTooFar)).toEqual({ reason: "That's too far ahead.", retry: false });
+    expect(refusalForSuiVaultError(SUI_VAULT_ERRORS.EPeriodPast)).toEqual({
+      reason: "That week or month has passed: pay it yourself from the chat.",
+      retry: false,
+    });
+  });
+
+  it("retry is true only for 9 (low balance)", () => {
+    for (const code of Object.values(SUI_VAULT_ERRORS)) {
+      const { retry } = refusalForSuiVaultError(code);
+      expect(retry).toBe(code === SUI_VAULT_ERRORS.ELowBalance);
+    }
+  });
+
+  it("gives a plain sentence for every other documented code, and for unknown codes", () => {
+    for (const code of Object.values(SUI_VAULT_ERRORS)) {
+      const { reason } = refusalForSuiVaultError(code);
+      expect(typeof reason).toBe("string");
+      expect(reason.length).toBeGreaterThan(0);
+    }
+    expect(refusalForSuiVaultError(999).reason.length).toBeGreaterThan(0);
+    expect(refusalForSuiVaultError(999).retry).toBe(false);
+  });
+});
+
+describe("payment keys", () => {
+  it("suiPaymentKey is deterministic and 32 bytes", () => {
+    const a = suiPaymentKey("bursr-payment-1");
+    const b = suiPaymentKey("bursr-payment-1");
+    const c = suiPaymentKey("bursr-payment-2");
+    expect(a).toEqual(b);
+    expect(a.length).toBe(32);
+    expect(a).not.toEqual(c);
+  });
+
+  it("suiPersonKey is the UTF-8 bytes of the payee id", () => {
+    const key = suiPersonKey("payee-1");
+    expect(key).toEqual(new TextEncoder().encode("payee-1"));
+  });
+});
+
+describe("suiVaultLimits", () => {
+  const policy = {
+    frozen: false,
+    actions: ["transfer"],
+    confidential: false,
+    owner_approval: false,
+    assets: "any",
+    limits: {
+      per_transaction: { "nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near": "50000000" },
+    },
+    max_actions_per_hour: null,
+    destinations: { mode: "any", list: [] },
+    budget: { daily_usd: null, weekly_usd: "250.00", monthly_usd: null },
+    timelock_ms: 0,
+  } as unknown as Policy;
+
+  it("round-trips the USD caps into 6-decimal units", () => {
+    expect(suiVaultLimits(policy)).toEqual({ perPaymentCap: 50_000_000n, weeklyCap: 250_000_000n });
+  });
+
+  it("throws a plain error when the policy has no per-payment cap", () => {
+    const bad = { ...policy, limits: { per_transaction: {} } } as unknown as Policy;
+    expect(() => suiVaultLimits(bad)).toThrow();
+  });
+
+  it("throws a plain error when the policy has no weekly limit", () => {
+    const bad = { ...policy, budget: { ...policy.budget, weekly_usd: null } } as unknown as Policy;
+    expect(() => suiVaultLimits(bad)).toThrow();
+  });
+});
+
+describe("SUI_VAULT_MAX_BALANCE", () => {
+  it("is 500 USDC at 6 decimals", () => {
+    expect(SUI_VAULT_MAX_BALANCE).toBe(500_000_000n);
+  });
+});
