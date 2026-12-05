@@ -25,6 +25,15 @@ export function formatUnits(amount: bigint, decimals: number): string {
   return `${neg ? "-" : ""}${whole}${frac ? "." + frac : ""}`;
 }
 
+/**
+ * Micro-dollars as a plain amount for an input box: 100000000n → "100",
+ * 12500000n → "12.5". formatUnits already drops trailing zeros; never trim
+ * its output again (that turned "100" into "1").
+ */
+export function suggestedDollars(micros: bigint): string {
+  return formatUnits(micros, USD_DECIMALS);
+}
+
 /** For screens: "$1,234.50". */
 export function formatUsd(micros: bigint): string {
   const cents = (micros + 5_000n) / 10_000n; // round half up to cents

@@ -1,6 +1,8 @@
 import { SuiGraphQLClient } from "@mysten/sui/graphql";
 import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import { verifyPersonalMessageSignature } from "@mysten/sui/verify";
+import { suiKitNetwork } from "./edition";
+import { readEnv } from "./env";
 import { checkChallenge, SIGN_IN_MESSAGE, signInRecipient } from "./owner";
 
 // Live mode sign-in with a Sui wallet. The wallet signs a personal message that
@@ -8,7 +10,16 @@ import { checkChallenge, SIGN_IN_MESSAGE, signInRecipient } from "./owner";
 // rebuilds that message itself and checks the signature against the claimed
 // address. The browser's copy of the message is never trusted.
 
-export const SUI_MAINNET_GRAPHQL = "https://graphql.mainnet.sui.io/graphql";
+/**
+ * Where a Sui wallet's sign-in is checked: the network the browser's Sui
+ * wallet kit signs for (lib/edition.ts suiKitNetwork). The Sui edition uses
+ * its own network (testnet this milestone); the NEAR edition stays on mainnet.
+ * zkLogin signatures only verify on the network they were made for.
+ */
+export function suiSignInGraphql(env: { BURSR_CHAIN?: string; SUI_NETWORK?: string } = readEnv()): { network: "testnet" | "mainnet"; url: string } {
+  const network = suiKitNetwork(env.BURSR_CHAIN, env.SUI_NETWORK);
+  return { network, url: `https://graphql.${network}.sui.io/graphql` };
+}
 
 /** The exact text the Sui wallet shows and signs. */
 export function suiSignInMessage(nonce: string, host = signInRecipient()): string {
@@ -39,7 +50,7 @@ export async function verifySuiSignIn(
   try {
     await verifyPersonalMessageSignature(message, input.signature, {
       address,
-      client: opts.client ?? new SuiGraphQLClient({ url: SUI_MAINNET_GRAPHQL, network: "mainnet" }),
+      client: opts.client ?? new SuiGraphQLClient(suiSignInGraphql()),
     });
   } catch {
     throw new SuiSignInError("Signature not accepted");

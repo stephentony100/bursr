@@ -21,7 +21,7 @@ import { agentAccount } from "@/lib/agent-account";
 import { nextPayday, paydayNeed } from "@/lib/agent/view";
 import { getOwner, guardPage, appDb } from "@/lib/session";
 import { readEnv } from "@/lib/env";
-import { formatUnits, formatUsd, rescale, USD_DECIMALS } from "@/lib/money";
+import { formatUnits, formatUsd, rescale, suggestedDollars, USD_DECIMALS } from "@/lib/money";
 import { getAccountRecord, getBusiness } from "@/lib/store";
 
 export default async function AddMoneyPage() {
@@ -78,7 +78,7 @@ export default async function AddMoneyPage() {
 
       {stellar && vaultId && ramp && (
         <NairaIn
-          suggestedUsd={short > 0n ? formatUnits(short, USD_DECIMALS).replace(/\.?0+$/, "") : null}
+          suggestedUsd={short > 0n ? suggestedDollars(short) : null}
           practice={ramp.name === "practice"}
           needsVerify={ramp.name === "linq" && !(await rampPerson(await appDb()))?.verified}
         />
@@ -93,7 +93,7 @@ export default async function AddMoneyPage() {
         </section>
       )}
       {stellar ? (
-        !passkeyOwner && <StellarAddMoney suggestedUsd={short > 0n ? formatUnits(short, USD_DECIMALS).replace(/\.?0+$/, "") : null} vaultId={vaultId} />
+        !passkeyOwner && <StellarAddMoney suggestedUsd={short > 0n ? suggestedDollars(short) : null} vaultId={vaultId} />
       ) : sui ? (
         await suiMoney(short)
       ) : dryRun ? (
@@ -105,7 +105,7 @@ export default async function AddMoneyPage() {
           </ActionForm>
         </section>
       ) : (
-        <AddMoney suggestedUsd={short > 0n ? formatUnits(short, USD_DECIMALS).replace(/\.?0+$/, "") : null} from={(await getOwner())?.chain === "sui" ? "sui" : "near"} />
+        <AddMoney suggestedUsd={short > 0n ? suggestedDollars(short) : null} from={(await getOwner())?.chain === "sui" ? "sui" : "near"} />
       )}
 
       {stellar && vaultId && ramp && <NairaOut balance={balance === null ? "…" : formatUsd(balance)} practice={ramp.name === "practice"} withPasskey={passkeyOwner} />}
@@ -146,6 +146,9 @@ async function suiMoney(short: bigint) {
   const usdc = suiUsdcToken();
   // One read for the balance and the vault's own max balance; null (with the page saying so) when the network doesn't answer.
   const vault = panel.vaultId ? await readVault(panel.vaultId).catch(() => null) : null;
+  // "Take money out" needs the owner's passkey: an owner signed in with a Sui wallet has none.
+  const address = owner?.accountId.startsWith("sui:") ? ownerAddress(owner.accountId) : null;
+  const passkey = address ? await db.suiPasskey.findUnique({ where: { address }, select: { address: true } }) : null;
   const qrSvg = panel.vaultId ? await QRCode.toString(panel.vaultId, { type: "svg", margin: 1, width: 192 }) : null;
   return (
     <SuiAddMoney
@@ -158,7 +161,7 @@ async function suiMoney(short: bigint) {
       network={net.network}
       vaultBalance={vault ? vault.balance.toString() : null}
       maxBalance={vault ? vault.maxBalance.toString() : null}
-      ownerAddress={owner?.accountId.startsWith("sui:") ? ownerAddress(owner.accountId) : null}
+      passkeyAddress={passkey?.address ?? null}
       suggestedUsd={short > 0n ? formatUnits(rescale(short, USD_DECIMALS, usdc.decimals), usdc.decimals) : null}
       addressCard={panel.vaultId && qrSvg ? <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={net.network === "testnet"} /> : null}
     />

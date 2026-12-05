@@ -6,7 +6,7 @@ import { useState, useSyncExternalStore } from "react";
 import { createInviteAction, onboardLimitsAction, type InviteResult } from "@/app/actions";
 import { ActionForm } from "@/components/forms";
 import type { PayoutToken, Rules } from "@/lib/domain";
-import { formatUnits, USD_DECIMALS } from "@/lib/money";
+import { suggestedDollars } from "@/lib/money";
 import { WEEKDAYS } from "@/lib/schedule";
 import { chainName } from "@/lib/chains";
 import { signOut } from "./wallet";
@@ -70,7 +70,7 @@ const PRESETS = [
 ] as const;
 
 export function LimitsForm({ rules, tokens }: { rules: Rules; tokens: PayoutToken[] }) {
-  const usd = (micros: string) => formatUnits(BigInt(micros), USD_DECIMALS).replace(/\.?0+$/, "");
+  const usd = (micros: string) => suggestedDollars(BigInt(micros));
   const [v, setV] = useState({ weekly: usd(rules.weeklyCapUsd), single: usd(rules.perPaymentCapUsd), ask: usd(rules.approvalThresholdUsd) });
   const chosen = new Set(rules.payoutTokens.map((t) => t.assetId));
   return (

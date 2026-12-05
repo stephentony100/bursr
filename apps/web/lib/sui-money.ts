@@ -12,7 +12,7 @@ export type MoneyCheck = { ok: true } | { ok: false; reason: string };
 const ZERO = "Enter an amount more than zero.";
 
 /** Dollars in words, rounded down to the cent so a limit is never overstated: "$500", "$4.50". */
-function dollars(amount: bigint, decimals: number): string {
+export function suiDollars(amount: bigint, decimals: number): string {
   const cents = decimals >= 2 ? amount / 10n ** BigInt(decimals - 2) : amount * 10n ** BigInt(2 - decimals);
   const whole = cents / 100n;
   const rest = cents % 100n;
@@ -24,10 +24,13 @@ export function parseDollars(text: string, decimals: number): { ok: true; amount
   const t = text.trim().replace(/^\$\s*/, "");
   if (text.trim() === "") return { ok: false, reason: "Enter an amount, like 25." };
   if (/^-\s*\d/.test(t)) return { ok: false, reason: ZERO };
-  const m = /^(\d*)(?:\.(\d+))?$/.exec(t);
-  if (!m || (m[1] === "" && m[2] === undefined)) return { ok: false, reason: "Enter an amount in dollars, like 25 or 12.50." };
-  if ((m[2] ?? "").length > decimals) return { ok: false, reason: `Use at most ${decimals} digits after the point, like 12.50.` };
-  const amount = parseUnits(`${m[1] || "0"}${m[2] === undefined ? "" : `.${m[2]}`}`, decimals);
+  // "12." is 12; "." alone isn't an amount.
+  const m = /^(\d*)(?:\.(\d*))?$/.exec(t);
+  const whole = m?.[1] ?? "";
+  const frac = m?.[2] ?? "";
+  if (!m || (whole === "" && frac === "")) return { ok: false, reason: "Enter an amount in dollars, like 25 or 12.50." };
+  if (frac.length > decimals) return { ok: false, reason: `Use at most ${decimals} digits after the point, like 12.50.` };
+  const amount = parseUnits(`${whole || "0"}${frac ? `.${frac}` : ""}`, decimals);
   if (amount <= 0n) return { ok: false, reason: ZERO };
   return { ok: true, amount };
 }
@@ -47,11 +50,11 @@ export function checkSuiDeposit(p: { amount: bigint; vaultBalance: bigint; maxBa
   const decimals = p.decimals ?? 6;
   if (p.amount <= 0n) return { ok: false, reason: ZERO };
   const room = suiDepositRoom(p.vaultBalance, p.maxBalance);
-  const cap = dollars(p.maxBalance, decimals);
+  const cap = suiDollars(p.maxBalance, decimals);
   if (room === 0n) return { ok: false, reason: `Your Bursr wallet holds up to ${cap} and is full. To add more, send USDC to its address below.` };
-  if (p.amount > room) return { ok: false, reason: `Your Bursr wallet holds up to ${cap}. You can add up to ${dollars(room, decimals)} now.` };
+  if (p.amount > room) return { ok: false, reason: `Your Bursr wallet holds up to ${cap}. You can add up to ${suiDollars(room, decimals)} now.` };
   if (p.walletBalance != null && p.amount > p.walletBalance) {
-    return { ok: false, reason: `Your Sui wallet holds ${dollars(p.walletBalance, decimals)} USDC, less than that. Add less, or get more USDC into your Sui wallet first.` };
+    return { ok: false, reason: `Your Sui wallet holds ${suiDollars(p.walletBalance, decimals)}, less than that. Add less, or get more USDC into your Sui wallet first.` };
   }
   return { ok: true };
 }
@@ -60,7 +63,7 @@ export function checkSuiDeposit(p: { amount: bigint; vaultBalance: bigint; maxBa
 export function checkSuiWithdraw(p: { amount: bigint; vaultBalance: bigint; decimals?: number }): MoneyCheck {
   if (p.amount <= 0n) return { ok: false, reason: ZERO };
   if (p.vaultBalance <= 0n) return { ok: false, reason: "Your Bursr wallet is empty, so there's nothing to take out." };
-  if (p.amount > p.vaultBalance) return { ok: false, reason: `Your Bursr wallet holds ${dollars(p.vaultBalance, p.decimals ?? 6)}. Take out up to that.` };
+  if (p.amount > p.vaultBalance) return { ok: false, reason: `Your Bursr wallet holds ${suiDollars(p.vaultBalance, p.decimals ?? 6)}. Take out up to that.` };
   return { ok: true };
 }
 

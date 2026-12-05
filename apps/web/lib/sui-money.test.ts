@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkSuiDeposit, checkSuiWithdraw, parseDollars, suiDepositFailure, suiDepositRoom, suiWalletErrorWords } from "./sui-money";
+import { checkSuiDeposit, checkSuiWithdraw, parseDollars, suiDepositFailure, suiDepositRoom, suiDollars, suiWalletErrorWords } from "./sui-money";
 
 // Sui edition, wallet page: the amount checks that run in the browser before
 // a Sui wallet or the passkey is asked to sign. USDC on Sui has 6 decimals.
@@ -13,6 +13,7 @@ describe("parseDollars", () => {
     expect(parseDollars("12.50", 6)).toEqual({ ok: true, amount: 12_500_000n });
     expect(parseDollars(" $0.000001 ", 6)).toEqual({ ok: true, amount: 1n });
     expect(parseDollars(".5", 6)).toEqual({ ok: true, amount: 500_000n });
+    expect(parseDollars("12.", 6)).toEqual({ ok: true, amount: 12_000_000n });
   });
 
   it("refuses an empty amount", () => {
@@ -31,7 +32,7 @@ describe("parseDollars", () => {
   });
 
   it("refuses anything that isn't a plain amount", () => {
-    for (const text of ["abc", "1,000", "1e3", "12.5.0", "$", "Infinity", "0x10"]) {
+    for (const text of ["abc", "1,000", "1e3", "12.5.0", "$", ".", "$.", "Infinity", "0x10"]) {
       expect(parseDollars(text, 6)).toEqual({ ok: false, reason: "Enter an amount in dollars, like 25 or 12.50." });
     }
   });
@@ -81,7 +82,7 @@ describe("checkSuiDeposit", () => {
   it("refuses more than the Sui wallet holds, when that's known", () => {
     expect(checkSuiDeposit({ amount: usd(30), vaultBalance: 0n, maxBalance: CAP, walletBalance: 12_340_000n })).toEqual({
       ok: false,
-      reason: "Your Sui wallet holds $12.34 USDC, less than that. Add less, or get more USDC into your Sui wallet first.",
+      reason: "Your Sui wallet holds $12.34, less than that. Add less, or get more USDC into your Sui wallet first.",
     });
     expect(checkSuiDeposit({ amount: usd(30), vaultBalance: 0n, maxBalance: CAP, walletBalance: usd(30) })).toEqual({ ok: true });
     // Unknown wallet balance: the wallet itself refuses if it's short.
@@ -157,5 +158,14 @@ describe("suiWalletErrorWords", () => {
   it("leaves anything else to the usual plain-words translation", () => {
     expect(suiWalletErrorWords(new Error("Something odd"), "testnet")).toBeNull();
     expect(suiWalletErrorWords(undefined, "testnet")).toBeNull();
+  });
+});
+
+describe("suiDollars", () => {
+  it("shows dollars rounded down to the cent, without .00 for whole amounts", () => {
+    expect(suiDollars(500_000_000n, 6)).toBe("$500");
+    expect(suiDollars(1_234_500_000n, 6)).toBe("$1,234.50");
+    expect(suiDollars(4_499_999n, 6)).toBe("$4.49");
+    expect(suiDollars(1n, 6)).toBe("$0");
   });
 });

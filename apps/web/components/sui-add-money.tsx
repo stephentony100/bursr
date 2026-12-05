@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 import { friendlyError } from "@/lib/errors";
 import { formatUnits } from "@/lib/money";
-import { checkSuiDeposit, checkSuiWithdraw, parseDollars, suiDepositRoom } from "@/lib/sui-money";
+import { checkSuiDeposit, checkSuiWithdraw, parseDollars, suiDepositRoom, suiDollars } from "@/lib/sui-money";
 import type { SuiSetupView } from "@/lib/sui-setup";
 import { SuiApprovalCard } from "./sui-approval-card";
 import { useSuiApproval } from "./use-sui-approval";
@@ -39,8 +39,8 @@ export interface SuiAddMoneyProps {
   /** What the Bursr wallet holds and the most a deposit can take it to; null when the network couldn't be read. */
   vaultBalance: string | null;
   maxBalance: string | null;
-  /** The owner's passkey wallet address (where "Take money out" sends). */
-  ownerAddress: string | null;
+  /** The signed-in owner's passkey wallet address (where "Take money out" sends); null when they signed in with a Sui wallet and have no passkey. */
+  passkeyAddress: string | null;
   suggestedUsd: string | null;
   /** The address card (components/usdc-deposit.tsx), rendered on the server with its QR code. */
   addressCard: ReactNode;
@@ -51,11 +51,6 @@ const quiet = "rounded-xl border border-line bg-card px-4 py-2 text-sm font-semi
 const input = "w-32 rounded-xl border border-line bg-card px-3 py-2 text-sm";
 const card = "rounded-2xl border border-line bg-card p-5";
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-/** "$12.5" style words for amounts the owner typed (already checked). */
-const words = (amount: bigint, decimals: number) => {
-  const [whole, frac = ""] = formatUnits(amount, decimals).split(".");
-  return `$${BigInt(whole).toLocaleString("en-US")}${frac ? `.${frac.padEnd(2, "0")}` : ""}`;
-};
 
 /** How often the "being set up" view asks the server again. */
 const SETUP_REFRESH_MS = 15_000;
@@ -105,7 +100,7 @@ export function SuiAddMoney(props: SuiAddMoneyProps) {
           </a>
         </section>
       )}
-      <TakeOut decimals={props.decimals} vaultBalance={vaultBalance} ownerAddress={props.ownerAddress} />
+      <TakeOut decimals={props.decimals} vaultBalance={vaultBalance} passkeyAddress={props.passkeyAddress} />
     </>
   );
 }
@@ -158,7 +153,7 @@ function FromSuiWallet(p: Omit<SuiAddMoneyProps, "vaultBalance" | "maxBalance" |
       const check = checkSuiDeposit({ amount: parsed.amount, vaultBalance: p.vaultBalance, maxBalance: p.maxBalance, walletBalance: walletUsdc, decimals: p.decimals });
       if (!check.ok) return setMsg({ ok: false, text: check.reason });
       await addMoneyFromSuiWallet({ packageId: p.packageId, usdcType: p.usdcType, vaultId: p.vaultId, amount: parsed.amount });
-      setMsg({ ok: true, text: `Added ${words(parsed.amount, p.decimals)}. Your agent can pay from it now.` });
+      setMsg({ ok: true, text: `Added ${suiDollars(parsed.amount, p.decimals)}. Your agent can pay from it now.` });
       setAmount("");
       setHeld((await suiWalletBalances(p.usdcType))?.usdc ?? null);
       router.refresh();
@@ -177,8 +172,8 @@ function FromSuiWallet(p: Omit<SuiAddMoneyProps, "vaultBalance" | "maxBalance" |
       </p>
       {p.maxBalance !== null && room !== null && (
         <p className="mt-2 text-sm">
-          Your Bursr wallet holds up to {words(p.maxBalance, p.decimals)}.{" "}
-          {room > 0n ? `You can add up to ${words(room, p.decimals)} now.` : "It's full: to add more, send USDC to its address below."}
+          Your Bursr wallet holds up to {suiDollars(p.maxBalance, p.decimals)}.{" "}
+          {room > 0n ? `You can add up to ${suiDollars(room, p.decimals)} now.` : "It's full: to add more, send USDC to its address below."}
         </p>
       )}
 
@@ -209,7 +204,7 @@ function FromSuiWallet(p: Omit<SuiAddMoneyProps, "vaultBalance" | "maxBalance" |
         <div className="mt-3 space-y-3">
           <p className="text-sm text-muted">
             From <span className="num">{short(address)}</span>
-            {held !== null && <> · it holds {words(held, p.decimals)} USDC</>}
+            {held !== null && <> · it holds {suiDollars(held, p.decimals)}</>}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm">$</span>
@@ -232,10 +227,20 @@ function FromSuiWallet(p: Omit<SuiAddMoneyProps, "vaultBalance" | "maxBalance" |
 
 // --- out to the owner's passkey wallet ----------------------------------------------
 
-function TakeOut({ decimals, vaultBalance, ownerAddress }: { decimals: number; vaultBalance: bigint | null; ownerAddress: string | null }) {
+function TakeOut({ decimals, vaultBalance, passkeyAddress }: { decimals: number; vaultBalance: bigint | null; passkeyAddress: string | null }) {
   const a = useSuiApproval();
   const [amount, setAmount] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
+
+  // Signed in with a Sui wallet, no passkey: only the passkey can take money out (lib/sui-owner.ts).
+  if (!passkeyAddress) {
+    return (
+      <section className={card}>
+        <h2 className="text-base font-bold">Take money out</h2>
+        <p className="mt-1 text-sm text-muted">Taking money out needs your passkey. Sign in with your passkey to do it.</p>
+      </section>
+    );
+  }
 
   function start() {
     setProblem(null);
@@ -251,7 +256,7 @@ function TakeOut({ decimals, vaultBalance, ownerAddress }: { decimals: number; v
     <section className={card}>
       <h2 className="text-base font-bold">Take money out to my passkey wallet</h2>
       <p className="mt-1 text-sm text-muted">
-        It goes only to your own passkey wallet{ownerAddress ? <> (<span className="num">{short(ownerAddress)}</span>)</> : null}. You approve it with your passkey, and Bursr pays the network fee.
+        It goes only to your own passkey wallet (<span className="num">{short(passkeyAddress)}</span>). You approve it with your passkey, and Bursr pays the network fee.
       </p>
       {!a.prepared && (
         <div className="mt-3 flex flex-wrap items-center gap-2">

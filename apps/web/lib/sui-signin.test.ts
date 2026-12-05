@@ -2,7 +2,7 @@ import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { describe, expect, it } from "vitest";
 import { checkChallenge, issueSessionCookie, newChallenge, sessionFromCookie } from "./owner";
 import { ownerChain, ownerLabel } from "./owner-id";
-import { suiSignInMessage, verifySuiSignIn } from "./sui-signin";
+import { suiSignInGraphql, suiSignInMessage, verifySuiSignIn } from "./sui-signin";
 
 // A real Sui keypair signs the personal message, as a wallet would.
 const owner = new Ed25519Keypair();
@@ -66,5 +66,19 @@ describe("owner IDs across wallet families", () => {
     const s = sessionFromCookie(issueSessionCookie(id, ""));
     expect(s).toMatchObject({ accountId: id, chain: "sui", publicKey: null, demo: false });
     expect(sessionFromCookie(issueSessionCookie("alice.near", "ed25519:k"))).toMatchObject({ chain: "near", publicKey: "ed25519:k" });
+  });
+});
+
+describe("which Sui network checks a wallet sign-in", () => {
+  // zkLogin signatures (Slush with Google/Apple) are checked over GraphQL on the network the wallet signed for.
+  it("the Sui edition checks on its own network, the same as the browser's Sui wallet kit", () => {
+    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "testnet" })).toEqual({ network: "testnet", url: "https://graphql.testnet.sui.io/graphql" });
+    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet" })).toEqual({ network: "mainnet", url: "https://graphql.mainnet.sui.io/graphql" });
+  });
+
+  it("the NEAR edition (and an unset chain) keeps mainnet, whatever SUI_NETWORK says", () => {
+    expect(suiSignInGraphql({ BURSR_CHAIN: "near", SUI_NETWORK: "testnet" })).toEqual({ network: "mainnet", url: "https://graphql.mainnet.sui.io/graphql" });
+    expect(suiSignInGraphql({ BURSR_CHAIN: undefined, SUI_NETWORK: "testnet" })).toEqual({ network: "mainnet", url: "https://graphql.mainnet.sui.io/graphql" });
+    expect(suiSignInGraphql({ BURSR_CHAIN: "stellar", SUI_NETWORK: "testnet" }).network).toBe("mainnet");
   });
 });
