@@ -1,0 +1,491 @@
+import { bcs } from "@mysten/sui/bcs";
+import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
+import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Rules } from "./domain";
+import { dataKey, openGrant } from "./grant-store";
+import { NAIRA_BANK } from "./naira-payee";
+import { telegramOwnerSession } from "./owner";
+import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
+import { suiNetwork, suiUsdcToken } from "./sui-network";
+import { prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { suiPaymentKey } from "./sui-vault";
+import { getAccountRecord, getBusiness } from "./store";
+import { createTestDb } from "./test-db";
+
+// No network here. lib/sui.ts is the real module except that buildSponsored
+// runs against a fake client (its resolver fills in gas price, expiry and the
+// vault's shared-object version) with a throwaway sponsor key, and
+// executeSigned / checkOutcome / readVault are stubs. The owner's passkey is
+// played by a throwaway Ed25519 key: the bytes and sponsorship are the same.
+
+const h = vi.hoisted(() => ({
+  executeSigned: vi.fn(),
+  checkOutcome: vi.fn(),
+  readVault: vi.fn(),
+  sponsor: null as unknown as { toSuiAddress(): string },
+}));
+
+vi.mock("./sui", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./sui")>();
+  const { Ed25519Keypair: Kp } = await import("@mysten/sui/keypairs/ed25519");
+  const sponsor = Kp.generate();
+  h.sponsor = sponsor;
+  const CHAIN = "J5NrKxTvpnfPnMLKzinWsZeo3oHD9Nm36YoScEnZc74Y";
+  const client = {
+    core: {
+      resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
+        data.gasData.price ??= "1000";
+        data.expiration ??= {
+          $kind: "ValidDuring",
+          ValidDuring: { minEpoch: "10", maxEpoch: "11", minTimestamp: null, maxTimestamp: null, chain: CHAIN, nonce: 7 },
+        };
+        data.inputs = data.inputs.map((input: any) =>
+          input.$kind === "UnresolvedObject"
+            ? { $kind: "Object", Object: { $kind: "SharedObject", SharedObject: { objectId: input.UnresolvedObject.objectId, initialSharedVersion: "1", mutable: true } } }
+            : input,
+        );
+        await next();
+      },
+    },
+  };
+  return {
+    ...real,
+    buildSponsored: (tx: Transaction, sender: string) => real.buildSponsored(tx, sender, { client: client as never, sponsor }),
+    executeSigned: h.executeSigned,
+    checkOutcome: h.checkOutcome,
+    readVault: h.readVault,
+  };
+});
+
+vi.mock("./tokens", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./tokens")>();
+  const { suiUsdcToken: usdc } = await import("./sui-network");
+  return { ...real, payoutTokens: async () => [usdc()] };
+});
+
+const t = createTestDb();
+const DATA_KEY = "ab".repeat(32);
+const ownerKey = Ed25519Keypair.generate();
+const OWNER = ownerKey.toSuiAddress();
+const owner = telegramOwnerSession(`sui:${OWNER}`);
+const stranger = Ed25519Keypair.generate();
+const strangerSession = telegramOwnerSession(`sui:${stranger.toSuiAddress()}`);
+const PASSKEY_PUB = Buffer.alloc(33, 2).toString("base64");
+const ADA_SUI = "0x" + "a1".repeat(32);
+const BEN_SUI = "0x" + "b2".repeat(32);
+const VAULT_ID = "0x" + "77".repeat(32);
+const DIGEST = "9vYQ3hG1m2Wd3FL5c5zq9oGkQzJ1oA4bH1nH9b1bVxkP";
+const usd = (n: number) => (BigInt(n) * 1_000_000n).toString();
+
+const USDC = () => suiUsdcToken();
+function suiRules(over: Partial<Rules> = {}): Rules {
+  return {
+    weeklyCapUsd: usd(1000),
+    perPaymentCapUsd: usd(400),
+    approvalThresholdUsd: usd(250),
+    treasury: USDC(),
+    payoutTokens: [USDC()],
+    paydayWeekday: 5,
+    monthlyPayday: 0,
+    timeZone: "Africa/Lagos", // UTC+1, no summer time: shifted 900
+    frozen: false,
+    autopilot: true,
+    invoiceTiming: "due",
+    fee: null,
+    ...over,
+  };
+}
+
+const ids: Record<string, string> = {};
+
+async function seed() {
+  await t.db.business.create({ data: { name: "Mama Put", ownerAccountId: owner.accountId, rules: JSON.stringify(suiRules()) } });
+  await t.db.suiPasskey.upsert({ where: { address: OWNER }, create: { address: OWNER, publicKey: PASSKEY_PUB, credentialId: "cred-1" }, update: {} });
+  const add = async (name: string, payout: unknown, recurring: unknown) =>
+    (await t.db.payee.create({ data: { name, category: "staff", payout: JSON.stringify(payout), recurring: JSON.stringify(recurring) } })).id;
+  ids.ada = await add("Ada", { token: USDC(), address: ADA_SUI, memo: null }, { amountUsd: usd(200), every: "week" });
+  ids.ben = await add("Ben", { token: USDC(), address: BEN_SUI, memo: null }, null);
+  ids.chi = await add("Chi", { token: NAIRA_BANK, address: "058:0123456789", memo: "CHI OKAFOR" }, { amountUsd: usd(150), every: "month" });
+}
+
+beforeEach(async () => {
+  process.env.BURSAR_DATA_KEY = DATA_KEY;
+  process.env.NEXT_PUBLIC_APP_URL = "https://bursr.xyz";
+  process.env.BURSAR_PASSKEY_RP_ID = "bursr.xyz";
+  h.executeSigned.mockReset();
+  h.checkOutcome.mockReset();
+  h.readVault.mockReset();
+  await t.db.suiPasskey.deleteMany();
+  await t.reset();
+  await seed();
+});
+afterEach(() => vi.useRealTimers());
+afterAll(() => t.close());
+
+// --- decoding what was built ---------------------------------------------------
+
+type Call = { fn: string; typeArguments: string[]; args: any[] };
+
+function decode(prepared: PreparedSuiTx) {
+  const data = Transaction.from(fromBase64(prepared.bytes)).getData();
+  const pure = (arg: any) => fromBase64(data.inputs[arg.Input].Pure!.bytes);
+  const calls: Call[] = data.commands.map((c) => {
+    expect(c.$kind).toBe("MoveCall");
+    const m = c.MoveCall!;
+    expect(normalizeSuiAddress(m.package)).toBe(normalizeSuiAddress(suiNetwork().packageId));
+    expect(m.module).toBe("vault");
+    return { fn: m.function, typeArguments: m.typeArguments, args: m.arguments };
+  });
+  return { data, calls, pure };
+}
+
+const addr = (bytes: Uint8Array) => normalizeSuiAddress(bcs.Address.parse(bytes));
+const u64 = (bytes: Uint8Array) => BigInt(bcs.u64().parse(bytes));
+const u8 = (bytes: Uint8Array) => bcs.u8().parse(bytes);
+const vecU8 = (bytes: Uint8Array) => Uint8Array.from(bcs.vector(bcs.u8()).parse(bytes));
+const text = (bytes: Uint8Array) => new TextDecoder().decode(vecU8(bytes));
+
+async function sign(prepared: PreparedSuiTx, key: Ed25519Keypair = ownerKey) {
+  return (await key.signTransaction(fromBase64(prepared.bytes))).signature;
+}
+
+/** The digest of the bytes prepared: what the network (and SuiOutcomeUnknown) reports. */
+const digestOf = (p: PreparedSuiTx) => TransactionDataBuilder.getDigestFromBytes(fromBase64(p.bytes));
+
+const vaultType = () => `${suiNetwork().originalPackageId}::vault::Vault<${suiNetwork().usdcType}>`;
+const created = (digest = DIGEST) => ({ digest, created: [{ objectId: VAULT_ID, type: vaultType() }], events: [] });
+const done = (digest = DIGEST) => ({ digest, created: [], events: [] });
+
+/** Creates the vault and lands it, so the other kinds have one. */
+async function withVault() {
+  const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+  h.executeSigned.mockResolvedValueOnce(created());
+  await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+  h.executeSigned.mockReset();
+}
+
+// --- vault_create ----------------------------------------------------------------
+
+describe("vault_create", () => {
+  it("builds new, the Sui payees, the standing orders and share, sent by the owner and paid by Bursr", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    expect(p.kind).toBe("vault_create");
+    expect(p.publicKey).toBe(PASSKEY_PUB);
+    expect(p.credentialId).toBe("cred-1");
+    expect(p.rpId).toBe("bursr.xyz");
+    expect(p.summary).toMatch(/Bursr pays the network fee/);
+    expect(p.summary).not.toMatch(/gas|object|PTB/i);
+
+    const { data, calls, pure } = decode(p);
+    expect(normalizeSuiAddress(data.sender!)).toBe(OWNER);
+    expect(normalizeSuiAddress(data.gasData.owner!)).toBe(h.sponsor.toSuiAddress());
+    expect(data.sender).not.toBe(data.gasData.owner);
+
+    expect(calls.map((c) => c.fn)).toEqual(["new", "add_payee", "add_payee", "add_payee", "set_order", "set_order", "share"]);
+    for (const c of calls) expect(c.typeArguments.map((x) => normalizeStructTag(x))).toEqual([normalizeStructTag(suiNetwork().usdcType)]);
+
+    // new(agent, per_payment_cap, weekly_cap, tz_shifted_min)
+    const [agentArg, per, weekly, tz] = calls[0].args.map(pure);
+    const agent = addr(agentArg);
+    expect(agent).not.toBe(OWNER);
+    expect(agent).not.toBe(h.sponsor.toSuiAddress());
+    expect(u64(per)).toBe(400_000_000n);
+    expect(u64(weekly)).toBe(1_000_000_000n);
+    expect(u64(tz)).toBe(900n);
+
+    // Every later call works on the vault `new` returned.
+    for (const c of calls.slice(1)) expect(c.args[0]).toEqual({ $kind: "Result", Result: 0 });
+
+    // The approved list: the two Sui people and the owner's own address (home), never the naira person.
+    const payees = calls.filter((c) => c.fn === "add_payee").map((c) => addr(pure(c.args[1])));
+    expect(payees.sort()).toEqual([normalizeSuiAddress(ADA_SUI), normalizeSuiAddress(BEN_SUI), OWNER].sort());
+
+    // Standing orders for the weekly and monthly people (Ben has no regular pay); the naira person by their dollar amount.
+    const orders = calls
+      .filter((c) => c.fn === "set_order")
+      .map((c) => ({ person: text(pure(c.args[1])), kind: u8(pure(c.args[2])), max: u64(pure(c.args[3])) }));
+    expect(orders).toEqual(
+      expect.arrayContaining([
+        { person: ids.ada, kind: 0, max: 200_000_000n },
+        { person: ids.chi, kind: 1, max: 150_000_000n },
+      ]),
+    );
+    expect(orders).toHaveLength(2);
+  });
+
+  it("seals the agent's key on success, never returns or logs it, and saves the wallet", async () => {
+    const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "info"), vi.spyOn(console, "warn"), vi.spyOn(console, "error"), vi.spyOn(console, "debug")];
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    expect(JSON.stringify(p)).not.toMatch(/suiprivkey/);
+    const agent = addr(decode(p).pure(decode(p).calls[0].args[0]));
+
+    h.executeSigned.mockResolvedValueOnce(created());
+    const sig = await sign(p);
+    const out = await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig });
+    expect(out).toEqual({ state: "done", digest: DIGEST, vaultId: VAULT_ID });
+    expect(JSON.stringify(out)).not.toMatch(/suiprivkey/);
+
+    // Owner's signature first, then Bursr's, over exactly the bytes prepared.
+    const [bytes, sigs] = h.executeSigned.mock.calls[0];
+    expect(Buffer.from(bytes).toString("base64")).toBe(p.bytes);
+    expect(sigs).toHaveLength(2);
+    expect(sigs[0]).toBe(sig);
+
+    const row = await t.db.agentAccount.findUnique({ where: { id: "main" } });
+    expect(row).toMatchObject({ backend: "sui", agentId: VAULT_ID, policyRevision: 1 });
+    expect(row!.grantSealed).not.toMatch(/suiprivkey/);
+    const secret = openGrant(row!.grantSealed!, VAULT_ID, dataKey());
+    expect(secret).toMatch(/^suiprivkey/);
+    expect(Ed25519Keypair.fromSecretKey(secret).toSuiAddress()).toBe(agent);
+
+    // The signed list counts as the owner's OK for the Sui people.
+    const trusted = await t.db.payee.findMany({ where: { trustedAt: { not: null } } });
+    expect(trusted.map((x) => x.name).sort()).toEqual(["Ada", "Ben", "Chi"]);
+
+    const audit = await t.db.auditEvent.findMany({ where: { kind: "owner_vault_create" } });
+    expect(audit).toHaveLength(1);
+    for (const spy of logs) for (const call of spy.mock.calls) expect(JSON.stringify(call)).not.toContain(secret);
+    expect(JSON.stringify(await t.db.auditEvent.findMany())).not.toContain(secret);
+    for (const spy of logs) spy.mockRestore();
+  });
+
+  it("starts paused when the owner's rules are paused", async () => {
+    const b = (await getBusiness(t.db))!;
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...b.rules, frozen: true }) } });
+    const fns = decode(await prepareSuiOwnerTx(t.db, owner, "vault_create")).calls.map((c) => c.fn);
+    expect(fns.slice(-2)).toEqual(["freeze_payments", "share"]);
+  });
+
+  it("refuses when the business already has a wallet", async () => {
+    await withVault();
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/already has a Bursr wallet/);
+  });
+});
+
+// --- submit checks ------------------------------------------------------------------
+
+describe("submit", () => {
+  it("refuses a signature over different bytes, and doesn't send anything", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    const other = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(other) })).rejects.toThrow(/different/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("refuses a valid signature from a key that isn't the owner's", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p, stranger) })).rejects.toThrow(/passkey/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    // The prepared approval still works with the right signature.
+    h.executeSigned.mockResolvedValueOnce(created());
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toMatchObject({ state: "done" });
+  });
+
+  it("refuses a garbled signature", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: "not-a-signature" })).rejects.toThrow(/passkey/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("refuses an approval that ran out of time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    vi.setSystemTime(Date.now() + 4 * 60 * 1000 + 1);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/ran out of time/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unknown correlation id", async () => {
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: "nope", signature: "x" })).rejects.toThrow(/ran out of time/);
+  });
+
+  it("refuses someone who isn't the business's owner, on both steps", async () => {
+    await t.db.suiPasskey.create({ data: { address: stranger.toSuiAddress(), publicKey: PASSKEY_PUB } });
+    await expect(prepareSuiOwnerTx(t.db, strangerSession, "vault_create")).rejects.toThrow(/owner/i);
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    await expect(submitSuiOwnerTx(t.db, strangerSession, { correlationId: p.correlationId, signature: await sign(p, stranger) })).rejects.toThrow();
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("refuses a NEAR owner and an owner without a passkey", async () => {
+    await expect(prepareSuiOwnerTx(t.db, telegramOwnerSession("alice.near"), "vault_create")).rejects.toThrow();
+    await t.db.suiPasskey.deleteMany();
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/passkey/);
+  });
+
+  it("passes on the vault's refusal in plain words and forgets the approval", async () => {
+    await withVault();
+    h.readVault.mockResolvedValue({ balance: 5_000_000n });
+    const p = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    h.executeSigned.mockRejectedValueOnce(new SuiVaultRefusal(9, "vault", true, DIGEST, "Not enough money in your Bursr wallet."));
+    const sig = await sign(p);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).rejects.toThrow("Not enough money in your Bursr wallet.");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).rejects.toThrow(/ran out of time/);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_withdraw" } })).toBe(0);
+  });
+});
+
+// --- rules_update -------------------------------------------------------------------------
+
+describe("rules_update", () => {
+  it("emits only what changed: a new weekly limit and one person's pay", async () => {
+    await withVault();
+    const b = (await getBusiness(t.db))!;
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...b.rules, weeklyCapUsd: usd(1500) }) } });
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+
+    const p = await prepareSuiOwnerTx(t.db, owner, "rules_update");
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["set_limits", "set_order"]);
+    expect(calls[0].args[0]).toMatchObject({ $kind: "Input" }); // the shared vault
+    expect(u64(pure(calls[0].args[1]))).toBe(400_000_000n);
+    expect(u64(pure(calls[0].args[2]))).toBe(1_500_000_000n);
+    expect(text(pure(calls[1].args[1]))).toBe(ids.ada);
+    expect(u64(pure(calls[1].args[3]))).toBe(250_000_000n);
+    expect(p.summary).toMatch(/Weekly limit/);
+
+    h.executeSigned.mockResolvedValueOnce(done());
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    const rec = (await getAccountRecord(t.db))!;
+    expect(rec.policy.budget.weekly_usd).toBe("1500");
+    expect(rec.policyRevision).toBe(2);
+    // Signed now: nothing left to confirm.
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow("Nothing to confirm.");
+  });
+
+  it("removes a person who is gone: their address and their standing order", async () => {
+    await withVault();
+    await t.db.payee.update({ where: { id: ids.ada }, data: { removedAt: new Date() } });
+    const { calls, pure } = decode(await prepareSuiOwnerTx(t.db, owner, "rules_update"));
+    expect(calls.map((c) => c.fn)).toEqual(["remove_payee", "remove_order"]);
+    expect(addr(pure(calls[0].args[1]))).toBe(normalizeSuiAddress(ADA_SUI));
+    expect(text(pure(calls[1].args[1]))).toBe(ids.ada);
+  });
+
+  it("adds a new Sui person and moves the time zone", async () => {
+    await withVault();
+    const DEE = "0x" + "d4".repeat(32);
+    await t.db.payee.create({ data: { name: "Dee", category: "supplier", payout: JSON.stringify({ token: USDC(), address: DEE, memo: null }) } });
+    const b = (await getBusiness(t.db))!;
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...b.rules, timeZone: "UTC" }) } });
+    const { calls, pure } = decode(await prepareSuiOwnerTx(t.db, owner, "rules_update"));
+    expect(calls.map((c) => c.fn)).toEqual(["add_payee", "set_time_zone"]);
+    expect(addr(pure(calls[0].args[1]))).toBe(normalizeSuiAddress(DEE));
+    expect(u64(pure(calls[1].args[1]))).toBe(840n);
+  });
+
+  it("needs a wallet first", async () => {
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(/Set up your Bursr wallet first/);
+  });
+});
+
+// --- pause -------------------------------------------------------------------------------------
+
+describe("agent_freeze / agent_unfreeze", () => {
+  it("pauses with freeze_payments, then turns payments back on", async () => {
+    await withVault();
+    const f = await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
+    expect(decode(f).calls.map((c) => c.fn)).toEqual(["freeze_payments"]);
+    h.executeSigned.mockResolvedValueOnce(done());
+    await submitSuiOwnerTx(t.db, owner, { correlationId: f.correlationId, signature: await sign(f) });
+    expect((await getBusiness(t.db))!.rules.frozen).toBe(true);
+    expect((await getAccountRecord(t.db))!.policy.frozen).toBe(true);
+
+    const u = await prepareSuiOwnerTx(t.db, owner, "agent_unfreeze");
+    expect(decode(u).calls.map((c) => c.fn)).toEqual(["unfreeze_payments"]);
+    h.executeSigned.mockResolvedValueOnce(done("8vYQ3hG1m2Wd3FL5c5zq9oGkQzJ1oA4bH1nH9b1bVxkP"));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: u.correlationId, signature: await sign(u) });
+    expect((await getBusiness(t.db))!.rules.frozen).toBe(false);
+    expect((await getAccountRecord(t.db))!.policy.frozen).toBe(false);
+  });
+});
+
+// --- withdraw ------------------------------------------------------------------------------------
+
+describe("withdraw", () => {
+  it("sends the money to the owner's own address only, with a key from the approval", async () => {
+    await withVault();
+    h.readVault.mockResolvedValue({ balance: 50_000_000n });
+    const p = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 10_000_000n });
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["withdraw"]);
+    const [, key, to, amount] = calls[0].args;
+    expect(vecU8(pure(key))).toEqual(suiPaymentKey("withdraw:" + p.correlationId));
+    expect(addr(pure(to))).toBe(OWNER);
+    expect(u64(pure(amount))).toBe(10_000_000n);
+    expect(p.summary).toMatch(/\$10/);
+    expect(h.readVault).toHaveBeenCalledWith(VAULT_ID);
+
+    h.executeSigned.mockResolvedValueOnce(done());
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toEqual({ state: "done", digest: DIGEST });
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_withdraw" } })).toBe(1);
+  });
+
+  it("refuses nothing, and more than the wallet holds", async () => {
+    await withVault();
+    h.readVault.mockResolvedValue({ balance: 5_000_000n });
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 0n })).rejects.toThrow(/more than zero/);
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", {})).rejects.toThrow(/more than zero/);
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 5_000_001n })).rejects.toThrow(/hold that much/);
+  });
+});
+
+// --- outcome unknown ------------------------------------------------------------------------------
+
+describe("when the network can't confirm", () => {
+  it("rules: says unknown, applies nothing, and a second submit checks and applies", async () => {
+    await withVault();
+    const b = (await getBusiness(t.db))!;
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...b.rules, weeklyCapUsd: usd(1500) }) } });
+    const p = await prepareSuiOwnerTx(t.db, owner, "rules_update");
+    const DIGEST = digestOf(p);
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(DIGEST));
+    const sig = await sign(p);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).resolves.toEqual({ state: "unknown", digest: DIGEST });
+    expect((await getAccountRecord(t.db))!.policyRevision).toBe(1);
+
+    h.checkOutcome.mockResolvedValueOnce(done(DIGEST));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).resolves.toEqual({ state: "done", digest: DIGEST });
+    expect(h.checkOutcome).toHaveBeenCalledWith(DIGEST);
+    expect(h.executeSigned).toHaveBeenCalledTimes(1);
+    expect((await getAccountRecord(t.db))!.policyRevision).toBe(2);
+  });
+
+  it("vault_create: keeps the agent's key sealed in a pending wallet, and finishes it once the network confirms", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    const DIGEST = digestOf(p);
+    const agent = addr(decode(p).pure(decode(p).calls[0].args[0]));
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(DIGEST));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toEqual({ state: "unknown", digest: DIGEST });
+
+    const pending = (await t.db.agentAccount.findUnique({ where: { id: "main" } }))!;
+    expect(pending).toMatchObject({ backend: "sui-pending", agentId: DIGEST });
+    expect(pending.grantSealed).not.toMatch(/suiprivkey/);
+    // No second wallet while the first may still land.
+    h.checkOutcome.mockRejectedValueOnce(new SuiOutcomeUnknown(DIGEST));
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/still being set up/);
+
+    // Long after the approval expired (even after a restart), the next owner action finishes it.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+    h.checkOutcome.mockResolvedValueOnce(created(DIGEST));
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/already has a Bursr wallet/);
+    const row = (await t.db.agentAccount.findUnique({ where: { id: "main" } }))!;
+    expect(row).toMatchObject({ backend: "sui", agentId: VAULT_ID, policyRevision: 1 });
+    expect(Ed25519Keypair.fromSecretKey(openGrant(row.grantSealed!, VAULT_ID, dataKey())).toSuiAddress()).toBe(agent);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_vault_create" } })).toBe(1);
+  });
+
+  it("vault_create: if it turns out it didn't go through, the pending wallet is cleared and setup can start again", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    const DIGEST = digestOf(p);
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(DIGEST));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    h.checkOutcome.mockRejectedValueOnce(new Error("The network refused the transaction (x)."));
+    const again = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    expect(again.kind).toBe("vault_create");
+    expect(await t.db.agentAccount.count()).toBe(0);
+  });
+});

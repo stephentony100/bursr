@@ -4,6 +4,7 @@ import { STELLAR_NETWORKS, stellarNetwork } from "@/lib/stellar-network";
 import type { NearConnector } from "@hot-labs/near-connect";
 import type { DAppKit, UiWallet } from "@mysten/dapp-kit-core";
 import { friendlyError } from "@/lib/errors";
+import { SUI_EDITION } from "@/lib/edition";
 
 // One wallet connection for the whole app (HOT and other NEAR wallets via
 // @hot-labs/near-connect). The owner's key never leaves the wallet.
@@ -256,6 +257,8 @@ export async function confirmNairaPayouts(orderIds: string[]): Promise<{ txHash?
 
 /** Adds USDC to the Bursr wallet, or moves it back to the owner's wallet: prepared by Bursr, signed in the owner's wallet. Amount in USDC's smallest units. */
 export async function stellarMoney(kind: "fund" | "withdraw" | "test_usdc", amount: bigint): Promise<{ txHash?: string }> {
+  // Amounts here are Stellar USDC units (7 decimals); Sui USDC has 6, so the Sui edition uses suiOwnerAction instead.
+  if (SUI_EDITION) throw new Error("This is part of Bursr on Stellar.");
   const prepared = await post<PreparedIntent>("/api/owner/intent", { step: "prepare", kind, amount: amount.toString() });
   return submitStellar(prepared);
 }
@@ -315,13 +318,69 @@ export interface PreparedIntent {
 }
 
 /** Asks Bursr's server to prepare a change for the owner's wallet to sign (nothing is signed yet). */
-export function prepareIntent(kind: OwnerIntentKind): Promise<PreparedIntent> {
+export async function prepareIntent(kind: OwnerIntentKind): Promise<PreparedIntent> {
+  if (SUI_EDITION) {
+    const suiKind = SUI_KINDS[kind];
+    if (!suiKind) throw new Error("Bursr on Sui doesn't need this step.");
+    const prepared = await prepareSui(suiKind);
+    return { kind, correlationId: prepared.correlationId, agentId: "", expiresAt: prepared.expiresAt, summary: prepared.summary, intent: { standard: "sui-passkey", payload: { ...prepared } } };
+  }
   return post<PreparedIntent>("/api/owner/intent", { step: "prepare", kind });
 }
+
+// --- Sui edition: the owner's passkey signs; Bursr pays the network fee (lib/sui-owner.ts) ---
+
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw";
+
+/** lib/sui-owner.ts PreparedSuiTx: the bytes to sign and which passkey. */
+export interface PreparedSui {
+  correlationId: string;
+  kind: SuiOwnerKind;
+  bytes: string;
+  publicKey: string;
+  credentialId: string | null;
+  rpId: string;
+  expiresAt: string;
+  summary: string;
+}
+
+export type SuiOwnerResult = { state: "done"; digest: string; vaultId?: string } | { state: "unknown"; digest: string };
+
+const SUI_KINDS: Partial<Record<OwnerIntentKind, SuiOwnerKind>> = {
+  agent_create: "vault_create",
+  policy_update: "rules_update",
+  agent_freeze: "agent_freeze",
+  agent_unfreeze: "agent_unfreeze",
+};
+
+/** Bursr prepares a Sui owner action (nothing signed yet). Withdraw amounts are Sui USDC units (6 decimals). */
+export function prepareSui(kind: SuiOwnerKind, amount?: bigint): Promise<PreparedSui> {
+  return post<PreparedSui>("/api/owner/intent", { chain: "sui", step: "prepare", kind, ...(amount === undefined ? {} : { amount: amount.toString() }) });
+}
+
+/** The passkey signs the prepared bytes (one prompt); only the signature goes back to Bursr, which sends it. */
+export async function signAndSubmitSui(prepared: PreparedSui): Promise<SuiOwnerResult> {
+  const { suiSignTransaction } = await import("./sui-passkey");
+  const bytes = Uint8Array.from(atob(prepared.bytes), (ch) => ch.charCodeAt(0));
+  const signature = await suiSignTransaction(bytes, prepared.publicKey, prepared.rpId, prepared.credentialId);
+  return post<SuiOwnerResult>("/api/owner/intent", { chain: "sui", step: "submit", correlationId: prepared.correlationId, signature });
+}
+
+/** One owner action on Sui: prepare, passkey, send. `state: "unknown"` means it may still go through: don't say it failed. */
+export async function suiOwnerAction(kind: SuiOwnerKind, amount?: bigint): Promise<SuiOwnerResult> {
+  return signAndSubmitSui(await prepareSui(kind, amount));
+}
+
+const SUI_UNCONFIRMED = "We couldn't confirm this yet. It may still go through: check again in a minute.";
 
 /** The owner's wallet signs the prepared change and Bursr submits it. Throws a plain-words error if it isn't applied. */
 export async function signAndSubmitIntent(prepared: PreparedIntent): Promise<void> {
   const { intent } = prepared;
+  if (intent.standard === "sui-passkey") {
+    const result = await signAndSubmitSui(intent.payload as unknown as PreparedSui);
+    if (result.state !== "done") throw new Error(SUI_UNCONFIRMED);
+    return;
+  }
   if (intent.standard === "stellar-xdr" || intent.standard === "stellar-auth") {
     await submitStellar(prepared);
     return;

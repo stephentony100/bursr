@@ -4,7 +4,7 @@ import type { ActionRequest, Refusal } from "./evaluate";
 export type { ActionRequest, Refusal };
 
 export interface AccountStatus {
-  backend: "simulated" | "agent-api" | "stellar";
+  backend: "simulated" | "agent-api" | "stellar" | "sui";
   agentId: string;
   frozen: boolean;
   policy: Policy;
@@ -36,7 +36,7 @@ export interface Outcome {
  * they live in lib/owner-actions.ts and need the owner's session/signature.
  */
 export interface AgentAccount {
-  readonly backend: "simulated" | "agent-api" | "stellar";
+  readonly backend: "simulated" | "agent-api" | "stellar" | "sui";
   status(): Promise<AccountStatus>;
   /** Asks the account to act. Same idempotency key → same outcome, never a second payment. */
   execute(req: ActionRequest, idempotencyKey: string): Promise<ActionOutcome>;
@@ -48,7 +48,7 @@ export interface AgentAccount {
   shieldArrivals?(): Promise<{ asset: string; amount: bigint }[]>;
 }
 
-/** A real account (Agent API on NEAR, or the Stellar vault), as opposed to practice mode's simulator. */
+/** A real account (Agent API on NEAR, or the Stellar or Sui vault), as opposed to practice mode's simulator. A Sui setup the network hasn't confirmed ("sui-pending") isn't one yet. */
 export function isLiveBackend(backend: string | null | undefined): boolean {
-  return backend === "agent-api" || backend === "stellar";
+  return backend === "agent-api" || backend === "stellar" || backend === "sui";
 }

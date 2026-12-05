@@ -3,12 +3,16 @@ import { z } from "zod";
 import { prepareOwnerIntent, submitOwnerIntent } from "@/lib/owner-intents";
 import { isStellarEdition, prepareStellarOwnerTx, submitStellarOwnerTx } from "@/lib/stellar-owner";
 import { getOwner, appDb } from "@/lib/session";
+import { isSuiEdition } from "@/lib/sui-network";
+import { prepareSuiOwnerTx, submitSuiOwnerTx } from "@/lib/sui-owner";
 import { friendlyError } from "@/lib/errors";
 
 // Live mode owner actions: prepare an intent for the wallet, then submit the
 // wallet's signature. The owner session is checked on both steps.
 // Stellar edition: the same two steps, with a Stellar transaction to sign
 // (lib/stellar-owner.ts), plus adding money and moving it back.
+// Sui edition: the same two steps; the passkey signs the transaction bytes and
+// sends back only its signature (lib/sui-owner.ts). Bursr pays the network fee.
 
 const Kind = z.enum(["agent_create", "policy_update", "agent_freeze", "agent_unfreeze", "grant_issue"]);
 const Body = z.discriminatedUnion("step", [
@@ -41,11 +45,37 @@ const StellarBody = z.discriminatedUnion("step", [
   }),
 ]);
 
+const SuiBody = z.discriminatedUnion("step", [
+  z.object({
+    chain: z.literal("sui"),
+    step: z.literal("prepare"),
+    kind: z.enum(["vault_create", "rules_update", "agent_freeze", "agent_unfreeze", "withdraw"]),
+    /** withdraw: USDC in its smallest units (6 decimals), as a string. */
+    amount: z.string().regex(/^\d{1,20}$/).optional(),
+  }),
+  z.object({
+    chain: z.literal("sui"),
+    step: z.literal("submit"),
+    correlationId: z.string().regex(/^[0-9a-f]{32}$/),
+    /** The passkey's serialized signature, base64. Never the transaction: Bursr kept it. */
+    signature: z.string().regex(/^[A-Za-z0-9+/=]+$/).min(1).max(4000),
+  }),
+]);
+
 export async function POST(req: Request) {
   const owner = await getOwner();
   if (!owner || owner.demo) return NextResponse.json({ error: "Sign in with your wallet first." }, { status: 401 });
   const raw = await req.json();
   try {
+    if (isSuiEdition()) {
+      const body = SuiBody.safeParse(raw);
+      if (!body.success) return NextResponse.json({ error: "Bad request." }, { status: 400 });
+      if (body.data.step === "prepare") {
+        const { kind, amount } = body.data;
+        return NextResponse.json(await prepareSuiOwnerTx(await appDb(), owner, kind, { amount: amount ? BigInt(amount) : undefined }));
+      }
+      return NextResponse.json(await submitSuiOwnerTx(await appDb(), owner, { correlationId: body.data.correlationId, signature: body.data.signature }));
+    }
     if (isStellarEdition()) {
       const body = StellarBody.safeParse(raw);
       if (!body.success) return NextResponse.json({ error: "Bad request." }, { status: 400 });
