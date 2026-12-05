@@ -3,12 +3,43 @@ import { Transaction } from "@mysten/sui/transactions";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { ObjectError, TransactionError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
 import { bcs } from "@mysten/sui/bcs";
 import { deriveDynamicFieldID } from "@mysten/sui/utils";
-import { buildSponsored, checkOutcome, currentEpoch, transactionNotFound, transactionStatus, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
-import { suiNetwork } from "./sui-network";
+import {
+  buildSponsored,
+  checkOutcome,
+  currentEpoch,
+  dailyFeeBudget,
+  maxEpochOf,
+  neverHappened,
+  recordSponsorSpend,
+  sponsorBudgetCheck,
+  sponsorChargeOf,
+  sponsorSpentToday,
+  SUI_AGENT_CALLS,
+  SUI_DAILY_FEE_BUDGET,
+  SUI_FEE_BUDGET_USED_UP,
+  SUI_SWEEP_MIN_UNITS,
+  SuiFeeBudgetUsedUp,
+  transactionNotFound,
+  transactionStatus,
+  executeSigned,
+  readVault,
+  readVaultOrders,
+  sponsorKeypair,
+  SUI_MAX_SPONSORED_GAS,
+  SuiFeeTooHigh,
+  SuiOutcomeUnknown,
+  SuiVaultRefusal,
+  sweepIntoVault,
+} from "./sui";
+import { suiNetwork, suiUsdcToken } from "./sui-network";
+import type { Rules } from "./domain";
+import { localDay } from "./schedule";
+import { scoped } from "./tenant";
+import { createTestDb } from "./test-db";
 
 // No network here: every test injects a fake client that records its calls.
 // Keys are throwaway Ed25519Keypair.generate() keys, never a real one.
@@ -752,5 +783,295 @@ describe("transactionStatus", () => {
 describe("currentEpoch", () => {
   it("reads the network's epoch", async () => {
     expect(await currentEpoch({ client: fakeClient({ epoch: "42" }).client })).toBe(42n);
+  });
+});
+
+// --- Milestone 4: the agent's transactions, the daily fee limit -------------------
+
+function agentTx(fn: string): Transaction {
+  const tx = new Transaction();
+  tx.moveCall({
+    target: `${suiNetwork().packageId}::vault::${fn}`,
+    typeArguments: [suiNetwork().usdcType],
+    arguments: [vaultRef(tx), tx.pure.u64(1)],
+  });
+  return tx;
+}
+
+describe("buildSponsored for the agent (onlyCalls)", () => {
+  it("lists exactly pay, pay_order and freeze_payments for the agent", () => {
+    expect([...SUI_AGENT_CALLS]).toEqual(["vault::pay", "vault::pay_order", "vault::freeze_payments"]);
+  });
+
+  it.each(["pay", "pay_order", "freeze_payments"])("sponsors the agent's vault::%s", async (fn) => {
+    const { client } = fakeClient();
+    const { bytes, gasBudget } = await buildSponsored(agentTx(fn), OWNER, { client, sponsor: Ed25519Keypair.generate(), onlyCalls: SUI_AGENT_CALLS });
+    expect(Transaction.from(bytes).getData().commands[0].MoveCall!.function).toBe(fn);
+    expect(gasBudget).toBe(3_900_000n);
+  });
+
+  it.each(["withdraw", "set_order", "add_payee", "unfreeze_payments", "owner_pay", "set_limits"])(
+    "refuses, without signing, an agent transaction that calls vault::%s",
+    async (fn) => {
+      const sponsor = Ed25519Keypair.generate();
+      const sign = vi.spyOn(sponsor, "signTransaction");
+      const { client } = fakeClient();
+      const err = await buildSponsored(agentTx(fn), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS }).catch((e) => e);
+      expect(err.message).toBe("Bursr can't approve this change.");
+      expect(err.cause.message).toMatch(new RegExp(`vault::${fn}`));
+      expect(sign).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses an allowed call next to a forbidden one, and any coin command", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client } = fakeClient();
+    const mixed = agentTx("pay");
+    mixed.moveCall({ target: `${suiNetwork().packageId}::vault::withdraw`, typeArguments: [suiNetwork().usdcType], arguments: [vaultRef(mixed)] });
+    await expect(buildSponsored(mixed, OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS })).rejects.toThrow("Bursr can't approve this change.");
+    const coins = agentTx("pay");
+    coins.splitCoins(coins.objectRef({ objectId: "0x" + "c1".repeat(32), version: "5", digest: DIGEST }), [1]);
+    await expect(buildSponsored(coins, OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS })).rejects.toThrow("Bursr can't approve this change.");
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("still refuses an allowed name in another package", async () => {
+    const tx = new Transaction();
+    tx.moveCall({ target: `0x${"ba".repeat(32)}::vault::pay`, typeArguments: [SUI], arguments: [vaultRef(tx)] });
+    const { client } = fakeClient();
+    const err = await buildSponsored(tx, OWNER, { client, sponsor: Ed25519Keypair.generate(), onlyCalls: SUI_AGENT_CALLS }).catch((e) => e);
+    expect(err.cause.message).toMatch(/package/);
+  });
+});
+
+describe("what a transaction cost the sponsor", () => {
+  const withGas = (gasUsed: Record<string, string>) => ({
+    $kind: "Transaction",
+    Transaction: { digest: "DIGEST1", status: { success: true, error: null }, effects: { changedObjects: [], gasUsed }, events: [], objectTypes: {} },
+  });
+
+  it("executeSigned returns the fee actually burned: computation + storage - rebate", async () => {
+    const { client } = fakeClient({ executed: withGas({ computationCost: "1000000", storageCost: "2000000", storageRebate: "500000", nonRefundableStorageFee: "0" }) });
+    const out = await executeSigned(new Uint8Array([1]), ["A", "B"], { client });
+    expect(out.gasUsed).toBe(2_500_000n);
+  });
+
+  it("never counts a net refund as negative", async () => {
+    const { client } = fakeClient({ executed: withGas({ computationCost: "1000", storageCost: "0", storageRebate: "900000", nonRefundableStorageFee: "0" }) });
+    expect((await executeSigned(new Uint8Array([1]), ["A", "B"], { client })).gasUsed).toBe(0n);
+  });
+
+  it("is null when the network left the fee out", async () => {
+    const { client } = fakeClient();
+    expect((await executeSigned(new Uint8Array([1]), ["A", "B"], { client })).gasUsed).toBeNull();
+  });
+
+  it("a refusal that ran on the network carries the fee it burned", async () => {
+    const pkg = suiNetwork().packageId;
+    const failed = {
+      $kind: "FailedTransaction",
+      FailedTransaction: {
+        digest: "DIGEST2",
+        status: { success: false, error: { $kind: "MoveAbort", message: "abort", MoveAbort: { abortCode: "8", location: { package: pkg, module: "vault", functionName: "pay" } } } },
+        effects: { gasUsed: { computationCost: "700000", storageCost: "0", storageRebate: "0", nonRefundableStorageFee: "0" } },
+      },
+    };
+    const { client } = fakeClient({ executed: failed });
+    const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.gasUsed).toBe(700_000n);
+    expect(sponsorChargeOf(err, new Uint8Array([1]))).toBe(700_000n);
+  });
+
+  it("a failure that isn't the vault's also carries the fee it burned", async () => {
+    const failed = {
+      $kind: "FailedTransaction",
+      FailedTransaction: {
+        digest: "DIGEST3",
+        status: { success: false, error: { $kind: "Unknown", message: "InsufficientGas", Unknown: null } },
+        effects: { gasUsed: { computationCost: "300000", storageCost: "0", storageRebate: "0", nonRefundableStorageFee: "0" } },
+      },
+    };
+    const { client } = fakeClient({ executed: failed });
+    const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
+    expect(err.message).toBe("The network turned this down.");
+    expect(sponsorChargeOf(err, new Uint8Array([1]))).toBe(300_000n);
+  });
+
+  it("sponsorChargeOf: what was used; the fee limit when it isn't known; nothing for a sure rejection", async () => {
+    const { client } = fakeClient();
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+    expect(sponsorChargeOf({ digest: "D", created: [], events: [], gasUsed: 123n }, bytes)).toBe(123n);
+    expect(sponsorChargeOf({ digest: "D", created: [], events: [], gasUsed: null }, bytes)).toBe(3_900_000n);
+    expect(sponsorChargeOf(new SuiOutcomeUnknown("D"), bytes)).toBe(3_900_000n);
+    expect(sponsorChargeOf(new Error("The network turned this down. Nothing changed."), bytes)).toBe(0n);
+  });
+});
+
+describe("transactions that can never happen", () => {
+  const notFound = async (): Promise<never> => {
+    throw new TransactionError("notFound", "D");
+  };
+
+  it("maxEpochOf reads the last epoch the bytes can run in", async () => {
+    const { client } = fakeClient();
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+    expect(maxEpochOf(bytes)).toBe("11");
+  });
+
+  it("neverHappened: only past the last epoch AND when the network says it has no such transaction", async () => {
+    expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "12", getTransaction: notFound }).client })).toBe(true);
+    expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "11", getTransaction: notFound }).client })).toBe(false);
+    expect(await neverHappened("D", null, { client: fakeClient({ epoch: "99", getTransaction: notFound }).client })).toBe(false);
+    expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "12" }).client })).toBe(false); // found
+    const down = async (): Promise<never> => {
+      throw new Error("unavailable");
+    };
+    expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "12", getTransaction: down }).client })).toBe(false);
+  });
+
+  it("transactionStatus with maxEpoch: not found past it is 'failed' (never happened); before it, still pending", async () => {
+    expect(await transactionStatus("D", { client: fakeClient({ epoch: "12", getTransaction: notFound }).client, maxEpoch: "11" })).toEqual({ state: "failed", neverHappened: true });
+    expect(await transactionStatus("D", { client: fakeClient({ epoch: "11", getTransaction: notFound }).client, maxEpoch: "11" })).toEqual({ state: "pending" });
+    expect(await transactionStatus("D", { client: fakeClient({ epoch: "99", getTransaction: notFound }).client })).toEqual({ state: "pending" });
+  });
+
+  it("transactionStatus with maxEpoch stays pending when the epoch can't be read", async () => {
+    const { client } = fakeClient({ getTransaction: notFound });
+    (client as any).getCurrentSystemState = async () => {
+      throw new Error("unavailable");
+    };
+    expect(await transactionStatus("D", { client, maxEpoch: "11" })).toEqual({ state: "pending" });
+  });
+});
+
+describe("sweep dust minimum", () => {
+  const dust = (balances: string[]): Coin[] => balances.map((b, i) => ({ objectId: "0x" + `d${i}`.repeat(32), version: "5", digest: DIGEST, balance: b }));
+
+  it("leaves less than $0.01 where it is: Bursr won't pay a fee to pull in dust", async () => {
+    expect(SUI_SWEEP_MIN_UNITS).toBe(10_000n);
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client, calls } = fakeClient({ coins: dust(["5000", "4999"]), more: true, vaultObject: usdcVault() });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, skippedDust: true });
+    expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("sweeps once the coins add up to $0.01", async () => {
+    const { client } = fakeClient({ coins: dust(["5000", "5000"]), vaultObject: usdcVault() });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 2, amount: 10_000n, more: false });
+  });
+});
+
+// --- the daily fee limit per business ----------------------------------------------
+
+const feeDb = createTestDb();
+const lagosRules = (): Rules => ({
+  weeklyCapUsd: "1000000000",
+  perPaymentCapUsd: "400000000",
+  approvalThresholdUsd: "250000000",
+  treasury: suiUsdcToken(),
+  payoutTokens: [suiUsdcToken()],
+  paydayWeekday: 5,
+  monthlyPayday: 0,
+  timeZone: "Africa/Lagos",
+  frozen: false,
+  autopilot: true,
+  invoiceTiming: "due",
+  fee: null,
+});
+
+describe("daily network-fee limit per business", () => {
+  // 23:30 UTC on Sun 15 Nov 2026 is already Mon 16 Nov in Lagos.
+  const NOW = new Date(1794785400000);
+  const NEXT_DAY = new Date(NOW.getTime() + 86_400_000);
+  const A = () => scoped(feeDb.db, "b_alpha");
+  const B = () => scoped(feeDb.db, "b_beta");
+  type Hold = Awaited<ReturnType<typeof sponsorBudgetCheck>>;
+
+  beforeEach(async () => {
+    await feeDb.reset();
+    await A().business.create({ data: { name: "Alpha", ownerAccountId: "sui:alpha", rules: JSON.stringify(lagosRules()) } });
+    await B().business.create({ data: { name: "Beta", ownerAccountId: "sui:beta", rules: JSON.stringify(lagosRules()) } });
+  });
+  afterAll(() => feeDb.close());
+
+  it("is 0.2 SUI a day unless SUI_DAILY_FEE_BUDGET (MIST) says otherwise", () => {
+    expect(SUI_DAILY_FEE_BUDGET).toBe(200_000_000n);
+    withEnv({ SUI_DAILY_FEE_BUDGET: undefined }, () => expect(dailyFeeBudget()).toBe(200_000_000n));
+    withEnv({ SUI_DAILY_FEE_BUDGET: "50000000" }, () => expect(dailyFeeBudget()).toBe(50_000_000n));
+    withEnv({ SUI_DAILY_FEE_BUDGET: "0.1" }, () => expect(dailyFeeBudget()).toBe(200_000_000n));
+    withEnv({ SUI_DAILY_FEE_BUDGET: "0" }, () => expect(dailyFeeBudget()).toBe(200_000_000n));
+  });
+
+  it("records what was spent per business, per day in the business's own time zone", async () => {
+    await recordSponsorSpend(A(), 3_000_000n, { now: NOW });
+    await recordSponsorSpend(A(), 2_000_000n, { now: NOW });
+    expect(localDay(NOW, "Africa/Lagos")).toBe("2026-11-16");
+    const row = await A().setting.findUnique({ where: { key: "sui_fee_spent:2026-11-16" } });
+    expect(row?.value).toBe("5000000");
+    expect(await sponsorSpentToday(A(), { now: NOW })).toBe(5_000_000n);
+    // Another business has its own allowance.
+    expect(await sponsorSpentToday(B(), { now: NOW })).toBe(0n);
+    // The next day starts again.
+    expect(await sponsorSpentToday(A(), { now: NEXT_DAY })).toBe(0n);
+  });
+
+  it("lets the agent spend up to the limit exactly, then refuses in plain words", async () => {
+    await recordSponsorSpend(A(), 196_100_000n, { now: NOW });
+    const hold = await sponsorBudgetCheck(A(), 3_900_000n, { now: NOW });
+    expect(hold.mist).toBe(3_900_000n);
+    await recordSponsorSpend(A(), 3_900_000n, { hold, now: NOW });
+    const err = await sponsorBudgetCheck(A(), 1n, { now: NOW }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFeeBudgetUsedUp);
+    expect(err.message).toBe(SUI_FEE_BUDGET_USED_UP);
+    expect(SUI_FEE_BUDGET_USED_UP).toBe("Bursr's daily network-fee allowance for your wallet is used up. Payments continue tomorrow.");
+    // Tomorrow it pays again; the other business was never limited.
+    (await sponsorBudgetCheck(A(), 3_900_000n, { now: NEXT_DAY })).release();
+    (await sponsorBudgetCheck(B(), 3_900_000n, { now: NOW })).release();
+  });
+
+  it("two agent payments at once can't both pass a nearly full allowance: the first holds its estimate", async () => {
+    await recordSponsorSpend(A(), 192_000_000n, { now: NOW });
+    const results = await Promise.allSettled([sponsorBudgetCheck(A(), 5_000_000n, { now: NOW }), sponsorBudgetCheck(A(), 5_000_000n, { now: NOW })]);
+    const passed = results.filter((r): r is PromiseFulfilledResult<Hold> => r.status === "fulfilled");
+    expect(passed).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected" && r.reason instanceof SuiFeeBudgetUsedUp)).toHaveLength(1);
+    // Recording what it really used (less than held) frees the rest.
+    await recordSponsorSpend(A(), 2_000_000n, { hold: passed[0].value, now: NOW });
+    expect(await sponsorSpentToday(A(), { now: NOW })).toBe(194_000_000n);
+    (await sponsorBudgetCheck(A(), 5_000_000n, { now: NOW })).release();
+  });
+
+  it("a released hold frees the allowance (a payment that never went out)", async () => {
+    await recordSponsorSpend(A(), 195_000_000n, { now: NOW });
+    const hold = await sponsorBudgetCheck(A(), 5_000_000n, { now: NOW });
+    await expect(sponsorBudgetCheck(A(), 5_000_000n, { now: NOW })).rejects.toBeInstanceOf(SuiFeeBudgetUsedUp);
+    hold.release();
+    hold.release(); // twice is harmless
+    (await sponsorBudgetCheck(A(), 5_000_000n, { now: NOW })).release();
+  });
+
+  it("owner actions count toward the allowance but are never refused by it", async () => {
+    await recordSponsorSpend(A(), 199_000_000n, { now: NOW });
+    await recordSponsorSpend(A(), 4_000_000n, { now: NOW }); // the owner's approval, past the limit
+    expect(await sponsorSpentToday(A(), { now: NOW })).toBe(203_000_000n);
+    await expect(sponsorBudgetCheck(A(), 1n, { now: NOW })).rejects.toBeInstanceOf(SuiFeeBudgetUsedUp);
+  });
+
+  it("buildSponsored with feeBudget checks the allowance before the sponsor signs, and returns the hold", async () => {
+    await recordSponsorSpend(A(), 197_000_000n);
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client } = fakeClient();
+    const err = await buildSponsored(agentTx("pay"), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: A() }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFeeBudgetUsedUp);
+    expect(sign).not.toHaveBeenCalled();
+
+    const ok = await buildSponsored(agentTx("pay"), OWNER, { client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: B() });
+    expect(ok.hold?.mist).toBe(3_900_000n);
+    ok.hold!.release();
   });
 });

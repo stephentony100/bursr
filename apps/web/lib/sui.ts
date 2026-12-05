@@ -5,6 +5,9 @@ import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { deriveDynamicFieldID, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { readEnv } from "./env";
+import type { PrismaClient } from "./generated/prisma/client";
+import { localDay } from "./schedule";
+import { getBusiness } from "./store";
 import { suiNetwork } from "./sui-network";
 import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./sui-vault";
 
@@ -22,7 +25,11 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   limit from a simulation (+30%) and never above SUI_MAX_SPONSORED_GAS;
 // - it is never the sender of an owner call. The one exception is
 //   sweepIntoVault, which only calls vault::receive_refund (it can only add
-//   money to the vault) and draws nothing from any balance.
+//   money to the vault) and draws nothing from any balance;
+// - for the agent's own transactions it signs only vault::pay, pay_order and
+//   freeze_payments (SUI_AGENT_CALLS, passed as onlyCalls), within a daily fee
+//   allowance per business (SUI_DAILY_FEE_BUDGET). Owner actions count toward
+//   that allowance but are never refused by it.
 // Never log keys, signatures or transaction bytes.
 //
 // What the sweep can't pull in (a limit of the contract, whose receive_refund
@@ -55,6 +62,10 @@ export class SuiFeeTooHigh extends Error {
 }
 /** Most coins pulled in by one sweep; the rest wait for the next one. */
 export const SUI_SWEEP_MAX_COINS = 50;
+/** Less than this ($0.01 in USDC units) waiting at the vault's address isn't worth a network fee to pull in. */
+export const SUI_SWEEP_MIN_UNITS = 10_000n;
+/** The only vault calls the sponsor signs for the agent (AGENTS.md rule 3): it pays, and it can pause. */
+export const SUI_AGENT_CALLS: readonly string[] = ["vault::pay", "vault::pay_order", "vault::freeze_payments"];
 /**
  * The only command kinds the sponsor signs. MoveCall must target Bursr's
  * current vault package (never the original id, whose old code may still run); the coin commands only on the owner's own inputs (no command may
@@ -98,6 +109,15 @@ interface ClientOption {
 }
 interface SponsorOption extends ClientOption {
   sponsor?: Ed25519Keypair;
+  /** Narrows the MoveCalls to these `module::function` names in Bursr's current package, and allows no other command (the agent: SUI_AGENT_CALLS). */
+  onlyCalls?: readonly string[];
+  /**
+   * The agent's transactions: the business (a client limited to it) whose daily
+   * fee allowance must cover this transaction's fee limit. Checked before the
+   * sponsor signs; the estimate is held until recordSponsorSpend. Owner
+   * actions leave it out: they are never refused for fees.
+   */
+  feeBudget?: PrismaClient;
 }
 
 async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
@@ -298,15 +318,22 @@ export interface SuiTxStatus {
   /** The vault's abort code (sui-vault.ts refusalForSuiVaultError), only when the failure was a Move abort from Bursr's package. */
   abortCode?: number;
   module?: SuiAbortModule;
+  /** Failed because it never ran: past its last valid epoch and the network has no such transaction. */
+  neverHappened?: true;
 }
 
 /**
  * One non-blocking read of a transaction by digest, for polling a payment's
  * outcome (lib/agent-account/sui.ts): never waits for it to settle, unlike
  * checkOutcome, which the owner's submit path uses right after executing.
- * Not found yet counts as pending; any other read error throws.
+ * Not found yet counts as pending, unless `maxEpoch` (the transaction's last
+ * valid epoch, maxEpochOf) is given and the network is past it: then it can
+ * never run, and it is "failed" with `neverHappened`. Any other read error throws.
  */
-export async function transactionStatus(digest: string, { client = suiClient() }: ClientOption = {}): Promise<SuiTxStatus> {
+export async function transactionStatus(
+  digest: string,
+  { client = suiClient(), maxEpoch }: ClientOption & { maxEpoch?: string | bigint | null } = {},
+): Promise<SuiTxStatus> {
   try {
     const result = await client.getTransaction({ digest, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
     if (result.$kind !== "FailedTransaction") return { state: "done" };
@@ -315,9 +342,41 @@ export async function transactionStatus(digest: string, { client = suiClient() }
     const abort = error ? vaultAbort(error) : null;
     return abort ? { state: "failed", abortCode: abort.code, module: abort.module } : { state: "failed" };
   } catch (err) {
-    if (err instanceof TransactionError && err.reason === "notFound") return { state: "pending" };
-    throw err;
+    if (!(err instanceof TransactionError && err.reason === "notFound")) throw err;
+    return (await pastEpoch(maxEpoch, client)) ? { state: "failed", neverHappened: true } : { state: "pending" };
   }
+}
+
+/** True only when the network's epoch is known and later than `maxEpoch`. */
+async function pastEpoch(maxEpoch: string | bigint | null | undefined, client: SuiGrpcClient): Promise<boolean> {
+  if (maxEpoch == null || !/^\d+$/.test(String(maxEpoch))) return false;
+  try {
+    return (await currentEpoch({ client })) > BigInt(maxEpoch);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only when the network is past a transaction's last valid epoch (so it
+ * can never run from now on) and says outright it has no such transaction.
+ * Any doubt (no expiry, an error, or it has it) is false: keep waiting.
+ */
+export async function neverHappened(
+  digest: string,
+  maxEpoch: string | bigint | null | undefined,
+  { client = suiClient() }: ClientOption = {},
+): Promise<boolean> {
+  if (!(await pastEpoch(maxEpoch, client))) return false;
+  return (await transactionNotFound(digest, { client })) === "notFound";
+}
+
+/** The last epoch built transaction bytes can run in (their ValidDuring expiry), if they have one. */
+export function maxEpochOf(bytes: Uint8Array): string | null {
+  const exp = Transaction.from(bytes).getData().expiration;
+  if (exp?.$kind === "ValidDuring" && exp.ValidDuring.maxEpoch != null) return String(exp.ValidDuring.maxEpoch);
+  if (exp?.$kind === "Epoch") return String(exp.Epoch);
+  return null;
 }
 
 /** The network's current epoch (a setup that expired in an earlier epoch can never run). */
@@ -334,6 +393,10 @@ export interface SuiSponsored {
   /** Bursr's signature over exactly `bytes`. */
   sponsorSignature: string;
   digest: string;
+  /** The fee limit signed (MIST): the most this transaction can cost the sponsor. */
+  gasBudget: bigint;
+  /** With `feeBudget`: the business's allowance held for this transaction, until recordSponsorSpend (or release, if it is never sent). */
+  hold?: SuiFeeHold;
 }
 
 function touchesGasCoin(value: unknown): boolean {
@@ -352,7 +415,7 @@ type BuiltData = ReturnType<Transaction["getData"]>;
  * What the sponsor checks in the built transaction before it signs. `onlyCalls`
  * narrows the MoveCalls further to `module::function` names (the sweep).
  */
-function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: string[]) {
+function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: readonly string[]) {
   const refuse = (why: string): never => {
     // Plain words reach the owner; why goes in `cause`, for the logs.
     throw new Error("Bursr can't approve this change.", { cause: new Error(`Bursr won't pay the fee for this transaction: ${why}`) });
@@ -390,8 +453,7 @@ function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: str
 async function buildAndSponsor(
   tx: Transaction,
   sender: string,
-  { client = suiClient(), sponsor = sponsorKeypair() }: SponsorOption,
-  onlyCalls?: string[],
+  { client = suiClient(), sponsor = sponsorKeypair(), onlyCalls, feeBudget }: SponsorOption,
 ): Promise<SuiSponsored> {
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsorAddress = sponsor.toSuiAddress();
@@ -419,16 +481,25 @@ async function buildAndSponsor(
   // Check what is about to be signed, after the network filled in the rest.
   checkBeforeSigning(Transaction.from(bytes).getData(), sender, sponsorAddress, onlyCalls);
 
-  const { signature } = await sponsor.signTransaction(bytes);
-  return { bytes, sponsorSignature: signature, digest: await Transaction.from(bytes).getDigest() };
+  // The agent's fee comes out of its business's daily allowance: held now, so two payments can't both take the last of it.
+  const hold = feeBudget ? await sponsorBudgetCheck(feeBudget, estimate) : undefined;
+  try {
+    const { signature } = await sponsor.signTransaction(bytes);
+    const digest = await Transaction.from(bytes).getDigest();
+    return hold ? { bytes, sponsorSignature: signature, digest, gasBudget: estimate, hold } : { bytes, sponsorSignature: signature, digest, gasBudget: estimate };
+  } catch (err) {
+    hold?.release();
+    throw err;
+  }
 }
 
 /**
- * Build an owner transaction sponsored by Bursr: sender = owner, gas owner =
- * sponsor, gas from the sponsor's address balance. Returns the bytes for the
- * passkey to sign and the sponsor's signature over exactly those bytes.
- * Refuses a transaction whose sender is the sponsor, or that does anything but
- * call Bursr's vault package (see checkBeforeSigning).
+ * Build a transaction sponsored by Bursr: sender = the owner (or the agent),
+ * gas owner = sponsor, gas from the sponsor's address balance. Returns the
+ * bytes for the sender to sign and the sponsor's signature over exactly those
+ * bytes. Refuses a transaction whose sender is the sponsor, or that does
+ * anything but call Bursr's vault package (see checkBeforeSigning). The
+ * agent's transactions pass `onlyCalls: SUI_AGENT_CALLS` and `feeBudget`.
  */
 export async function buildSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<SuiSponsored> {
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
@@ -446,6 +517,8 @@ export interface SuiExecuted {
   /** Objects the transaction created, with their Move type when known. */
   created: { objectId: string; type: string | null }[];
   events: { type: string; json: Record<string, unknown> | null }[];
+  /** The network fee the sponsor paid (MIST): computation + storage - rebate, never below 0. null when the network left it out. */
+  gasUsed: bigint | null;
 }
 
 /** The vault said no: `message` is plain words for the owner, `code` the vault's error number. */
@@ -456,10 +529,21 @@ export class SuiVaultRefusal extends Error {
     readonly retry: boolean,
     readonly digest: string,
     reason: string,
+    /** Only when it ran on the network (not a simulation): the fee it still burned, or null if the network left it out. */
+    readonly gasUsed?: bigint | null,
   ) {
     super(reason);
     this.name = "SuiVaultRefusal";
   }
+}
+
+/** The net fee in a transaction's effects (MIST), or null when it isn't there or isn't readable. */
+function netGas(effects: { gasUsed?: SuiClientTypes.GasCostSummary } | null | undefined): bigint | null {
+  const g = effects?.gasUsed;
+  const whole = (v: unknown) => typeof v === "string" && /^\d+$/.test(v);
+  if (!g || !whole(g.computationCost) || !whole(g.storageCost) || !whole(g.storageRebate)) return null;
+  const net = BigInt(g.computationCost) + BigInt(g.storageCost) - BigInt(g.storageRebate);
+  return net > 0n ? net : 0n;
 }
 
 const VAULT_MODULES = new Set<string>(["vault", "periods"]);
@@ -517,13 +601,16 @@ function outcome(result: AnyResult): SuiExecuted {
     const failed = result.FailedTransaction;
     const error = failed.status.success ? null : failed.status.error;
     const abort = error ? vaultAbort(error) : null;
+    // It ran, so the sponsor still paid its fee.
+    const gasUsed = netGas(failed.effects);
     if (abort) {
       const refusal = refusalForSuiVaultError(abort.code);
-      throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
+      throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason, gasUsed);
     }
-    throw new Error("The network turned this down.", {
-      cause: new Error(`${failed.digest}: ${error?.message ?? "unknown error"}`),
-    });
+    throw Object.assign(
+      new Error("The network turned this down.", { cause: new Error(`${failed.digest}: ${error?.message ?? "unknown error"}`) }),
+      { gasUsed },
+    );
   }
   const tx = result.Transaction;
   const types = tx.objectTypes ?? {};
@@ -533,7 +620,35 @@ function outcome(result: AnyResult): SuiExecuted {
       .filter((o) => o.idOperation === "Created")
       .map((o) => ({ objectId: o.objectId, type: types[o.objectId] ?? null })),
     events: (tx.events ?? []).map((e) => ({ type: e.eventType, json: e.json })),
+    gasUsed: netGas(tx.effects),
   };
+}
+
+/** The fee limit in built transaction bytes (the most they can cost), or the ceiling if they can't be read. */
+function gasBudgetOf(bytes: Uint8Array): bigint {
+  try {
+    const budget = Transaction.from(bytes).getData().gasData.budget;
+    if (budget != null && /^\d+$/.test(String(budget))) return BigInt(budget);
+  } catch {
+    // not readable: assume the most Bursr ever pays
+  }
+  return maxSponsoredGas();
+}
+
+/**
+ * What sending `bytes` cost the sponsor, from what the send returned or threw:
+ * the fee it burned when the network reported it (success or failure); the
+ * fee limit (the most it can cost) when it ran but the fee wasn't reported,
+ * or the outcome is unknown; nothing when the network turned it away unrun.
+ */
+export function sponsorChargeOf(result: unknown, bytes: Uint8Array): bigint {
+  if (result instanceof SuiOutcomeUnknown) return gasBudgetOf(bytes);
+  if (result && typeof result === "object" && "gasUsed" in result) {
+    const used = (result as { gasUsed: unknown }).gasUsed;
+    if (typeof used === "bigint") return used;
+    if (used === null) return gasBudgetOf(bytes);
+  }
+  return 0n;
 }
 
 /** Execute with every signer's signature (owner and sponsor for a sponsored transaction), then wait for it to settle. */
@@ -591,6 +706,8 @@ export interface SuiSweep {
   amount: bigint;
   /** More coins are waiting than one sweep takes. */
   more: boolean;
+  /** Less than SUI_SWEEP_MIN_UNITS was waiting, so nothing was pulled in (not worth a network fee). */
+  skippedDust?: true;
 }
 
 const sweeps = new Map<string, Promise<SuiSweep>>();
@@ -630,6 +747,16 @@ async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSw
   const more = page.hasNextPage || page.objects.length > coins.length;
   if (coins.length === 0) return { swept: 0, amount: 0n, more: false };
 
+  let amount = 0n;
+  for (const coin of coins) {
+    if (typeof coin.balance !== "string" || !/^\d+$/.test(coin.balance)) {
+      throw new Error("A coin sent to your wallet has a balance Bursr can't read.");
+    }
+    amount += BigInt(coin.balance);
+  }
+  // Dust isn't worth a fee (and sending dust can't make Bursr pay fees over and over). It waits until more arrives.
+  if (amount < SUI_SWEEP_MIN_UNITS) return { swept: 0, amount: 0n, more: false, skippedDust: true };
+
   const vault = await getVaultObject(vaultId, client, usdcType);
   if (vault.owner.$kind !== "Shared") throw new Error("That address isn't a Bursr wallet.");
   const initialSharedVersion = vault.owner.Shared.initialSharedVersion;
@@ -637,12 +764,7 @@ async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSw
   const sponsor = options.sponsor ?? sponsorKeypair();
   const tx = new Transaction();
   const vaultArg = tx.sharedObjectRef({ objectId: vaultId, initialSharedVersion, mutable: true });
-  let amount = 0n;
   for (const coin of coins) {
-    if (typeof coin.balance !== "string" || !/^\d+$/.test(coin.balance)) {
-      throw new Error("A coin sent to your wallet has a balance Bursr can't read.");
-    }
-    amount += BigInt(coin.balance);
     tx.moveCall({
       target: `${packageId}::vault::receive_refund`,
       typeArguments: [usdcType],
@@ -650,9 +772,150 @@ async function sweepOnce(vaultId: string, options: SponsorOption): Promise<SuiSw
     });
   }
 
-  const { bytes, sponsorSignature } = await buildAndSponsor(tx, sponsor.toSuiAddress(), { client, sponsor }, [
-    "vault::receive_refund",
-  ]);
+  const { bytes, sponsorSignature } = await buildAndSponsor(tx, sponsor.toSuiAddress(), { client, sponsor, onlyCalls: ["vault::receive_refund"] });
   await executeSigned(bytes, [sponsorSignature], { client });
   return { swept: coins.length, amount, more };
+}
+
+// --- the daily network-fee allowance per business ---------------------------------
+
+/** What Bursr's sponsor pays in network fees for one business in a day by default: 0.2 SUI. */
+export const SUI_DAILY_FEE_BUDGET = 200_000_000n;
+export const SUI_FEE_BUDGET_USED_UP = "Bursr's daily network-fee allowance for your wallet is used up. Payments continue tomorrow.";
+/** Setting key (kept per business: lib/tenant.ts), one per local day: `sui_fee_spent:YYYY-MM-DD`, MIST as a decimal string. */
+const FEE_SPENT_KEY = "sui_fee_spent:";
+/** A hold never recorded (a payment that stopped before it was sent) frees itself after this long. */
+const FEE_HOLD_MS = 10 * 60 * 1000;
+
+/** The daily allowance in force: SUI_DAILY_FEE_BUDGET from .env when it is a whole number of MIST above 0, else 0.2 SUI. */
+export function dailyFeeBudget(): bigint {
+  const raw = readEnv().SUI_DAILY_FEE_BUDGET;
+  return raw && /^\d{1,20}$/.test(raw) && BigInt(raw) > 0n ? BigInt(raw) : SUI_DAILY_FEE_BUDGET;
+}
+
+/** The agent's transaction would take the business past today's fee allowance. Transient: tomorrow it goes through. */
+export class SuiFeeBudgetUsedUp extends Error {
+  constructor(
+    readonly spent: bigint,
+    readonly budget: bigint,
+  ) {
+    super(SUI_FEE_BUDGET_USED_UP);
+    this.name = "SuiFeeBudgetUsedUp";
+  }
+}
+
+/** Part of a business's allowance kept for one agent transaction between the check and recording what it cost. */
+export interface SuiFeeHold {
+  readonly businessId: string;
+  /** The business's local day the hold (and its spend) counts on. */
+  readonly day: string;
+  readonly mist: bigint;
+  /** Frees the hold; safe to call more than once. */
+  release(): void;
+}
+
+// Holds by `${businessId}|${day}`, and one lock per business, in this process (Bursr runs as one instance).
+const feeHolds = new Map<string, Set<SuiFeeHold>>();
+const feeLocks = new Map<string, Promise<void>>();
+
+/** Runs `work` alone for this business: checks and records never interleave. */
+async function withFeeLock<T>(businessId: string, work: () => Promise<T>): Promise<T> {
+  const before = feeLocks.get(businessId) ?? Promise.resolve();
+  let done!: () => void;
+  const tail = before.then(() => new Promise<void>((resolve) => (done = resolve)));
+  feeLocks.set(businessId, tail);
+  await before;
+  try {
+    return await work();
+  } finally {
+    done();
+    if (feeLocks.get(businessId) === tail) feeLocks.delete(businessId);
+  }
+}
+
+/** The business (from a client limited to it) and its local day now. */
+async function feeDay(db: PrismaClient, now: Date): Promise<{ businessId: string; day: string }> {
+  const business = await getBusiness(db);
+  if (!business) throw new Error("Set up the business first.");
+  return { businessId: business.id, day: localDay(now, business.rules.timeZone) };
+}
+
+async function readSpent(db: PrismaClient, day: string): Promise<bigint> {
+  const row = await db.setting.findUnique({ where: { key: `${FEE_SPENT_KEY}${day}` } });
+  return row && /^\d+$/.test(row.value) ? BigInt(row.value) : 0n;
+}
+
+function heldFor(key: string): bigint {
+  let sum = 0n;
+  for (const h of feeHolds.get(key) ?? []) sum += h.mist;
+  return sum;
+}
+
+function addHold(businessId: string, day: string, mist: bigint): SuiFeeHold {
+  const key = `${businessId}|${day}`;
+  const hold: SuiFeeHold = {
+    businessId,
+    day,
+    mist,
+    release() {
+      clearTimeout(timer);
+      const set = feeHolds.get(key);
+      if (!set?.delete(hold)) return;
+      if (set.size === 0) feeHolds.delete(key);
+    },
+  };
+  const set = feeHolds.get(key) ?? new Set<SuiFeeHold>();
+  set.add(hold);
+  feeHolds.set(key, set);
+  // release() only runs once this is set (here, or by the caller after it returns).
+  const timer = setTimeout(() => hold.release(), FEE_HOLD_MS);
+  timer.unref?.();
+  return hold;
+}
+
+/** What the sponsor has paid today for this business (a client limited to it), in MIST. */
+export async function sponsorSpentToday(db: PrismaClient, { now = new Date() }: { now?: Date } = {}): Promise<bigint> {
+  const { day } = await feeDay(db, now);
+  return readSpent(db, day);
+}
+
+/**
+ * For the agent's transactions only, before the sponsor signs: refuses with
+ * SuiFeeBudgetUsedUp when today's spend, plus what other agent transactions
+ * hold, plus this estimate (the fee limit) would pass the daily allowance.
+ * Otherwise holds the estimate until recordSponsorSpend (or release), so two
+ * payments at once can't both take the last of it. Owner actions never call this.
+ */
+export async function sponsorBudgetCheck(db: PrismaClient, estimateMist: bigint, { now = new Date() }: { now?: Date } = {}): Promise<SuiFeeHold> {
+  if (estimateMist < 0n) throw new Error("A network fee can't be negative.");
+  const { businessId, day } = await feeDay(db, now);
+  return withFeeLock(businessId, async () => {
+    const spent = (await readSpent(db, day)) + heldFor(`${businessId}|${day}`);
+    const budget = dailyFeeBudget();
+    if (spent + estimateMist > budget) throw new SuiFeeBudgetUsedUp(spent, budget);
+    return addHold(businessId, day, estimateMist);
+  });
+}
+
+/**
+ * Adds what a sent transaction cost the sponsor (sponsorChargeOf) to the
+ * business's spend for the day: owner actions and the agent's alike. Never
+ * refuses, even past the allowance. With the agent's `hold`, counts on the
+ * hold's day and frees it once recorded.
+ */
+export async function recordSponsorSpend(
+  db: PrismaClient,
+  mist: bigint,
+  { hold, now = new Date() }: { hold?: SuiFeeHold; now?: Date } = {},
+): Promise<void> {
+  const { businessId, day } = hold ?? (await feeDay(db, now));
+  await withFeeLock(businessId, async () => {
+    if (mist > 0n) {
+      const key = `${FEE_SPENT_KEY}${day}`;
+      const value = ((await readSpent(db, day)) + mist).toString();
+      await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+    }
+    // Only once recorded: if the write failed, the hold keeps counting until it frees itself.
+    hold?.release();
+  });
 }

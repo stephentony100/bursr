@@ -16,14 +16,16 @@ import { getAccountRecord, getBusiness, listPayees } from "./store";
 import {
   buildSponsored,
   checkOutcome,
-  currentEpoch,
   executeSigned,
+  maxEpochOf,
+  neverHappened,
   readVault,
   readVaultOrders,
+  recordSponsorSpend,
+  sponsorChargeOf,
   SuiFeeTooHigh,
   SuiOutcomeUnknown,
   SuiVaultRefusal,
-  transactionNotFound,
   type SuiExecuted,
   type SuiVaultState,
 } from "./sui";
@@ -72,6 +74,9 @@ import { trustSignedPayees } from "./trust";
 //   a restart and is finished by the next owner action once the network
 //   confirms. If the setup's last valid epoch has passed without it landing,
 //   it is cleared and setup can start again.
+// - Bursr pays each approval's network fee. What it cost counts toward the
+//   business's daily fee allowance (lib/sui.ts), but the owner's own approvals
+//   are never refused by it.
 
 export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw";
 
@@ -419,7 +424,8 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
         if (record?.backend !== "sui") throw new Error(SETUP_FAILED);
         return { state: "done", digest: entry.digest, vaultId: record.agentId };
       }
-      const r = await finish(db, owner, p.correlationId, entry, () => checkOutcome(entry.digest));
+      // Its fee was counted when it was sent: checking counts nothing more.
+      const r = await finish(db, owner, p.correlationId, entry, () => checkOutcome(entry.digest), { charge: false });
       release = r.state === "unknown";
       return r;
     }
@@ -434,7 +440,7 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
     }
     if (normalizeSuiAddress(signer) !== address) throw new Error("That approval wasn't made with your passkey, so nothing was sent.");
 
-    const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]));
+    const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]), { charge: true });
     release = r.state === "unknown";
     return r;
   } finally {
@@ -443,12 +449,24 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
   }
 }
 
-/** Sends (or checks), then applies the database side. The entry is removed once the outcome is known. */
-async function finish(db: PrismaClient, owner: OwnerSession, correlationId: string, entry: Pending, send: () => Promise<SuiExecuted>): Promise<SuiSubmitResult> {
+/**
+ * Sends (or checks), then applies the database side. The entry is removed once
+ * the outcome is known. With `charge`, what sending cost Bursr counts toward
+ * the business's daily fee allowance (never refusing the owner).
+ */
+async function finish(
+  db: PrismaClient,
+  owner: OwnerSession,
+  correlationId: string,
+  entry: Pending,
+  send: () => Promise<SuiExecuted>,
+  { charge }: { charge: boolean },
+): Promise<SuiSubmitResult> {
   let executed: SuiExecuted;
   try {
     executed = await send();
   } catch (e) {
+    if (charge) await countFee(db, e, entry.bytes);
     if (e instanceof SuiOutcomeUnknown) {
       // The digest of the bytes held here, the same one the network reports.
       await outcomeUnknown(db, owner, entry);
@@ -458,6 +476,7 @@ async function finish(db: PrismaClient, owner: OwnerSession, correlationId: stri
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
     throw e;
   }
+  if (charge) await countFee(db, executed, entry.bytes);
   pending.delete(correlationId);
   try {
     const vaultId = await applyEffects(db, owner, entry, executed);
@@ -472,12 +491,13 @@ async function finish(db: PrismaClient, owner: OwnerSession, correlationId: stri
   }
 }
 
-/** The last epoch the built transaction can run in (its ValidDuring expiry), if it has one. */
-function maxEpochOf(bytes: Uint8Array): string | null {
-  const exp = Transaction.from(bytes).getData().expiration;
-  if (exp?.$kind === "ValidDuring" && exp.ValidDuring.maxEpoch != null) return String(exp.ValidDuring.maxEpoch);
-  if (exp?.$kind === "Epoch") return String(exp.Epoch);
-  return null;
+/** Counts what sending cost Bursr toward the day's fee allowance. Never fails the owner's action: a lost count is only logged. */
+async function countFee(db: PrismaClient, result: unknown, bytes: Uint8Array) {
+  try {
+    await recordSponsorSpend(db, sponsorChargeOf(result, bytes));
+  } catch (e) {
+    console.error("Bursr couldn't count a network fee it paid:", e instanceof Error ? e.message : String(e));
+  }
 }
 
 /** A setup that went (or may have gone) through, whose wallet isn't recorded: its agent key sealed to the digest, finished later by settlePendingVault. */
@@ -619,7 +639,7 @@ async function settleOnce(db: PrismaClient, owner: OwnerSession): Promise<"none"
   try {
     executed = await checkOutcome(digest);
   } catch (e) {
-    if (e instanceof SuiOutcomeUnknown && !(await neverHappened(db, digest))) return "unknown";
+    if (e instanceof SuiOutcomeUnknown && !(await setupNeverHappened(db, digest))) return "unknown";
     // Keep the sealed agent key (still sealed, never plain) in case the network ever shows otherwise.
     const archive = JSON.stringify({ grantSealed: record.grantSealed, policy: record.policy, at: new Date().toISOString() });
     await db.setting.upsert({ where: { key: `sui_failed_setup:${digest}` }, create: { key: `sui_failed_setup:${digest}`, value: archive }, update: {} });
@@ -648,18 +668,8 @@ async function settleOnce(db: PrismaClient, owner: OwnerSession): Promise<"none"
   return "done";
 }
 
-/**
- * True only when the network is past the setup's last valid epoch (so it can
- * never run from now on) and says outright it has no such transaction. Any
- * doubt (no expiry, an error, or it has it) is false: keep waiting.
- */
-async function neverHappened(db: PrismaClient, digest: string): Promise<boolean> {
+/** The pending setup can never run: past its last valid epoch, and the network has no such transaction (lib/sui.ts neverHappened). */
+async function setupNeverHappened(db: PrismaClient, digest: string): Promise<boolean> {
   const setup = await pendingSetup(db);
-  if (!setup?.maxEpoch) return false;
-  try {
-    if ((await currentEpoch()) <= BigInt(setup.maxEpoch)) return false;
-  } catch {
-    return false;
-  }
-  return (await transactionNotFound(digest)) === "notFound";
+  return neverHappened(digest, setup?.maxEpoch ?? null);
 }

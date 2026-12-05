@@ -210,6 +210,30 @@ export function suiPeriodFor(every: "week" | "month", ms: number, tzShifted: num
   return every === "week" ? suiWeekIndex(day) : suiMonthIndex(day);
 }
 
+/**
+ * The vault's period index for one of Bursr's saved pay periods
+ * (PlanItem.payPeriod, lib/schedule.ts payPeriodOf): a week is "YYYY-MM-DD" of
+ * its Monday and gives `week_index` of that day; a month is "YYYY-MM" and gives
+ * `year * 12 + month - 1`. Both count the business's local calendar, as the
+ * vault does. Anything else throws: a payment never guesses its period.
+ */
+export function suiPeriodIndex(every: "week" | "month", payPeriod: string): number {
+  if (every === "week") {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(payPeriod);
+    const ms = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;
+    if (!m || Number.isNaN(ms) || ms < 0 || new Date(ms).toISOString().slice(0, 10) !== payPeriod) {
+      throw new Error(`"${payPeriod}" isn't a week (the date of its Monday).`);
+    }
+    if (new Date(ms).getUTCDay() !== 1) throw new Error(`${payPeriod} isn't a Monday, so it can't name a week.`);
+    return suiWeekIndex(ms / DAY_MS);
+  }
+  const m = /^(\d{4})-(\d{2})$/.exec(payPeriod);
+  const year = m ? Number(m[1]) : NaN;
+  const month = m ? Number(m[2]) : NaN;
+  if (!m || year < 1970 || month < 1 || month > 12) throw new Error(`"${payPeriod}" isn't a month (YYYY-MM).`);
+  return year * 12 + (month - 1);
+}
+
 // --- mapping the signed policy's limits to the vault's arguments ---
 
 export interface SuiVaultLimits {

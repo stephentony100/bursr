@@ -13,8 +13,10 @@ import {
   suiWeekIndex,
   suiMonthIndex,
   suiPeriodFor,
+  suiPeriodIndex,
   suiVaultLimits,
 } from "./sui-vault";
+import { addDays, localDay, payPeriodOf } from "./schedule";
 
 const UTC = 840;
 const LAGOS = 900;
@@ -44,6 +46,55 @@ describe("period maths matches periods_tests.move", () => {
     // 23:30 UTC on 31 Dec 2026 is January in Lagos.
     expect(suiPeriodFor("month", 1798759800000, UTC)).toBe(24323);
     expect(suiPeriodFor("month", 1798759800000, LAGOS)).toBe(24324);
+  });
+});
+
+describe("suiPeriodIndex: Bursr's pay periods as the wallet counts them", () => {
+  it("a week's Monday gives the vault's week index (periods_tests.move)", () => {
+    expect(suiPeriodIndex("week", "1970-01-05")).toBe(1);
+    expect(suiPeriodIndex("week", "2026-11-09")).toBe(2967);
+    expect(suiPeriodIndex("week", "2026-11-16")).toBe(2968);
+  });
+
+  it("a month gives year * 12 + month - 1 (periods_tests.move)", () => {
+    expect(suiPeriodIndex("month", "2026-11")).toBe(24322);
+    expect(suiPeriodIndex("month", "2026-12")).toBe(24323);
+    expect(suiPeriodIndex("month", "2027-01")).toBe(24324);
+    expect(suiPeriodIndex("month", "2028-02")).toBe(24337);
+    expect(suiPeriodIndex("month", "2028-03")).toBe(24338);
+  });
+
+  it("refuses a period of the wrong kind or shape (never guesses)", () => {
+    expect(() => suiPeriodIndex("week", "2026-11")).toThrow();
+    expect(() => suiPeriodIndex("month", "2026-11-16")).toThrow();
+    expect(() => suiPeriodIndex("week", "2026-11-17")).toThrow(/Monday/); // a Tuesday
+    expect(() => suiPeriodIndex("month", "2026-13")).toThrow();
+    expect(() => suiPeriodIndex("week", "2026-02-30")).toThrow();
+    expect(() => suiPeriodIndex("week", "")).toThrow();
+  });
+
+  it("agrees with suiPeriodFor at the Lagos boundaries (the vault's own clock)", () => {
+    const weekMs = 1794785400000; // 23:30 UTC Sun 15 Nov 2026 = Mon 16 Nov in Lagos
+    const monthMs = 1798759800000; // 23:30 UTC 31 Dec 2026 = 1 Jan 2027 in Lagos
+    const weekly = { amountUsd: "1", every: "week" as const };
+    const rules = { paydayWeekday: 5, monthlyPayday: 0 };
+    for (const [tz, shifted] of [["UTC", UTC], ["Africa/Lagos", LAGOS]] as const) {
+      const wd = localDay(new Date(weekMs), tz);
+      expect(suiPeriodIndex("week", payPeriodOf(weekly, rules, wd))).toBe(suiPeriodFor("week", weekMs, shifted));
+      const md = localDay(new Date(monthMs), tz);
+      expect(suiPeriodIndex("month", md.slice(0, 7))).toBe(suiPeriodFor("month", monthMs, shifted));
+    }
+  });
+
+  it("every day for three years: payPeriodOf's week is the vault's week of that day", () => {
+    const weekly = { amountUsd: "1", every: "week" as const };
+    const rules = { paydayWeekday: 5, monthlyPayday: 0 };
+    let d = "2026-01-01";
+    for (let n = 0; n < 3 * 366; n++, d = addDays(d, 1)) {
+      const day = Date.parse(`${d}T00:00:00Z`) / 86_400_000;
+      expect(suiPeriodIndex("week", payPeriodOf(weekly, rules, d))).toBe(suiWeekIndex(day));
+      expect(suiPeriodIndex("month", d.slice(0, 7))).toBe(suiMonthIndex(day));
+    }
   });
 });
 

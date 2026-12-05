@@ -32,6 +32,8 @@ export interface PlanItemView {
   retryAt: Date | null;
   attempts: number;
   dueOn: string | null;
+  /** The week ("YYYY-MM-DD" of its Monday) or month ("YYYY-MM") a regular pay is for (lib/schedule.ts payPeriodOf); null on invoices, one-offs and older rows. */
+  payPeriod: string | null;
   payReason: string | null;
   sentAt: Date | null;
   amountSent: bigint | null;
@@ -90,6 +92,7 @@ function planFromRow(r: PlanRow): PlanView {
       retryAt: i.retryAt,
       attempts: i.attempts,
       dueOn: i.dueOn,
+      payPeriod: i.payPeriod,
     })),
   };
 }

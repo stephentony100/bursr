@@ -16,6 +16,7 @@ import { onboardingState } from "./onboarding";
 import { policyNeedsSigning } from "./owner-actions";
 import { pendingChanges } from "./pending-changes";
 import { suiPaymentKey } from "./sui-vault";
+import { localDay } from "./schedule";
 import { getAccountRecord, getBusiness } from "./store";
 import { createTestDb } from "./test-db";
 
@@ -78,6 +79,20 @@ vi.mock("./sui", async (importOriginal) => {
     readVaultOrders: h.readVaultOrders,
     currentEpoch: h.currentEpoch,
     transactionNotFound: h.transactionNotFound,
+    // The real rule, over the stubbed epoch and lookup.
+    neverHappened: async (digest: string, maxEpoch: string | null) => {
+      const { TransactionError } = await import("@mysten/sui/client");
+      const network = {
+        getCurrentSystemState: async () => ({ systemState: { epoch: String(await h.currentEpoch()) } }),
+        getTransaction: async ({ digest: d }: { digest: string }) => {
+          const found = await h.transactionNotFound(d);
+          if (found === "found") return {};
+          if (found === "notFound") throw new TransactionError("notFound", d);
+          throw new Error("unavailable");
+        },
+      };
+      return real.neverHappened(digest, maxEpoch, { client: network as never });
+    },
   };
 });
 
@@ -197,8 +212,9 @@ async function sign(prepared: PreparedSuiTx, key: Ed25519Keypair = ownerKey) {
 const digestOf = (p: PreparedSuiTx) => TransactionDataBuilder.getDigestFromBytes(fromBase64(p.bytes));
 
 const vaultType = () => `${suiNetwork().originalPackageId}::vault::Vault<${suiNetwork().usdcType}>`;
-const created = (digest = DIGEST) => ({ digest, created: [{ objectId: VAULT_ID, type: vaultType() }], events: [] });
-const done = (digest = DIGEST) => ({ digest, created: [], events: [] });
+// What executeSigned returns (SuiExecuted); gasUsed null = the network left the fee out.
+const created = (digest = DIGEST) => ({ digest, created: [{ objectId: VAULT_ID, type: vaultType() }], events: [], gasUsed: null });
+const done = (digest = DIGEST) => ({ digest, created: [], events: [], gasUsed: null });
 
 /** Plays the vault: what the prepared calls do to it once they land on the network. */
 function land(prepared: PreparedSuiTx) {
@@ -713,6 +729,55 @@ describe("when the network can't confirm", () => {
     const again = await prepareSuiOwnerTx(t.db, owner, "vault_create");
     expect(again.kind).toBe("vault_create");
     expect(await t.db.agentAccount.count()).toBe(0);
+  });
+});
+
+describe("Bursr's daily network-fee allowance", () => {
+  const spent = async () => {
+    const row = await t.db.setting.findUnique({ where: { key: `sui_fee_spent:${localDay(new Date(), "Africa/Lagos")}` } });
+    return BigInt(row?.value ?? "0");
+  };
+  afterEach(() => {
+    delete process.env.SUI_DAILY_FEE_BUDGET;
+  });
+
+  it("an owner approval counts what it burned, and is never refused by the allowance, even when it's used up", async () => {
+    await withVault();
+    process.env.SUI_DAILY_FEE_BUDGET = "1000"; // far below one approval's fee
+    const before = await spent();
+    const p = await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
+    h.executeSigned.mockResolvedValueOnce({ ...done(digestOf(p)), gasUsed: 2_500_000n });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toMatchObject({ state: "done" });
+    expect((await spent()) - before).toBe(2_500_000n);
+  });
+
+  it("setting up the wallet counts too (the fee limit when the network left the fee out)", async () => {
+    const before = await spent();
+    await withVault();
+    // 1.3 x (computation 1000000 + storage 2000000).
+    expect((await spent()) - before).toBe(3_900_000n);
+  });
+
+  it("a vault refusal that ran on the network counts what it burned", async () => {
+    await withVault();
+    const before = await spent();
+    const p = await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
+    h.executeSigned.mockRejectedValueOnce(new SuiVaultRefusal(3, "vault", false, digestOf(p), "Payments are paused.", 700_000n));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow("Payments are paused.");
+    expect((await spent()) - before).toBe(700_000n);
+  });
+
+  it("an approval the network can't confirm counts its fee limit (the most it can cost), once", async () => {
+    await withVault();
+    const before = await spent();
+    const p = await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    expect((await spent()) - before).toBe(3_900_000n);
+    // Checking it again later counts nothing more.
+    h.checkOutcome.mockResolvedValueOnce({ ...done(digestOf(p)), gasUsed: 2_000_000n });
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    expect((await spent()) - before).toBe(3_900_000n);
   });
 });
 

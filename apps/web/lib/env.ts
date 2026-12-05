@@ -128,6 +128,9 @@ const EnvSchema = z.object({
   SUI_SPONSOR_SECRET: optional,
   // The most network fee Bursr pays for one sponsored transaction, in MIST. Empty means 0.5 SUI (500000000).
   SUI_MAX_SPONSORED_GAS: optional,
+  // The network fees Bursr pays for one business's agent transactions in a day, in MIST. Empty means 0.2 SUI (200000000).
+  // Owner approvals count toward it but are never refused by it; past it, the agent waits until the next day.
+  SUI_DAILY_FEE_BUDGET: optional,
 });
 
 export type Env = z.infer<typeof EnvSchema>;
