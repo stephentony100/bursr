@@ -554,6 +554,29 @@ export async function buildAgentSponsored(
   return { ...built, hold };
 }
 
+/**
+ * What the network would say to `tx` sent by `sender` with Bursr's sponsor
+ * paying the fee, without anyone signing or sending it (the agent account's
+ * preview). Throws SuiVaultRefusal when the vault would refuse, SuiFeeTooHigh,
+ * or a plain error; returns when it would go through. Charges no allowance.
+ */
+export async function simulateSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<void> {
+  const sponsor = sponsorFor(sender, options);
+  const client = options.client ?? suiClient();
+  tx.setSender(normalizeSuiAddress(sender));
+  tx.setGasOwner(sponsor.toSuiAddress());
+  tx.setGasPayment([]);
+  const ceiling = maxSponsoredGas();
+  tx.setGasBudget(ceiling);
+  const bytes = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
+  const simulated = await withTimeout(
+    client.core.simulateTransaction({ transaction: bytes, include: { effects: true }, doGasSelection: false } as never),
+    BUILD_TIMEOUT_MS,
+    "check the payment",
+  );
+  if (simulated.$kind === "FailedTransaction") simulationRefused(simulated as unknown as AnyResult & { $kind: "FailedTransaction" }, ceiling);
+}
+
 // --- executing ------------------------------------------------------------------
 
 export interface SuiExecuted {
@@ -631,7 +654,7 @@ export class SuiOutcomeUnknown extends Error {
  * rejection; timeouts (DEADLINE_EXCEEDED, TimeoutError), CANCELLED,
  * UNAVAILABLE, INTERNAL, UNKNOWN and plain fetch errors leave the outcome unknown.
  */
-function isRejection(err: unknown): boolean {
+export function isRejection(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { name?: unknown; code?: unknown };
   return e.name === "RpcError" && e.code === "INVALID_ARGUMENT";

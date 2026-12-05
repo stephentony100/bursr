@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { agentAccount } from "./agent-account";
+import { agentAccount, type AgentAccount } from "./agent-account";
 import { loadSampleBusiness } from "./demo-loader";
 import { approvePlan, approvePlanItem, changePayout, removePlanItem, setFrozen } from "./owner-actions";
 import { demoOwner } from "./owner";
@@ -174,6 +174,32 @@ describe("weekly plan → approval → payment (practice mode)", () => {
     const items = (await getPlan(t.db, plan2.id))!.items.filter((i) => i.placement === "in");
     expect(items.every((i) => i.payStatus !== "waiting" && i.payStatus !== "failed")).toBe(true);
   }, 30_000);
+
+  it("a refusal that says when it can go through (Sui's daily fee allowance) waits until then, without using up a try", async () => {
+    const plan = await prepareWeeklyPlan(t.db, new Date(), fakeQuote);
+    await approvePlan(t.db, owner, plan.id);
+    const real = await agentAccount(t.db);
+    const tomorrow = new Date(Date.now() + 12 * 60 * 60 * 1000);
+    const message = "Bursr's daily network-fee allowance for your wallet is used up. Payments continue tomorrow.";
+    const account: AgentAccount = {
+      backend: real.backend,
+      status: () => real.status(),
+      preview: (req) => real.preview(req),
+      outcome: (id) => real.outcome(id),
+      execute: async () => ({ status: "refused", refusal: { code: "network_fee_allowance_used_up", layer: "request", message, retryAt: tomorrow } }),
+    };
+    await payApprovedPlan(t.db, account, plan.id, fakeQuote);
+    const items = (await getPlan(t.db, plan.id))!.items.filter((i) => i.placement === "in");
+    expect(items.length).toBeGreaterThan(0);
+    for (const i of items) {
+      expect(i.payStatus).toBe("waiting");
+      expect(i.payReason).toBe(message);
+      expect(i.retryAt).toEqual(tomorrow);
+    }
+    // Nothing was sent, and no try was used up: tomorrow's try replays the same keys.
+    const rows = await t.db.planItem.findMany({ where: { planId: plan.id, placement: "in" }, select: { attempts: true } });
+    expect(rows.every((r) => r.attempts === 0)).toBe(true);
+  });
 
   it("the agent cannot approve: approval needs the owner's session", async () => {
     const plan = await prepareWeeklyPlan(t.db, new Date(), fakeQuote);

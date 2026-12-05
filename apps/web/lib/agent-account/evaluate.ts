@@ -14,7 +14,16 @@ import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "../money";
 //   - per_transaction is a per-asset cap in atomic units
 
 export type ActionRequest =
-  | { kind: "withdraw"; asset: string; amount: bigint; chain: string; recipient: string; memo?: string | null }
+  | {
+      kind: "withdraw";
+      asset: string;
+      amount: bigint;
+      chain: string;
+      recipient: string;
+      memo?: string | null;
+      /** Sui only: pay against this person's standing order for this period (the vault's week or month index). Other accounts ignore it. */
+      order?: { person: string; period: number };
+    }
   | { kind: "transfer"; asset: string; amount: bigint; recipient: string }
   | { kind: "swap"; asset: string; amount: bigint; destinationAsset: string };
 
@@ -42,7 +51,11 @@ export type RefusalCode =
   | "policy_destination_denied"
   | "spend_budget_exceeded"
   | "insufficient_balance"
-  | "unsupported_token";
+  | "unsupported_token"
+  /** Sui: the network or Bursr's sponsor couldn't take the payment just now; nothing was sent. */
+  | "network_error"
+  /** Sui: Bursr's daily network-fee allowance for the business is used up; nothing was sent (retryAt says when). */
+  | "network_fee_allowance_used_up";
 
 export interface Refusal {
   code: RefusalCode;
@@ -50,6 +63,8 @@ export interface Refusal {
   layer: "policy" | "budget" | "balance" | "request";
   /** Plain English, for the owner. */
   message: string;
+  /** When it can go through, if the account knows (Sui's daily fee allowance): the agent waits until then without counting a try. */
+  retryAt?: Date;
 }
 
 export type Verdict = { ok: true; usdMicros: bigint } | { ok: false; refusal: Refusal };

@@ -1,4 +1,10 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- fakes that reach into the Sui SDK client and the decoded transaction's inputs, which the tests only poke at */
 import type { Policy } from "@near-intents-agent-api/sdk";
+import { bcs } from "@mysten/sui/bcs";
+import type { SuiGrpcClient } from "@mysten/sui/grpc";
+import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { Inputs, Transaction } from "@mysten/sui/transactions";
+import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // lib/sui.ts is faked: these tests cover what SuiVaultAccount does with its
@@ -18,7 +24,13 @@ vi.mock("../sui", async (importOriginal) => {
   };
 });
 
-import { suiUsdcToken } from "../sui-network";
+import { suiNetwork, suiUsdcToken } from "../sui-network";
+import { recordSponsorSpend, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP } from "../sui";
+import { refusalForSuiVaultError, suiPaymentKey, suiPersonKey } from "../sui-vault";
+import { scoped } from "../tenant";
+import { localDay, localHour } from "../schedule";
+import type { PrismaClient } from "../generated/prisma/client";
+import type { ActionRequest } from "./evaluate";
 import { SuiVaultAccount } from "./sui";
 import { agentAccount } from "../agent-account";
 import { sealGrant } from "../grant-store";
@@ -117,18 +129,403 @@ describe("SuiVaultAccount.status", () => {
   });
 });
 
-describe("SuiVaultAccount payments: deliberate M3 stub", () => {
-  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
+// --- Milestone 4: the agent pays from the vault ------------------------------------
+//
+// The real buildAgentSponsored and executeSigned run against a fake gRPC
+// client (as in lib/sui.test.ts); the tests decode the bytes that were sent.
 
-  it("execute refuses with the next-update message", async () => {
-    const out = await account().execute({ kind: "withdraw", asset: USDC().assetId, amount: 1n, chain: "sui", recipient: "0x1" }, "key-1");
-    expect(out).toEqual({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: "Paying from your Sui wallet comes in the next update." } });
+const CHAIN = "J5NrKxTvpnfPnMLKzinWsZeo3oHD9Nm36YoScEnZc74Y";
+const TO = "0x" + "a1".repeat(32);
+const GAS_USED = { computationCost: "1000000", storageCost: "2000000", storageRebate: "500000", nonRefundableStorageFee: "0" };
+/** What the fake simulation says it used, +30%: the fee limit (and the hold) of every payment here. */
+const FEE_LIMIT = 3_900_000n;
+const agentKey = Ed25519Keypair.generate();
+const sponsorKey = Ed25519Keypair.generate();
+
+type Call = { method: string; args: any };
+
+function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; executed?: unknown; executeThrows?: unknown } = {}) {
+  const calls: Call[] = [];
+  const success = (digest: string) => ({
+    $kind: "Transaction",
+    Transaction: { digest, status: { success: true, error: null }, effects: { changedObjects: [], gasUsed: GAS_USED }, events: [], objectTypes: {} },
+  });
+  const client = {
+    core: {
+      resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
+        // What the network would say: the vault is a shared object; the gas price and the expiry.
+        data.inputs.forEach((input: any, i: number) => {
+          if (input.$kind === "UnresolvedObject") {
+            data.inputs[i] = Inputs.SharedObjectRef({ objectId: input.UnresolvedObject.objectId, initialSharedVersion: 3, mutable: true });
+          }
+        });
+        data.gasData.price ??= "1000";
+        data.expiration ??= {
+          $kind: "ValidDuring",
+          ValidDuring: { minEpoch: "10", maxEpoch: "11", minTimestamp: null, maxTimestamp: null, chain: CHAIN, nonce: 7 },
+        };
+        await next();
+      },
+      simulateTransaction: async (args: any) => {
+        calls.push({ method: "simulateTransaction", args });
+        if (opts.simulateThrows) throw opts.simulateThrows;
+        if (opts.simulated) return opts.simulated;
+        return { $kind: "Transaction", Transaction: { digest: "SIM", status: { success: true, error: null }, effects: { gasUsed: GAS_USED } } };
+      },
+    },
+    executeTransaction: async (args: any) => {
+      calls.push({ method: "executeTransaction", args });
+      if (opts.executeThrows) throw opts.executeThrows;
+      return opts.executed ?? success(await Transaction.from(args.transaction).getDigest());
+    },
+    waitForTransaction: async (args: any) => {
+      calls.push({ method: "waitForTransaction", args });
+      return opts.executed ?? success(args.digest);
+    },
+  };
+  return { client: client as unknown as SuiGrpcClient, calls };
+}
+
+/** The vault refusing, as the network reports it (a Move abort in Bursr's package). */
+const abort = (code: number) => ({
+  $kind: "FailedTransaction",
+  FailedTransaction: {
+    digest: "ABORTED",
+    status: {
+      success: false,
+      error: {
+        $kind: "MoveAbort",
+        message: `MoveAbort in 1st command, abort code: ${code}`,
+        MoveAbort: { abortCode: String(code), location: { package: suiNetwork().packageId, module: "vault", functionName: "pay" } },
+      },
+    },
+    effects: { gasUsed: GAS_USED },
+  },
+});
+
+// One business with Sui USDC rules, for the daily fee allowance.
+const payDb = createTestDb();
+afterAll(() => payDb.close());
+const BIZ = () => scoped(payDb.db, "b_mama");
+
+async function seedBusiness() {
+  await payDb.reset();
+  await BIZ().business.create({
+    data: { name: "Mama Put", ownerAccountId: "sui:0xowner", rules: JSON.stringify(rules({ treasury: USDC(), payoutTokens: [USDC()] })) },
+  });
+}
+
+function payingAccount(over: { client?: SuiGrpcClient; db?: PrismaClient | undefined } = {}) {
+  return new SuiVaultAccount({
+    vaultId: VAULT_ID,
+    agentSecret: agentKey.getSecretKey(),
+    policy: policy(),
+    policyRevision: 1,
+    db: "db" in over ? over.db : BIZ(),
+    client: over.client ?? fakeClient().client,
+    sponsor: sponsorKey,
+  });
+}
+
+const withdraw = (over: Partial<Extract<ActionRequest, { kind: "withdraw" }>> = {}): ActionRequest => ({
+  kind: "withdraw",
+  asset: USDC().assetId,
+  amount: 25_000_000n,
+  chain: "sui",
+  recipient: TO,
+  ...over,
+});
+
+/** The one Move call that was sent, its inputs decoded, and the signed bytes. */
+function sentCall(calls: Call[]) {
+  const sent = calls.filter((c) => c.method === "executeTransaction");
+  expect(sent).toHaveLength(1);
+  const bytes = sent[0].args.transaction as Uint8Array;
+  const data = Transaction.from(bytes).getData();
+  expect(data.commands).toHaveLength(1);
+  const call = data.commands[0].MoveCall!;
+  const input = (i: number): any => data.inputs[(call.arguments[i] as { Input: number }).Input];
+  const pure = (i: number) => fromBase64(input(i).Pure.bytes);
+  return { bytes, data, call, input, pure, signatures: sent[0].args.signatures as string[] };
+}
+
+const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+const word = (code: number) => refusalForSuiVaultError(code).reason;
+
+describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
+  beforeEach(seedBusiness);
+
+  it("pays an approved address with vault::pay(vault, clock, key, to, amount): the agent sends, Bursr's sponsor pays the fee", async () => {
+    const { client, calls } = fakeClient();
+    const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+
+    const { bytes, data, call, input, pure, signatures } = sentCall(calls);
+    const digest = await Transaction.from(bytes).getDigest();
+    expect(out).toEqual({ status: "accepted", correlationId: `${digest}@11`, simulated: false });
+
+    expect(normalizeSuiAddress(call.package)).toBe(normalizeSuiAddress(suiNetwork().packageId));
+    expect(`${call.module}::${call.function}`).toBe("vault::pay");
+    expect(call.typeArguments.map((t) => normalizeStructTag(t))).toEqual([normalizeStructTag(suiNetwork().usdcType)]);
+    expect(call.arguments).toHaveLength(5);
+    expect(input(0).Object.SharedObject).toMatchObject({ objectId: VAULT_ID, mutable: true });
+    expect(normalizeSuiAddress(input(1).Object.SharedObject.objectId)).toBe(normalizeSuiAddress("0x6"));
+    expect(input(1).Object.SharedObject.mutable).toBe(false);
+    expect(bcs.vector(bcs.u8()).parse(pure(2))).toEqual([...suiPaymentKey("item-1:withdraw")]);
+    expect(bcs.Address.parse(pure(3))).toBe(TO);
+    expect(bcs.u64().parse(pure(4))).toBe("25000000");
+
+    // The agent is the sender and signs first; the sponsor owns the gas and pays it from its balance.
+    expect(data.sender).toBe(agentKey.toSuiAddress());
+    expect(data.gasData.owner).toBe(sponsorKey.toSuiAddress());
+    expect(data.gasData.payment).toEqual([]);
+    expect(signatures).toHaveLength(2);
+    expect(await agentKey.getPublicKey().verifyTransaction(bytes, signatures[0])).toBe(true);
+    expect(await sponsorKey.getPublicKey().verifyTransaction(bytes, signatures[1])).toBe(true);
   });
 
-  it("preview refuses with the same message", async () => {
-    const out = await account().preview({ kind: "withdraw", asset: USDC().assetId, amount: 1n, chain: "sui", recipient: "0x1" });
+  it("pays a standing order with vault::pay_order(vault, clock, key, person, period, to, amount)", async () => {
+    const { client, calls } = fakeClient();
+    const out = await payingAccount({ client }).execute(withdraw({ order: { person: "payee_ben", period: 2919 } }), "item-2:withdraw");
+    expect(out.status).toBe("accepted");
+
+    const { call, input, pure } = sentCall(calls);
+    expect(`${call.module}::${call.function}`).toBe("vault::pay_order");
+    expect(call.arguments).toHaveLength(7);
+    expect(input(0).Object.SharedObject.objectId).toBe(VAULT_ID);
+    expect(normalizeSuiAddress(input(1).Object.SharedObject.objectId)).toBe(normalizeSuiAddress("0x6"));
+    expect(bcs.vector(bcs.u8()).parse(pure(2))).toEqual([...suiPaymentKey("item-2:withdraw")]);
+    expect(bcs.vector(bcs.u8()).parse(pure(3))).toEqual([...suiPersonKey("payee_ben")]);
+    expect(bcs.u64().parse(pure(4))).toBe("2919");
+    expect(bcs.Address.parse(pure(5))).toBe(TO);
+    expect(bcs.u64().parse(pure(6))).toBe("25000000");
+  });
+
+  it("counts the fee the sponsor paid against the business's daily allowance", async () => {
+    await payingAccount().execute(withdraw(), "item-1:withdraw");
+    expect(await sponsorSpentToday(BIZ())).toBe(2_500_000n); // computation + storage - rebate
+  });
+
+  it.each([
+    [9, "insufficient_balance", "balance", word(9)],
+    [8, "spend_budget_exceeded", "budget", word(8)],
+    [7, "policy_transaction_limit_exceeded", "policy", word(7)],
+    [13, "policy_transaction_limit_exceeded", "policy", word(13)],
+    [3, "wallet_frozen", "policy", word(3)],
+    [6, "policy_destination_denied", "policy", word(6)],
+    [12, "policy_destination_denied", "policy", word(12)],
+    [14, "policy_action_denied", "policy", "Already paid for that week or month."],
+    [15, "policy_action_denied", "policy", "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait."],
+    [20, "policy_action_denied", "policy", "That week or month has passed: pay it yourself from the chat."],
+    [2, "policy_action_denied", "policy", word(2)],
+    [19, "policy_action_denied", "policy", word(19)],
+  ])("maps the vault's refusal %i to %s (%s layer), in plain words", async (code, refusalCode, layer, message) => {
+    const { client } = fakeClient({ executed: abort(code) });
+    const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code: refusalCode, layer, message } });
+  });
+
+  it("refuses the same way when the simulation already shows the vault's refusal, sending and holding nothing", async () => {
+    const { client, calls } = fakeClient({ simulated: abort(8) });
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+      expect(out).toEqual({ status: "refused", refusal: { code: "spend_budget_exceeded", layer: "budget", message: word(8) } });
+      expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
+  it("an already-used key (vault error 5) is accepted as already paid: an earlier try went through", async () => {
+    const { client } = fakeClient({ executed: abort(5) });
+    const account = payingAccount({ client });
+    const out = await account.execute(withdraw(), "item-1:withdraw");
+    expect(out).toEqual({ status: "accepted", correlationId: `already-paid:${hex(suiPaymentKey("item-1:withdraw"))}`, simulated: false });
+    expect(await account.outcome((out as { correlationId: string }).correlationId)).toEqual({ state: "done" });
+    expect(h.transactionStatus).not.toHaveBeenCalled();
+
+    const simulatedOnly = await payingAccount({ client: fakeClient({ simulated: abort(5) }).client }).execute(withdraw(), "item-1:withdraw");
+    expect(simulatedOnly).toEqual({ status: "accepted", correlationId: `already-paid:${hex(suiPaymentKey("item-1:withdraw"))}`, simulated: false });
+  });
+
+  it("an unconfirmed send is accepted with its digest, never reported as not paid; outcome() resolves it later", async () => {
+    const timeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    const { client, calls } = fakeClient({ executeThrows: timeout });
+    const account = payingAccount({ client });
+    const out = await account.execute(withdraw(), "item-1:withdraw");
+    const { bytes } = sentCall(calls);
+    const digest = await Transaction.from(bytes).getDigest();
+    expect(out).toEqual({ status: "accepted", correlationId: `${digest}@11`, simulated: false });
+    // It may have run: the most it can cost is counted.
+    expect(await sponsorSpentToday(BIZ())).toBe(FEE_LIMIT);
+
+    const id = (out as { correlationId: string }).correlationId;
+    h.transactionStatus.mockResolvedValueOnce({ state: "pending" });
+    expect(await account.outcome(id)).toEqual({ state: "pending", reason: "NOT_FOUND" });
+    expect(h.transactionStatus).toHaveBeenLastCalledWith(digest, { maxEpoch: "11", client });
+
+    h.transactionStatus.mockResolvedValueOnce({ state: "done" });
+    expect(await account.outcome(id)).toEqual({ state: "done", txHash: digest });
+
+    h.transactionStatus.mockResolvedValueOnce({ state: "failed", abortCode: 14, module: "vault" });
+    expect(await account.outcome(id)).toEqual({ state: "failed", txHash: digest, reason: "Already paid for that week or month." });
+
+    h.transactionStatus.mockResolvedValueOnce({ state: "failed", neverHappened: true });
+    expect(await account.outcome(id)).toEqual({ state: "failed", txHash: digest, reason: "The payment failed on Sui, so nothing was sent." });
+  });
+
+  it("any other surprise after sending is also accepted with the digest, not reported as not paid", async () => {
+    const { client, calls } = fakeClient();
+    (client as any).waitForTransaction = async () => ({ $kind: "Transaction", Transaction: null });
+    const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+    const digest = await Transaction.from(sentCall(calls).bytes).getDigest();
+    expect(out).toEqual({ status: "accepted", correlationId: `${digest}@11`, simulated: false });
+  });
+
+  it("refuses, transient until tomorrow, once Bursr's daily fee allowance is used up; nothing signed or sent", async () => {
+    await recordSponsorSpend(BIZ(), 197_000_000n);
+    const { client, calls } = fakeClient();
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+      expect(out.status).toBe("refused");
+      if (out.status !== "refused") return;
+      expect(out.refusal).toMatchObject({ code: "network_fee_allowance_used_up", layer: "request", message: SUI_FEE_BUDGET_USED_UP });
+      // Retry at the start of the business's next day (Lagos), when the allowance is fresh.
+      const at = out.refusal.retryAt!;
+      const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      expect(at.getTime()).toBeGreaterThan(Date.now());
+      expect(localDay(at, "Africa/Lagos")).toBe(localDay(tomorrow, "Africa/Lagos"));
+      expect(localHour(at, "Africa/Lagos")).toBe(0);
+      expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
+  it("releases the fee hold when nothing was sent, so the allowance isn't lost", async () => {
+    // Room for one payment's hold, not two.
+    await recordSponsorSpend(BIZ(), 194_000_000n);
+    const realSign = Ed25519Keypair.prototype.signTransaction;
+    const sign = vi.spyOn(Ed25519Keypair.prototype, "signTransaction").mockImplementation(async function (this: Ed25519Keypair, bytes: Uint8Array) {
+      if (this.toSuiAddress() === agentKey.toSuiAddress()) throw new Error("The agent's key couldn't sign just now.");
+      return realSign.call(this, bytes);
+    });
+    let first;
+    try {
+      first = await payingAccount().execute(withdraw(), "item-1:withdraw");
+    } finally {
+      sign.mockRestore();
+    }
+    expect(first).toEqual({ status: "refused", refusal: { code: "network_error", layer: "request", message: "The agent's key couldn't sign just now." } });
+    expect(await sponsorSpentToday(BIZ())).toBe(194_000_000n);
+
+    const second = await payingAccount().execute(withdraw(), "item-1:withdraw");
+    expect(second.status).toBe("accepted");
+  });
+
+  it("a send the network turned away unrun is refused (nothing paid), charges nothing and frees the hold", async () => {
+    await recordSponsorSpend(BIZ(), 194_000_000n);
+    const rejected = Object.assign(new Error("Invalid user signature"), { name: "RpcError", code: "INVALID_ARGUMENT", meta: {} });
+    const out = await payingAccount({ client: fakeClient({ executeThrows: rejected }).client }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code: "network_error", layer: "request", message: "The network turned this down. Nothing changed." } });
+    expect(await sponsorSpentToday(BIZ())).toBe(194_000_000n);
+    expect((await payingAccount().execute(withdraw(), "item-1:withdraw")).status).toBe("accepted");
+  });
+
+  it("other trouble before sending is refused as transient, in plain words", async () => {
+    const { client } = fakeClient({ simulateThrows: new Error("The Sui network took too long to work out the network fee.") });
+    const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code: "network_error", layer: "request", message: "The Sui network took too long to work out the network fee." } });
+  });
+
+  it("a payment that went out stays accepted even if counting its fee fails", async () => {
+    const db = BIZ();
+    const brokenSettings = new Proxy(db, {
+      get(target, prop) {
+        if (prop !== "setting") return Reflect.get(target, prop);
+        const setting = Reflect.get(target, prop) as object;
+        return new Proxy(setting, {
+          get(s, q) {
+            if (q === "upsert") return async () => Promise.reject(new Error("disk full"));
+            const v = Reflect.get(s, q);
+            return typeof v === "function" ? v.bind(s) : v;
+          },
+        });
+      },
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const out = await payingAccount({ db: brokenSettings }).execute(withdraw(), "item-1:withdraw");
+      expect(out.status).toBe("accepted");
+      expect(log).toHaveBeenCalledWith("Bursr couldn't count a network fee it paid:", "disk full");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("refuses without the business's records: it never sponsors outside the fee allowance", async () => {
+    const { client, calls } = fakeClient();
+    const out = await payingAccount({ client, db: undefined }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: "Can't pay without the business's records." } });
+    expect(calls).toEqual([]);
+  });
+
+  it.each<[string, ActionRequest, string, string]>([
+    ["another coin", withdraw({ asset: "0x2::sui::SUI" }), "policy_asset_denied", "Bursr on Sui pays in USDC on Sui only."],
+    ["another chain", withdraw({ chain: "base" }), "policy_asset_denied", "Bursr on Sui pays in USDC on Sui only."],
+    ["an exchange", { kind: "swap", asset: "0x2::sui::SUI", amount: 1n, destinationAsset: "x" }, "policy_action_denied", "Your Bursr wallet on Sui only sends USDC; it doesn't exchange currencies."],
+    ["a transfer", { kind: "transfer", asset: "0x2::sui::SUI", amount: 1n, recipient: TO }, "policy_action_denied", "Your Bursr wallet on Sui only sends USDC; it doesn't exchange currencies."],
+    ["an address that isn't Sui's", withdraw({ recipient: "0x" + "12".repeat(20) }), "policy_destination_denied", "That isn't a Sui address, so nothing was sent."],
+    ["a zero amount", withdraw({ amount: 0n }), "policy_action_denied", "The amount must be more than zero."],
+    ["an amount too big for the vault", withdraw({ amount: 2n ** 64n }), "policy_transaction_limit_exceeded", "That's more than your largest single payment."],
+    ["a period that isn't a whole number", withdraw({ order: { person: "payee_ben", period: 1.5 } }), "policy_action_denied", "Bursr can't tell which week or month this pays for, so nothing was sent."],
+    ["a standing order without a person", withdraw({ order: { person: "", period: 2919 } }), "policy_action_denied", "Bursr can't tell which week or month this pays for, so nothing was sent."],
+  ])("refuses %s plainly, asking the network nothing", async (_, req, code, message) => {
+    const { client, calls } = fakeClient();
+    const out = await payingAccount({ client }).execute(req, "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code, layer: "policy", message } });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("SuiVaultAccount.preview: what the vault would say, moving nothing", () => {
+  beforeEach(seedBusiness);
+
+  it("simulates the agent's call without signing, sending or charging the allowance", async () => {
+    const { client, calls } = fakeClient();
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const out = await payingAccount({ client }).preview(withdraw({ order: { person: "payee_ben", period: 2919 } }));
+      expect(out).toEqual({ status: "accepted", correlationId: "preview", simulated: false });
+      expect(calls.map((c) => c.method)).toEqual(["simulateTransaction"]);
+      const data = Transaction.from(calls[0].args.transaction).getData();
+      expect(data.sender).toBe(agentKey.toSuiAddress());
+      expect(`${data.commands[0].MoveCall!.module}::${data.commands[0].MoveCall!.function}`).toBe("vault::pay_order");
+      expect(sign).not.toHaveBeenCalled();
+      expect(await sponsorSpentToday(BIZ())).toBe(0n);
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
+  it("returns the vault's refusal, mapped the same way as a payment", async () => {
+    const out = await payingAccount({ client: fakeClient({ simulated: abort(7) }).client }).preview(withdraw({ amount: 500_000_000n }));
+    expect(out).toEqual({ status: "refused", refusal: { code: "policy_transaction_limit_exceeded", layer: "policy", message: word(7) } });
+  });
+
+  it("works even when the allowance is used up (it costs nothing)", async () => {
+    await recordSponsorSpend(BIZ(), 300_000_000n);
+    expect((await payingAccount().preview(withdraw())).status).toBe("accepted");
+  });
+
+  it("refuses a request the vault can't take, plainly, without asking the network", async () => {
+    const { client, calls } = fakeClient();
+    const out = await payingAccount({ client }).preview(withdraw({ recipient: "0x" + "12".repeat(20) }));
     expect(out.status).toBe("refused");
-    if (out.status === "refused") expect(out.refusal.message).toBe("Paying from your Sui wallet comes in the next update.");
+    expect(calls).toEqual([]);
   });
 });
 
@@ -163,7 +560,7 @@ describe("SuiVaultAccount.outcome", () => {
   it("never waits: outcome() doesn't call checkOutcome's settle path", async () => {
     h.transactionStatus.mockResolvedValue({ state: "done" });
     await account().outcome(DIGEST);
-    expect(h.transactionStatus).toHaveBeenCalledWith(DIGEST);
+    expect(h.transactionStatus).toHaveBeenCalledWith(DIGEST, {});
   });
 
   it("propagates an unexpected read error (so the caller's own retry/backoff handles it), rather than swallowing it", async () => {

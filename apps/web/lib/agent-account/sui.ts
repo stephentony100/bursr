@@ -1,32 +1,122 @@
 import type { Policy } from "@near-intents-agent-api/sdk";
+import type { SuiGrpcClient } from "@mysten/sui/grpc";
+import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { Transaction } from "@mysten/sui/transactions";
+import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
+import { friendlyError } from "../errors";
 import type { PrismaClient } from "../generated/prisma/client";
 import { rescale, USD_DECIMALS } from "../money";
-import { readVault, sweepIntoVault, transactionStatus } from "../sui";
-import { suiUsdcToken } from "../sui-network";
-import { refusalForSuiVaultError } from "../sui-vault";
-import type { ActionRequest } from "./evaluate";
+import { addDays, localDay } from "../schedule";
+import { getBusiness } from "../store";
+import {
+  buildAgentSponsored,
+  executeSigned,
+  isRejection,
+  maxEpochOf,
+  readVault,
+  recordSponsorSpend,
+  simulateSponsored,
+  sponsorChargeOf,
+  SUI_FEE_BUDGET_USED_UP,
+  SuiFeeBudgetUsedUp,
+  SuiOutcomeUnknown,
+  SuiVaultRefusal,
+  sweepIntoVault,
+  transactionStatus,
+  type SuiFeeHold,
+  type SuiSponsored,
+} from "../sui";
+import { suiNetwork, suiUsdcToken } from "../sui-network";
+import { refusalForSuiVaultError, SUI_VAULT_ERRORS, suiPaymentKey, suiPersonKey, suiTzShifted } from "../sui-vault";
+import type { ActionRequest, Refusal } from "./evaluate";
 import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./types";
 
 // Live agent account on Sui (testnet): the business's Move vault
-// (contracts/bursr-sui-vault). M3 only wires up balances and status; the agent
-// does not yet sign payments here (M4). USDC sent straight to the vault's
-// address is pulled in on every agent run (shieldArrivals), the same as the
-// NEAR and Stellar editions.
+// (contracts/bursr-sui-vault). The agent is the sender of vault::pay (an
+// address on the owner's approved list) and vault::pay_order (a standing-order
+// person, for one week or month), and signs nothing else; Bursr's sponsor pays
+// the network fee, only through buildAgentSponsored, which allows nothing else
+// and charges the business's daily fee allowance. The vault enforces every
+// limit; this file turns its answers into plain words. USDC sent straight to
+// the vault's address is pulled in on every agent run (shieldArrivals), the
+// same as the NEAR and Stellar editions.
+//
+// Correlation ids: `<digest>@<maxEpoch>` for a payment that was sent (or may
+// have been), so outcome() can tell one that can never run any more from one
+// still on its way; `already-paid:<key hex>` when the vault had already paid
+// that key (an earlier try went through).
 
 export interface SuiVaultConfig {
   vaultId: string;
-  /** The agent's own Sui key (not used to sign anything yet in M3). */
+  /** The agent's own Sui key (`suiprivkey…`): it signs pay and pay_order, nothing else. */
   agentSecret: string;
   /** The policy the owner last signed (payee names, caps in USD) as Bursr stores it. */
   policy: Policy;
   policyRevision: number;
-  /** The business's database (a client limited to it): what Bursr's sponsor pays in fees for it counts toward its daily allowance. */
+  /** The business's database (a client limited to it): what Bursr's sponsor pays in fees for it counts toward its daily allowance. Paying needs it. */
   db?: PrismaClient;
+  /** Tests only: the network client and the sponsor key (lib/sui.ts reads both from .env otherwise). */
+  client?: SuiGrpcClient;
+  sponsor?: Ed25519Keypair;
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const ALREADY_PAID = "already-paid:";
+/** The vault's amounts are u64. */
+const U64_MAX = 2n ** 64n - 1n;
 
-const PAY_NOT_READY = "Paying from your Sui wallet comes in the next update.";
+const NO_RECORDS = "Can't pay without the business's records.";
+const NOT_USDC_ON_SUI = "Bursr on Sui pays in USDC on Sui only.";
+const ONLY_SENDS = "Your Bursr wallet on Sui only sends USDC; it doesn't exchange currencies.";
+const NOT_SUI_ADDRESS = "That isn't a Sui address, so nothing was sent.";
+const NO_PERIOD = "Bursr can't tell which week or month this pays for, so nothing was sent.";
+const TOO_FAR = "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait.";
+
+const refused = (code: Refusal["code"], layer: Refusal["layer"], message: string, retryAt?: Date): ActionOutcome => ({
+  status: "refused",
+  refusal: retryAt ? { code, layer, message, retryAt } : { code, layer, message },
+});
+const accepted = (correlationId: string): ActionOutcome => ({ status: "accepted", correlationId, simulated: false });
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+
+/**
+ * The vault's refusal as the engine reads it (lib/pay.ts problemFromRefusal):
+ * a low balance waits for money, the weekly limit waits for it to refill,
+ * paused waits for payments to be turned back on; everything else is final and
+ * goes to the owner, in the vault's own plain words.
+ */
+export function refusalForSuiVaultCode(code: number): Refusal {
+  const reason = refusalForSuiVaultError(code).reason;
+  switch (code) {
+    case SUI_VAULT_ERRORS.ELowBalance:
+      return { code: "insufficient_balance", layer: "balance", message: reason };
+    case SUI_VAULT_ERRORS.EOverWeeklyCap:
+      return { code: "spend_budget_exceeded", layer: "budget", message: reason };
+    case SUI_VAULT_ERRORS.EOverPaymentCap:
+    case SUI_VAULT_ERRORS.EOverOrder:
+      return { code: "policy_transaction_limit_exceeded", layer: "policy", message: reason };
+    case SUI_VAULT_ERRORS.EFrozen:
+      return { code: "wallet_frozen", layer: "policy", message: reason };
+    case SUI_VAULT_ERRORS.ENotPayee:
+    case SUI_VAULT_ERRORS.ENoOrder:
+      return { code: "policy_destination_denied", layer: "policy", message: reason };
+    case SUI_VAULT_ERRORS.EPeriodTooFar:
+      return { code: "policy_action_denied", layer: "policy", message: TOO_FAR };
+    default:
+      // EPeriodPaid (another payment covered that period), EPeriodPast (the owner pays it), and the rest.
+      return { code: "policy_action_denied", layer: "policy", message: reason };
+  }
+}
+
+/** A minute past the start of the business's next day, in its time zone: when its daily fee allowance is fresh. */
+export function startOfTomorrow(now: Date, timeZone: string): Date {
+  const [y, m, d] = addDays(localDay(now, timeZone), 1).split("-").map(Number);
+  const midnightUtc = Date.UTC(y, m - 1, d);
+  // The zone's offset (minutes) near that midnight, read again at the first guess in case daylight saving changes overnight.
+  const offsetAt = (at: number) => suiTzShifted(timeZone, new Date(at)) - 840;
+  const guess = midnightUtc - offsetAt(midnightUtc) * 60_000;
+  return new Date(midnightUtc - offsetAt(guess) * 60_000 + 60_000);
+}
 
 export class SuiVaultAccount implements AgentAccount {
   readonly backend = "sui" as const;
@@ -52,19 +142,140 @@ export class SuiVaultAccount implements AgentAccount {
     };
   }
 
-  // Deliberate M3 stub: Bursr can read the Sui wallet's balance and limits,
-  // but doesn't yet move money out of it. Don't hide this behind a generic
-  // error; the owner (and any caller) should see the plain reason.
-  private refused(): ActionOutcome {
-    return { status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: PAY_NOT_READY } };
+  /** Why a request can't be a vault payment, before anything is built; null when it can be. */
+  private unpayable(req: ActionRequest): ActionOutcome | null {
+    if (req.kind !== "withdraw") return refused("policy_action_denied", "policy", ONLY_SENDS);
+    if (req.chain !== "sui" || req.asset !== suiUsdcToken().assetId) return refused("policy_asset_denied", "policy", NOT_USDC_ON_SUI);
+    if (!isValidSuiAddress(req.recipient)) return refused("policy_destination_denied", "policy", NOT_SUI_ADDRESS);
+    if (req.amount <= 0n) return refused("policy_action_denied", "policy", refusalForSuiVaultError(SUI_VAULT_ERRORS.EBadAmount).reason);
+    if (req.amount > U64_MAX) return refused("policy_transaction_limit_exceeded", "policy", refusalForSuiVaultError(SUI_VAULT_ERRORS.EOverPaymentCap).reason);
+    if (req.order && (!req.order.person || !Number.isSafeInteger(req.order.period) || req.order.period < 0)) {
+      return refused("policy_action_denied", "policy", NO_PERIOD);
+    }
+    return null;
   }
 
-  execute(_req: ActionRequest, _idempotencyKey: string): Promise<ActionOutcome> {
-    return Promise.resolve(this.refused());
+  /**
+   * The vault call, in the contract's argument order (vault.move):
+   *   pay<USDC>(vault, clock, key, to, amount)
+   *   pay_order<USDC>(vault, clock, key, person, period, to, amount)
+   */
+  private transaction(req: Extract<ActionRequest, { kind: "withdraw" }>, key: Uint8Array): Transaction {
+    const { packageId, usdcType } = suiNetwork();
+    const tx = new Transaction();
+    const head = [tx.object(this.cfg.vaultId), tx.object.clock(), tx.pure.vector("u8", Array.from(key))];
+    const tail = [tx.pure.address(normalizeSuiAddress(req.recipient)), tx.pure.u64(req.amount)];
+    if (req.order) {
+      tx.moveCall({
+        target: `${packageId}::vault::pay_order`,
+        typeArguments: [usdcType],
+        arguments: [...head, tx.pure.vector("u8", Array.from(suiPersonKey(req.order.person))), tx.pure.u64(req.order.period), ...tail],
+      });
+    } else {
+      tx.moveCall({ target: `${packageId}::vault::pay`, typeArguments: [usdcType], arguments: [...head, ...tail] });
+    }
+    return tx;
   }
 
-  preview(_req: ActionRequest): Promise<ActionOutcome> {
-    return Promise.resolve(this.refused());
+  /** The vault's refusal: an already-used key means an earlier try paid it. */
+  private vaultRefused(e: SuiVaultRefusal, key: Uint8Array): ActionOutcome {
+    if (e.code === SUI_VAULT_ERRORS.EAlreadyPaid) return accepted(`${ALREADY_PAID}${hex(key)}`);
+    const r = refusalForSuiVaultCode(e.code);
+    return refused(r.code, r.layer, r.message);
+  }
+
+  /** Nothing was sent: the network, the sponsor or the key couldn't take it just now. Retried with backoff. */
+  private notSent(e: unknown): ActionOutcome {
+    return refused("network_error", "request", friendlyError(e, "Bursr couldn't reach the Sui network just now. Nothing was sent."));
+  }
+
+  /** Bursr's daily fee allowance is used up: nothing was sent; try again when the business's next day starts. */
+  private async feeUsedUp(db: PrismaClient): Promise<ActionOutcome> {
+    let retryAt: Date;
+    try {
+      const business = await getBusiness(db);
+      retryAt = startOfTomorrow(new Date(), business?.rules.timeZone ?? "UTC");
+    } catch {
+      retryAt = new Date(Date.now() + 60 * 60 * 1000);
+    }
+    return refused("network_fee_allowance_used_up", "request", SUI_FEE_BUDGET_USED_UP, retryAt);
+  }
+
+  /** What sending cost the sponsor, counted against the business's allowance. Never throws: a lost count must not turn a payment into "not paid". */
+  private async countFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold): Promise<void> {
+    try {
+      await recordSponsorSpend(db, mist, { hold });
+    } catch (e) {
+      console.error("Bursr couldn't count a network fee it paid:", e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async execute(req: ActionRequest, idempotencyKey: string): Promise<ActionOutcome> {
+    const bad = this.unpayable(req);
+    if (bad) return bad;
+    if (req.kind !== "withdraw") return refused("policy_action_denied", "policy", ONLY_SENDS);
+    const db = this.cfg.db;
+    // Never sponsor outside the business's fee allowance.
+    if (!db) return refused("policy_action_denied", "policy", NO_RECORDS);
+    const key = suiPaymentKey(idempotencyKey);
+
+    let agent: Ed25519Keypair;
+    let built: SuiSponsored & { hold: SuiFeeHold };
+    try {
+      agent = Ed25519Keypair.fromSecretKey(this.cfg.agentSecret);
+      built = await buildAgentSponsored(this.transaction(req, key), agent.toSuiAddress(), db, { client: this.cfg.client, sponsor: this.cfg.sponsor });
+    } catch (e) {
+      // Nothing was signed or held.
+      if (e instanceof SuiVaultRefusal) return this.vaultRefused(e, key);
+      if (e instanceof SuiFeeBudgetUsedUp) return this.feeUsedUp(db);
+      return this.notSent(e);
+    }
+
+    let maxEpoch: string | null = null;
+    try {
+      maxEpoch = maxEpochOf(built.bytes);
+    } catch {
+      // No readable expiry: outcome() keeps waiting rather than call it failed.
+    }
+    const ref = (digest: string) => (maxEpoch ? `${digest}@${maxEpoch}` : digest);
+
+    let sending = false;
+    let result: unknown = undefined;
+    try {
+      const { signature } = await agent.signTransaction(built.bytes);
+      sending = true;
+      const executed = await executeSigned(built.bytes, [signature, built.sponsorSignature], { client: this.cfg.client });
+      result = executed;
+      return accepted(ref(executed.digest));
+    } catch (e) {
+      result = e;
+      if (!sending) return this.notSent(e);
+      if (e instanceof SuiVaultRefusal) return this.vaultRefused(e, key);
+      if (e instanceof SuiOutcomeUnknown) return accepted(ref(e.digest));
+      // Certainly not paid: turned away unrun, or it ran and failed (the network then reports the fee it burned).
+      if (isRejection((e as { cause?: unknown } | null)?.cause) || (e instanceof Error && Object.hasOwn(e, "gasUsed"))) return this.notSent(e);
+      // Anything else after sending may have gone through: never "not paid"; outcome() finds out.
+      return accepted(ref(built.digest));
+    } finally {
+      if (sending) await this.countFee(db, sponsorChargeOf(result, built.bytes), built.hold);
+      else built.hold.release();
+    }
+  }
+
+  /** What the vault would say to this payment, by simulation: nothing signed, sent or charged. */
+  async preview(req: ActionRequest): Promise<ActionOutcome> {
+    const bad = this.unpayable(req);
+    if (bad) return bad;
+    if (req.kind !== "withdraw") return refused("policy_action_denied", "policy", ONLY_SENDS);
+    const key = suiPaymentKey(`preview:${Date.now()}`);
+    const agent = Ed25519Keypair.fromSecretKey(this.cfg.agentSecret);
+    try {
+      await simulateSponsored(this.transaction(req, key), agent.toSuiAddress(), { client: this.cfg.client, sponsor: this.cfg.sponsor });
+    } catch (e) {
+      if (e instanceof SuiVaultRefusal) return this.vaultRefused(e, key);
+      throw e;
+    }
+    return accepted("preview");
   }
 
   /**
@@ -74,11 +285,18 @@ export class SuiVaultAccount implements AgentAccount {
    * is for the owner's submit path right after executing, not for polling).
    */
   async outcome(correlationId: string): Promise<Outcome> {
-    const s = await transactionStatus(correlationId);
+    // The vault had already paid this key: an earlier attempt went through.
+    if (correlationId.startsWith(ALREADY_PAID)) return { state: "done" };
+    // `<digest>@<maxEpoch>`: past its last epoch and unknown to the network, it can never run (failed, nothing sent).
+    const [digest, maxEpoch] = correlationId.split("@");
+    const options: { client?: SuiGrpcClient; maxEpoch?: string } = {};
+    if (maxEpoch) options.maxEpoch = maxEpoch;
+    if (this.cfg.client) options.client = this.cfg.client;
+    const s = await transactionStatus(digest, options);
     if (s.state === "pending") return { state: "pending", reason: "NOT_FOUND" };
-    if (s.state === "done") return { state: "done", txHash: correlationId };
-    const refusal = s.abortCode !== undefined ? refusalForSuiVaultError(s.abortCode) : null;
-    return { state: "failed", txHash: correlationId, reason: refusal?.reason ?? "The payment failed on Sui, so nothing was sent." };
+    if (s.state === "done") return { state: "done", txHash: digest };
+    const reason = s.abortCode !== undefined ? refusalForSuiVaultCode(s.abortCode).message : "The payment failed on Sui, so nothing was sent.";
+    return { state: "failed", txHash: digest, reason };
   }
 
   /**

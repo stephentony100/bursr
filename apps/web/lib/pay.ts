@@ -50,7 +50,7 @@ type Problem =
   | { kind: "budget"; message: string; until: Date | null } // weekly limit used up: retry when it refills
   | { kind: "paused"; message: string } // owner paused payments: retry when they're back on
   | { kind: "payee"; message: string } // their NEAR account can't hold the token yet: check again daily
-  | { kind: "transient"; message: string; definite: boolean; soon?: boolean } // network or service trouble: retry with backoff
+  | { kind: "transient"; message: string; definite: boolean; soon?: boolean; until?: Date } // network or service trouble: retry with backoff (or at `until`)
   | { kind: "final"; message: string }; // needs the owner (removed payee, changed details, rule refusal)
 
 const QUOTE_FAILED = "I couldn't get a price for this payment from the exchange service, so nothing was sent. I'll try again shortly.";
@@ -60,6 +60,9 @@ export const MAX_ATTEMPTS = BACKOFF_MIN.length + 1;
 
 function problemFromRefusal(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date | null): Problem {
   const text = refusedText(o)!;
+  // The account says when it can go through (Sui's daily fee allowance): wait until then. Nothing was sent, and it
+  // isn't counted as a try, so the same keys are replayed and it never gives up for this.
+  if (o.refusal.retryAt) return { kind: "transient", message: o.refusal.message, definite: false, until: o.refusal.retryAt };
   switch (o.refusal.code) {
     case "insufficient_balance":
       return { kind: "funds", message: "Not enough money in your Bursr wallet for this payment yet. I'll pay it as soon as you add money." };
@@ -94,12 +97,14 @@ export async function payItem(
   const stop = async (p: Problem) => {
     const definite = p.kind !== "transient" || p.definite;
     const nextAttempts = definite ? attempts + 1 : attempts;
-    const giveUp = p.kind === "final" || (p.kind === "transient" && nextAttempts >= MAX_ATTEMPTS);
+    const giveUp = p.kind === "final" || (p.kind === "transient" && !p.until && nextAttempts >= MAX_ATTEMPTS);
     const retryAt =
       p.kind === "budget"
         ? (p.until ?? new Date(now.getTime() + 60 * MINUTE))
         : p.kind === "payee"
           ? new Date(now.getTime() + 24 * 60 * MINUTE)
+          : p.kind === "transient" && p.until
+            ? p.until
           : p.kind === "transient" && p.soon && nextAttempts === 1
             ? new Date(now.getTime() + 30_000) // first missed price: try again on the agent's next tick
             : p.kind === "transient"
