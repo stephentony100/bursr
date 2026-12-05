@@ -149,10 +149,12 @@ Gas is paid from one coin or from the address balance, not both, so publishing n
 
 `testnet.json` holds the published package's public ids:
 
-- Package: `0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628`
+- Package: `0x5b382057eb04f2e0aa0ecd8b62aa29d31b2cbdf1c0f0af08170a0713f4598b96`
 - Original package (`originalPackageId`, which vault types keep across upgrades): the same id until the package is upgraded
-- UpgradeCap: `0x401e99acaa2d63cc69eb44b065c3c4291101827a52c6688281b811ea5e9eecbb`
-- Explorer: https://suiscan.xyz/testnet/object/0x8b611f99ae93f7dc0c65d818aaa6a621b010f5857ad8fd05b8faa3503266a628
+- UpgradeCap: `0x02f805fd4845850fb446de114814c11f9c948c92a4474d76f92da87102c683c9`
+- Explorer: https://suiscan.xyz/testnet/object/0x5b382057eb04f2e0aa0ecd8b62aa29d31b2cbdf1c0f0af08170a0713f4598b96
+
+Published with the Milestone 3 additions (one-approval setup, `owner_pay_order`, richer events and views); live check 38/38 (5 view checks skipped — CLI output unreadable).
 
 `Published.toml` is the Sui CLI's own record of the same publish.
 

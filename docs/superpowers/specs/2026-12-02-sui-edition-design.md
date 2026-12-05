@@ -103,7 +103,7 @@ The chain-specific modules are replaced: the Stellar vault, the Stellar passkey 
 - **Backup owner:** the owner may add their own Sui wallet, so a lost device does not lock the money.
 - **Passkey details:** rp_id stays `bursr.xyz`, and one passkey wallet per owner. Each new passkey would be a new address.
 - **Agent:** its own Sui key on the Bursr server. It can only do what the vault allows.
-- **Gas:** Bursr sponsors the gas for owner transactions, so owners never need SUI. This uses Sui sponsored transactions, to be confirmed in the Sui docs before the build. Bursr also funds the agent key's gas.
+- **Gas:** Bursr sponsors the gas for owner transactions, so owners never need SUI. This uses Sui sponsored transactions (**confirmed on testnet, 5 Dec 2026**: `npm run sui:app:e2e`, 11/11, sponsor spent 0.016 SUI across `vault_create`, `rules_update`, `agent_freeze`/`agent_unfreeze` and `withdraw` — https://suiscan.xyz/testnet/object/0x9bdca8b89df118e2b37dc03f8728395ea9e9d2f886f07d9206d4043475be9fbe). Bursr also funds the agent key's gas.
 
 **The vault** (a new Move package, `contracts/bursr-sui-vault`) is one shared `Vault<USDC>` per business. It holds:
 - a `Balance<USDC>`
@@ -153,7 +153,7 @@ Every payment emits an event with the payee or standing-order id, the key and th
 | Stablecoins on another chain | 1Click quote with Sui USDC (`nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near`) as the origin, `depositMode: SIMPLE` (an address, no memo); the vault pays the deposit address; the agent polls status to "received" and keeps a receipt |
 | Naira to a Nigerian bank | Linq cash-out from USDC on Sui; the vault pays Linq's one-time address; orders queue one at a time (about one per minute, $1–$500 each) |
 
-- **Refunds:** 1Click and Linq refund to the vault object. A Sui object can receive coins sent to it; the agent pulls them into the balance. The exact mechanism (`transfer::public_receive`) is to be confirmed in the Sui docs.
+- **Refunds:** 1Click and Linq refund to the vault object. A Sui object can receive coins sent to it; the agent pulls them into the balance with `receive_refund` (**confirmed on testnet, 5 Dec 2026**: `npm run sui:app:e2e` step 8 sent 0.01 USDC to the vault's address and `shieldArrivals()` pulled it into the balance — same explorer link as above). The exact mechanism is `transfer::public_receive`, as in the Sui vault's `receive_refund` function.
 
 **Naira pay is fixed in naira** (the owner's choice, option A):
 - The owner enters, for example, ₦80,000 every Friday, and the agent buys exactly that each payday.
@@ -210,7 +210,7 @@ Each step ends with something the owner can try:
 ## To confirm during the build
 
 - **Linq:** does `/b2b/offramp` accept USDC on Sui, and with which coin type? Can `/b2b/onramp` deliver to a Sui address (and to a vault object)? The owner expects yes, same as Stellar; we confirm by testing.
-- **Sui:** sponsored transactions for passkey owners, and receiving coins sent to a shared object.
+- **Sui:** sponsored transactions for passkey owners, and receiving coins sent to a shared object. **Confirmed on testnet, 5 Dec 2026** — see §3 (gas) and §4 (refunds) above.
 - **Sui passkeys:** whether rp_id `bursr.xyz` works across subdomains (standard WebAuthn rules; not stated in the Sui docs).
 
 ## Sources

@@ -51,6 +51,7 @@ npm run vault:deploy:testnet
 npm run vault:sui:build     # Sui vault (Move)
 npm run vault:sui:test
 npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
+npm run sui:app:e2e         # Sui edition: the app's owner flows live on testnet, Bursr paying the fees
 npm run bot                 # Telegram bot (P1)
 ```
 

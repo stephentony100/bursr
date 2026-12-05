@@ -64,9 +64,32 @@ npm run stellar:fee-e2e                             # testnet: Bursr's fee accou
 
 ```
 npm run vault:sui:build     # Sui vault (Move)
-npm run vault:sui:test      # "Test result: OK. Total tests: 64; passed: 64; failed: 0"
+npm run vault:sui:test      # "Test result: OK. Total tests: 93; passed: 93; failed: 0"
 npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
 ```
+
+## Sui edition (testnet)
+
+The Sui edition is a separate build of the app (`BURSR_CHAIN=sui`): instead of a NEAR wallet or a Stellar passkey, each business's Bursr wallet is a Move vault (`contracts/bursr-sui-vault`) on the Sui test network, holding Circle's testnet USDC. Milestone 3 covers signing up, creating the wallet, confirming rule changes and adding money, all with Bursr paying every network fee from one sponsor account; the agent paying bills from the Sui vault is Milestone 4.
+
+Settings (`.env`):
+- `BURSAR_MODE=live` and `BURSR_CHAIN=sui`
+- `SUI_NETWORK=testnet` (the only network this milestone supports)
+- `SUI_SPONSOR_SECRET`: a `suiprivkey...` string for Bursr's sponsor account. It pays every network fee, the owner's and the agent's, so owners never need SUI; secret, `.env` only.
+- `SUI_VAULT_PACKAGE_ID` and `SUI_VAULT_ORIGINAL_PACKAGE_ID` (optional, public): leave empty to use the package already published to testnet (`contracts/bursr-sui-vault/testnet.json`).
+
+Steps on testnet (test money only; this is practice Sui, not the mainnet NEAR or Stellar editions above):
+1. Open the app with `BURSR_CHAIN=sui` set → **Create your Bursr wallet with a passkey** → confirm with Face ID, fingerprint or PIN twice (once to make the passkey, once to sign in with it) → your passkey becomes your Sui address. "Sign in with your passkey" returns on a later visit. "Use a Sui wallet instead" lists any Sui wallet installed in the browser, plus Slush on the web.
+2. Name your business, set limits and add the people you pay → **Spending rules** → **Create my Bursr wallet** → confirm once with your passkey → one sponsored transaction creates your vault on Sui testnet with those rules, in your name, with Bursr's sponsor paying the gas; the page shows "Your Bursr wallet is being set up…" until the network confirms, then your wallet's address.
+3. Changing a rule later (a limit, the payee list, pausing) → **Confirm with my passkey** on the same change card → Bursr prepares the exact change, you read the plain summary and approve once; Bursr's sponsor pays the fee again.
+4. **Add money**: either "From my Sui wallet" (any Sui wallet in the browser, one tap, pays its own small network fee; capped so a deposit can't take the vault above its balance ceiling), or send testnet USDC to your Bursr wallet's address shown on the same page (no cap; the agent pulls it into the balance within about a minute). No test USDC yet? The same page links to Circle's testnet faucet (faucet.circle.com).
+5. **Take money out**: only to your own passkey wallet, approved with your passkey; Bursr pays the fee.
+
+Check the app's own owner flows against the live testnet contract, with no browser:
+```
+npm run sui:app:e2e
+```
+It needs `SUI_SPONSOR_SECRET` for a sponsor holding at least 0.6 testnet SUI (get some from the Sui faucet), and runs after `npm run vault:sui:e2e -- --publish`. It checks, through the real app code: creating a vault, raising a limit (refusing a stranger's signature first), freezing and unfreezing, adding money by sending USDC to the vault's address, and withdrawing — ending "ok" on every step with suiscan.xyz links. Tested 5 Dec 2026: 11/11, sponsor spent 0.016 SUI. The passkey sign-up/sign-in screens and the add-money wallet tap are not yet checked in a real browser; `npm run sui:app:e2e` stands in for the passkey with a throwaway key.
 
 On Stellar mainnet with `LINQ_MODE=live`, "Cash out to my bank" goes through Linq for real: Bursr checks the account name with Linq, Linq locks the rate, the vault pays Linq's one-time address once, and Linq pays the bank in naira. "Add money from naira" also goes through Linq on mainnet: the owner verifies their details once (name, email, phone, NIN; the NIN goes to Linq and is not stored), then gets a bank account to transfer naira into. The USDC lands in the Bursr wallet when Linq confirms the transfer. People with no wallet are paid in naira to their bank the same way, with the owner's one approval per payday.
 
