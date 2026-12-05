@@ -354,7 +354,8 @@ type BuiltData = ReturnType<Transaction["getData"]>;
  */
 function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: string[]) {
   const refuse = (why: string): never => {
-    throw new Error(`Bursr won't pay the fee for this transaction: ${why}`);
+    // Plain words reach the owner; why goes in `cause`, for the logs.
+    throw new Error("Bursr can't approve this change.", { cause: new Error(`Bursr won't pay the fee for this transaction: ${why}`) });
   };
   if (!data.sender || !sameAddress(data.sender, sender)) refuse("it has the wrong sender.");
   if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
@@ -433,7 +434,7 @@ export async function buildSponsored(tx: Transaction, sender: string, options: S
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
   const sponsor = options.sponsor ?? sponsorKeypair();
   if (sameAddress(sender, sponsor.toSuiAddress())) {
-    throw new Error("Bursr's sponsor account can't be the sender of an owner's transaction.");
+    throw new Error("Bursr can't approve this change.", { cause: new Error("Bursr's sponsor account can't be the sender of an owner's transaction.") });
   }
   return buildAndSponsor(tx, sender, { ...options, sponsor });
 }
@@ -520,8 +521,8 @@ function outcome(result: AnyResult): SuiExecuted {
       const refusal = refusalForSuiVaultError(abort.code);
       throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
     }
-    throw new Error(`The network refused the transaction (${failed.digest}).`, {
-      cause: new Error(error?.message ?? "unknown error"),
+    throw new Error("The network turned this down.", {
+      cause: new Error(`${failed.digest}: ${error?.message ?? "unknown error"}`),
     });
   }
   const tx = result.Transaction;
@@ -541,7 +542,7 @@ export async function executeSigned(
   signatures: string[],
   { client = suiClient() }: ClientOption = {},
 ): Promise<SuiExecuted> {
-  if (signatures.length === 0) throw new Error("A Sui transaction needs at least one signature.");
+  if (signatures.length === 0) throw new Error("Bursr can't send this without your approval.");
   let result;
   try {
     result = await client.executeTransaction({
@@ -551,7 +552,7 @@ export async function executeSigned(
       signal: AbortSignal.timeout(EXECUTE_TIMEOUT_MS),
     });
   } catch (err) {
-    if (isRejection(err)) throw new Error("The network refused the transaction. Nothing was paid.", { cause: err });
+    if (isRejection(err)) throw new Error("The network turned this down. Nothing changed.", { cause: err });
     // The digest is the hash of the signed bytes (what Transaction.from(bytes).getDigest() gives), without re-parsing them.
     throw new SuiOutcomeUnknown(TransactionDataBuilder.getDigestFromBytes(bytes), { cause: err });
   }

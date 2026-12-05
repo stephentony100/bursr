@@ -1,3 +1,5 @@
+import { friendlyError } from "@/lib/errors";
+import { SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
 import type { SuiOwnerKind, SuiOwnerResult } from "./wallet";
 
 // Sui edition: what the owner sees after approving with their passkey
@@ -41,3 +43,37 @@ export const SUI_APPROVE_TITLES: Record<SuiOwnerKind, string> = {
 /** How often, and for how long, an unconfirmed approval is checked again (Bursr remembers it for 10 minutes). */
 export const SUI_CHECK_EVERY_MS = 10_000;
 export const SUI_CHECK_TRIES = 30;
+
+// --- when it throws -------------------------------------------------------------
+
+const PROMPT_CLOSED = /NotAllowedError|timed out or was not allowed|closed the passkey prompt|cancel(l)?ed/i;
+
+const messageOf = (e: unknown) => (e instanceof Error ? `${e.name} ${e.message}` : String(e));
+
+/**
+ * What the screen does with an approval that threw. A closed or cancelled
+ * passkey prompt keeps the card (the same approval can still be signed); any
+ * other error closes it, because that approval can't work again. "It went
+ * through, but we couldn't record it" is information, not an error.
+ */
+export function suiErrorView(e: unknown): { tone: "error" | "info"; message: string; keepCard: boolean } {
+  const message = friendlyError(e);
+  if (message === SUI_UNRECORDED) return { tone: "info", message, keepCard: false };
+  return { tone: "error", message, keepCard: PROMPT_CLOSED.test(messageOf(e)) };
+}
+
+/**
+ * A saved change confirmed in the same tap (components/forms.tsx
+ * confirmIfNeeded) that didn't finish, in the Sui edition. Returns the words
+ * for the cases the usual "saved, but not confirmed yet: confirm it from the
+ * bar" would get wrong, or null for the usual words.
+ */
+export function suiSavedWords(e: unknown): { ok: boolean; message: string } | null {
+  const message = e instanceof Error ? e.message : String(e);
+  if (message === SUI_SETUP_STILL_PENDING) return { ok: true, message: "Your Bursr wallet is still being set up. Your change is saved and will be confirmed after." };
+  if (message === SUI_UNCONFIRMED) {
+    return { ok: true, message: "Saved and sent. We couldn't confirm it yet. Don't approve it again: refresh this page in a few minutes to see it." };
+  }
+  if (message === SUI_UNRECORDED) return { ok: true, message };
+  return null;
+}

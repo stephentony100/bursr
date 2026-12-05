@@ -5,6 +5,7 @@ import type { NearConnector } from "@hot-labs/near-connect";
 import type { DAppKit, UiWallet } from "@mysten/dapp-kit-core";
 import { friendlyError } from "@/lib/errors";
 import { SUI_EDITION } from "@/lib/edition";
+import { SUI_UNCONFIRMED } from "@/lib/sui-words";
 
 // One wallet connection for the whole app (HOT and other NEAR wallets via
 // @hot-labs/near-connect). The owner's key never leaves the wallet.
@@ -381,7 +382,6 @@ export async function suiOwnerAction(kind: SuiOwnerKind, amount?: bigint): Promi
   return signAndSubmitSui(await prepareSui(kind, amount));
 }
 
-const SUI_UNCONFIRMED = "We couldn't confirm this yet. It may still go through: check again in a minute.";
 
 /** The owner's wallet signs the prepared change and Bursr submits it. Throws a plain-words error if it isn't applied. */
 export async function signAndSubmitIntent(prepared: PreparedIntent): Promise<void> {

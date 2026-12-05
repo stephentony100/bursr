@@ -4,7 +4,9 @@ import { CheckCircle, ShieldCheck } from "@phosphor-icons/react";
 import { useRouter } from "next/navigation";
 import { useActionState } from "react";
 import type { FormResult, RuleTestResult } from "@/app/actions";
+import { SUI_EDITION } from "@/lib/edition";
 import { friendlyError } from "@/lib/errors";
+import { suiSavedWords } from "./sui-outcome";
 
 type Action = (prev: FormResult, f: FormData) => Promise<FormResult>;
 
@@ -24,6 +26,9 @@ export async function confirmIfNeeded(saved: FormResult, router: { refresh: () =
     return { ok: true, message: "Saved and confirmed. It's in force now." };
   } catch (e) {
     router.refresh();
+    // Sui edition: a wallet still being set up, an approval sent but not confirmed, or one not recorded each get their own words.
+    const sui = SUI_EDITION ? suiSavedWords(e) : null;
+    if (sui) return sui;
     return { ok: false, message: `Saved, but not confirmed yet: ${friendlyError(e)} You can confirm it from the bar at the top of the page.` };
   }
 }

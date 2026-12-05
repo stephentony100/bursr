@@ -10,7 +10,7 @@ import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { checkSuiSetup, prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
-import { SUI_SETUP_FAILED, suiPanelState } from "./sui-screens";
+import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
 import { onboardingState } from "./onboarding";
 import { policyNeedsSigning } from "./owner-actions";
 import { pendingChanges } from "./pending-changes";
@@ -745,6 +745,29 @@ describe("the screens' check on a setup being set up", () => {
     }
   });
 
+  it("logs a failed check (never a key), and after 20 minutes says it's taking longer, still checking", async () => {
+    const p = await sentButUnconfirmed();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      // The check itself fails (here: the network's answer has no wallet in it, so settling throws).
+      h.checkOutcome.mockResolvedValueOnce({ digest: digestOf(p), created: [], events: [] });
+      await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "setting_up", note: null, vaultId: null });
+      expect(log).toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/suiprivkey/);
+
+      h.checkOutcome.mockReset();
+      h.checkOutcome.mockRejectedValue(new SuiOutcomeUnknown(digestOf(p)));
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 19 * 60 * 1000);
+      await expect(suiPanelState(t.db, owner)).resolves.toMatchObject({ view: "setting_up", note: null });
+      vi.setSystemTime(Date.now() + 2 * 60 * 1000);
+      await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "setting_up", note: SUI_SETUP_SLOW, vaultId: null });
+      expect(h.checkOutcome).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("once the network confirms: ready, with the wallet's address", async () => {
     const p = await sentButUnconfirmed();
     h.checkOutcome.mockResolvedValueOnce(created(digestOf(p)));
@@ -756,6 +779,16 @@ describe("the screens' check on a setup being set up", () => {
     await sentButUnconfirmed();
     h.checkOutcome.mockRejectedValueOnce(new Error("The network refused the transaction (x)."));
     await expect(suiPanelState(t.db, owner)).resolves.toEqual({ view: "create", note: SUI_SETUP_FAILED, vaultId: null });
+  });
+
+  it("a second submit after the screens' check found the setup didn't go through says so, never 'done'", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    const sig = await sign(p);
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig });
+    h.checkOutcome.mockRejectedValueOnce(new Error("The network turned this down."));
+    await expect(checkSuiSetup(t.db, owner)).resolves.toBe("failed");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).rejects.toThrow(/didn't go through, so nothing changed/);
   });
 
   it("only the business's owner can ask", async () => {

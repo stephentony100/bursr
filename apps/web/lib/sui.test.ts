@@ -170,9 +170,11 @@ async function refusedWithoutSigning(tx: Transaction, opts: Parameters<typeof fa
   const { client } = fakeClient(opts);
   const err = await buildSponsored(tx, OWNER, { client, sponsor }).catch((e) => e);
   expect(err).toBeInstanceOf(Error);
-  expect(err.message).toMatch(/^Bursr won't pay the fee for this transaction: /);
+  // Plain words for the owner; why, for the logs, in `cause`.
+  expect(err.message).toBe("Bursr can't approve this change.");
+  expect(err.cause).toBeInstanceOf(Error);
   expect(sign).not.toHaveBeenCalled();
-  return err as Error;
+  return err.cause as Error;
 }
 
 describe("buildSponsored", () => {
@@ -264,10 +266,14 @@ describe("buildSponsored", () => {
   it("refuses to sponsor a transaction whose sender is the sponsor itself", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient();
-    await expect(buildSponsored(ownerTx(), sponsor.toSuiAddress(), { client, sponsor })).rejects.toThrow(/sponsor/i);
+    const err = await buildSponsored(ownerTx(), sponsor.toSuiAddress(), { client, sponsor }).catch((e) => e);
+    // Plain words for the owner; why, for the logs, in `cause`.
+    expect(err.message).toBe("Bursr can't approve this change.");
+    expect(String(err.cause?.message)).toMatch(/sponsor/i);
     // Same address written differently (no 0x, upper case) is still refused.
     const shouty = sponsor.toSuiAddress().slice(2).toUpperCase();
-    await expect(buildSponsored(ownerTx(), shouty, { client, sponsor })).rejects.toThrow(/sponsor/i);
+    const again = await buildSponsored(ownerTx(), shouty, { client, sponsor }).catch((e) => e);
+    expect(String(again.cause?.message)).toMatch(/sponsor/i);
   });
 
   it("refuses a sender that isn't a Sui address", async () => {
@@ -411,7 +417,7 @@ describe("executeSigned", () => {
     const { client } = fakeClient({ executed: abortIn("0x" + "ba".repeat(32)) });
     const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
     expect(err).not.toBeInstanceOf(SuiVaultRefusal);
-    expect(err.message).toMatch(/network refused the transaction/i);
+    expect(err.message).toBe("The network turned this down.");
   });
 
   it("gives a plain error for a failure that isn't the vault's, keeping the network's words in `cause`", async () => {
@@ -422,8 +428,10 @@ describe("executeSigned", () => {
     const { client } = fakeClient({ executed: failed });
     const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
     expect(err).not.toBeInstanceOf(SuiVaultRefusal);
-    expect(err.message).toMatch(/^The network refused the transaction/);
+    // No digest and no network words on screen; they stay in `cause`.
+    expect(err.message).toBe("The network turned this down.");
     expect(String(err.cause?.message ?? err.cause)).toMatch(/InsufficientGas/);
+    expect(String(err.cause?.message ?? err.cause)).toMatch(/DIGEST3/);
   });
 
   it("says nothing was paid only when the network rejects the transaction as invalid", async () => {
@@ -431,7 +439,7 @@ describe("executeSigned", () => {
     const { client } = fakeClient({ executeThrows: rejected });
     const err = await executeSigned(new Uint8Array([1]), ["A", "B"], { client }).catch((e) => e);
     expect(err).not.toBeInstanceOf(SuiOutcomeUnknown);
-    expect(err.message).toBe("The network refused the transaction. Nothing was paid.");
+    expect(err.message).toBe("The network turned this down. Nothing changed.");
     expect(err.cause).toBe(rejected);
   });
 

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { SUI_APPROVE_TITLES, SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_DONE, SUI_WAITING, suiOutcome } from "./sui-outcome";
+import { SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
+import { SUI_APPROVE_TITLES, SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_DONE, SUI_WAITING, suiErrorView, suiOutcome, suiSavedWords } from "./sui-outcome";
 
 // Sui edition: what the owner sees after approving with their passkey.
 
@@ -43,5 +44,72 @@ describe("Sui edition screens use plain words", () => {
         .replace(/\{\/\*[\s\S]*?\*\/\}/g, "");
       expect(code, f).not.toMatch(/\b(gas|PTB|objects?|transactions?)\b/i);
     }
+  });
+});
+
+describe("Sui messages that can reach the screen use plain words", () => {
+  // Sentences in Bursr's Sui modules (errors, summaries, audit words). Detail kept for the logs in `cause` is skipped.
+  const sentences = (file: string) =>
+    [
+      ...readFileSync(path.join(__dirname, "..", "lib", file), "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "")
+        .replace(/cause: new Error\([^)]*\)/g, "")
+        .matchAll(/"([A-Z][^"\n]* [^"\n]*)"|`([A-Z][^`]* [^`]*)`/g),
+    ].map((m) => m[1] ?? m[2]);
+
+  for (const file of ["sui.ts", "sui-owner.ts"]) {
+    it(`${file}: no 'gas', 'PTB', 'object' or 'transaction'`, () => {
+      const found = sentences(file);
+      expect(found.length).toBeGreaterThan(5);
+      expect(found.filter((t) => /\b(gas|PTB|objects?|transactions?)\b/i.test(t))).toEqual([]);
+    });
+  }
+
+  it("the network's answers in plain words", () => {
+    const text = sentences("sui.ts");
+    expect(text).toContain("The network turned this down. Nothing changed.");
+    expect(text).toContain("The network turned this down.");
+    expect(text).toContain("Bursr can't approve this change.");
+  });
+});
+
+describe("when an approval on Sui throws", () => {
+  it("a closed or cancelled passkey prompt keeps the card, so the owner can try again", () => {
+    for (const e of [
+      new Error("You closed the passkey prompt before confirming, so nothing changed. Try again when you're ready."),
+      Object.assign(new Error("The operation either timed out or was not allowed."), { name: "NotAllowedError" }),
+    ]) {
+      expect(suiErrorView(e)).toMatchObject({ tone: "error", keepCard: true });
+    }
+  });
+
+  it("anything else closes the card: that approval can't work again", () => {
+    expect(suiErrorView(new Error("That would go over your weekly limit."))).toEqual({ tone: "error", message: "That would go over your weekly limit.", keepCard: false });
+    expect(suiErrorView(new Error("This confirmation ran out of time. Please press the button again."))).toMatchObject({ keepCard: false });
+  });
+
+  it("'it went through, but we couldn't record it' is information, not an error", () => {
+    expect(suiErrorView(new Error(SUI_UNRECORDED))).toEqual({ tone: "info", message: SUI_UNRECORDED, keepCard: false });
+  });
+});
+
+describe("a saved change whose passkey confirmation didn't finish (Sui)", () => {
+  it("while the wallet is being set up: saved, and confirmed after", () => {
+    expect(suiSavedWords(new Error(SUI_SETUP_STILL_PENDING))).toEqual({ ok: true, message: "Your Bursr wallet is still being set up. Your change is saved and will be confirmed after." });
+  });
+
+  it("sent but not confirmed: never invites a second approval", () => {
+    const w = suiSavedWords(new Error(SUI_UNCONFIRMED));
+    expect(w?.message).not.toMatch(/from the bar|try again/i);
+    expect(w?.message).toMatch(/Don't approve it again/);
+  });
+
+  it("went through but not recorded: says so, as information", () => {
+    expect(suiSavedWords(new Error(SUI_UNRECORDED))).toEqual({ ok: true, message: SUI_UNRECORDED });
+  });
+
+  it("anything else: the usual 'saved, but not confirmed yet'", () => {
+    expect(suiSavedWords(new Error("You closed the passkey prompt before confirming, so nothing changed."))).toBeNull();
   });
 });

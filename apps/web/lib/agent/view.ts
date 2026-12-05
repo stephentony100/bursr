@@ -5,6 +5,7 @@ import type { PrismaClient } from "../generated/prisma/client";
 import { listInvoices } from "../invoices";
 import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
+import { isSuiBackend } from "../sui-state";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
 // and what it will pay next. Read-only.
@@ -94,7 +95,8 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
     reason: "Sent how they want to be paid. Check it with them, then approve on People.",
   }));
   // Live: payments to people the owner's wallet hasn't confirmed yet wait for that confirmation (which also approves them).
-  const live = isLiveBackend((await getAccountRecord(db))?.backend);
+  const record = await getAccountRecord(db);
+  const live = isLiveBackend(record?.backend);
   const unconfirmed = live ? new Set((await db.payee.findMany({ where: { trustedAt: null, removedAt: null }, select: { id: true } })).map((p) => p.id)) : new Set<string>();
   const forWallet = live
     ? await db.planItem.findMany({
@@ -102,7 +104,8 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
         orderBy: { id: "asc" },
       })
     : [];
-  const walletWords = (name: string) => `Waiting for your wallet to confirm ${name}. Use "Confirm with my wallet" at the top of the page, and the agent pays straight after.`;
+  const sui = isSuiBackend(record?.backend);
+  const walletWords = (name: string) => waitingForConfirmWords(name, sui);
   const nairaWords = "Paid in naira to their bank. Pay them on Payments with one tap of your passkey.";
   const isNaira = (r: { payout: string }) => isNairaPayout(JSON.parse(r.payout) as Payout);
   const seen = new Set<string>();
@@ -208,4 +211,10 @@ export async function soonNeed(db: PrismaClient, balanceUsd: bigint, now = new D
   const last = [soon.at(-1)?.dueOn, held.lastDue].filter((d): d is string => !!d).sort().at(-1) ?? today;
   const due = soon.reduce((a, u) => a + u.amountUsd, 0n) + held.usd;
   return { payday, lastDue: notPast(last), due, short: due > balanceUsd ? due - balanceUsd : 0n };
+}
+
+/** The agent's line for a person waiting for the owner's confirmation: it names the bar's button (the passkey's in the Sui edition). */
+export function waitingForConfirmWords(name: string, sui: boolean): string {
+  const by = sui ? "passkey" : "wallet";
+  return `Waiting for your ${by} to confirm ${name}. Use "Confirm with my ${by}" at the top of the page, and the agent pays straight after.`;
 }

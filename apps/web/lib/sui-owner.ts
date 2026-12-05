@@ -43,6 +43,7 @@ import {
   type SuiChainState,
 } from "./sui-state";
 import { suiPaymentKey, suiPersonKey, suiVaultLimits } from "./sui-vault";
+import { SUI_SETUP_STILL_PENDING, SUI_UNRECORDED } from "./sui-words";
 import { trustSignedPayees } from "./trust";
 
 // Owner actions in the Sui edition, the same steps as lib/stellar-owner.ts:
@@ -107,7 +108,8 @@ const WORDS: Record<SuiOwnerKind, string> = {
 
 const FEE_WORDS = "Bursr pays the network fee.";
 const TIMED_OUT = "This confirmation ran out of time. Please press the button again.";
-const UNRECORDED = "It went through, but we couldn't record it. Refresh to see it.";
+const UNRECORDED = SUI_UNRECORDED;
+const SETUP_FAILED = "Setting up your Bursr wallet didn't go through, so nothing changed. Please try again.";
 const TOO_MANY_PEOPLE = "That's a lot of people for one approval. Set up with fewer, then add the rest.";
 const TOO_MANY_CHANGES = "That's a lot of changes for one approval. Make some now and the rest after.";
 
@@ -310,7 +312,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
 
   // A setup the network hadn't confirmed: settle it before anything else.
   const settled = await settlePendingVault(db, owner);
-  if (settled === "unknown") throw new Error("Your Bursr wallet is still being set up. Check again in a minute.");
+  if (settled === "unknown") throw new Error(SUI_SETUP_STILL_PENDING);
 
   const record = await getAccountRecord(db);
   const correlationId = randomBytes(16).toString("hex");
@@ -411,9 +413,11 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
         if (settled === "unknown") return { state: "unknown", digest: entry.digest };
         pending.delete(p.correlationId);
         release = false;
-        if (settled === "failed") throw new Error("Setting up your Bursr wallet didn't go through, so nothing changed. Please try again.");
+        if (settled === "failed") throw new Error(SETUP_FAILED);
         const record = await getAccountRecord(db);
-        return { state: "done", digest: entry.digest, vaultId: record?.agentId };
+        // "none": already settled elsewhere (e.g. the page's own check). Only a wallet on the network is done.
+        if (record?.backend !== "sui") throw new Error(SETUP_FAILED);
+        return { state: "done", digest: entry.digest, vaultId: record.agentId };
       }
       const r = await finish(db, owner, p.correlationId, entry, () => checkOutcome(entry.digest));
       release = r.state === "unknown";

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { ownerLabel } from "@/lib/owner-id";
 import type { SuiSetupView } from "@/lib/sui-setup";
 import { SuiApprovalCard } from "./sui-approval-card";
@@ -32,6 +32,15 @@ export function SuiWalletPanel(props: {
   const a = useSuiApproval({ afterSetup: props.onboarding ? () => router.replace("/welcome?step=agent") : undefined });
   const { view } = props;
 
+  // The view changed (e.g. now "being set up", or ready): an earlier "we couldn't confirm it yet" no longer fits.
+  const shown = useRef(view);
+  const { clearWaiting } = a;
+  useEffect(() => {
+    if (shown.current === view) return;
+    shown.current = view;
+    clearWaiting();
+  }, [view, clearWaiting]);
+
   // A setup the network hasn't confirmed: the page asks again by itself.
   useEffect(() => {
     if (view !== "setting_up") return;
@@ -45,7 +54,7 @@ export function SuiWalletPanel(props: {
       router.refresh();
     });
 
-  const locked = a.busy || a.checking;
+  const locked = a.locked;
   const button = "rounded-xl bg-ledger px-4 py-2.5 font-semibold text-white hover:bg-indigo disabled:opacity-60";
 
   return (
@@ -88,8 +97,12 @@ export function SuiWalletPanel(props: {
 
         {view === "confirm" && (
           <>
-            <p className="text-muted">You changed your limits or the people you pay. Approve the changes with your passkey so your Bursr wallet follows them.</p>
-            {!a.prepared && (
+            <p className="text-muted">
+              You changed your limits or the people you pay. Approve the changes with your passkey so your Bursr wallet follows them.
+              {!props.onboarding && " Use the button at the top of the page."}
+            </p>
+            {/* Outside setup the bar at the top of the page confirms them: one approval at a time. */}
+            {props.onboarding && !a.prepared && (
               <button onClick={() => a.prepare("rules_update")} disabled={locked} className={button}>
                 {a.busy ? "Preparing…" : "Confirm my changes…"}
               </button>
@@ -123,7 +136,7 @@ export function SuiWalletPanel(props: {
       </div>
 
       {a.notice && (
-        <p role="status" className={`mt-3 text-sm ${a.notice.tone === "done" ? "text-ok" : "text-hold"}`}>
+        <p role="status" className={`mt-3 text-sm ${a.notice.tone === "done" ? "text-ok" : a.notice.tone === "waiting" ? "text-hold" : "text-ink"}`}>
           {a.notice.message}
         </p>
       )}

@@ -25,6 +25,13 @@ export function suiSetupPending(record: { backend: string } | null): boolean {
   return record?.backend === SUI_PENDING_BACKEND;
 }
 
+/** How long a setup can wait for the network before the screen says it's taking longer than usual. */
+export const SUI_SETUP_SLOW_MS = 20 * 60 * 1000;
+
+export function suiSetupSlow(sentAt: Date, now = new Date()): boolean {
+  return now.getTime() - sentAt.getTime() > SUI_SETUP_SLOW_MS;
+}
+
 /** The welcome steps' titles in the Sui edition: a passkey, not a wallet app, and the last setup step creates the Bursr wallet. */
 export const SUI_STEP_TITLES = {
   wallet: "Your passkey",

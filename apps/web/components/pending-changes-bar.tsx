@@ -123,7 +123,7 @@ function SuiChangesBar({ lines, onlyTighter }: { lines: string[]; onlyTighter: b
               : "New people and higher limits take effect once you confirm. Until then your agent won't use them."}
           </p>
           {a.notice && (
-            <p role="status" className="mt-1 text-hold">
+            <p role="status" className={`mt-1 ${a.notice.tone === "waiting" ? "text-hold" : "text-ink"}`}>
               {a.notice.message}
             </p>
           )}
@@ -136,7 +136,7 @@ function SuiChangesBar({ lines, onlyTighter }: { lines: string[]; onlyTighter: b
         {!a.prepared && (
           <button
             onClick={() => a.prepare("rules_update")}
-            disabled={a.busy || a.checking}
+            disabled={a.locked}
             className="rounded-xl bg-ledger px-4 py-2 text-sm font-semibold text-white hover:bg-indigo disabled:opacity-60"
           >
             {a.busy ? "Preparing…" : a.checking ? "Checking…" : "Confirm with my passkey"}
