@@ -103,10 +103,11 @@ export function useSuiApproval({ afterSetup }: { /** Called when a setup was sen
     }
   }
 
-  const prepare = (kind: SuiOwnerKind) =>
+  /** `amount`: a withdraw's USDC in smallest units (6 decimals). */
+  const prepare = (kind: SuiOwnerKind, amount?: bigint) =>
     run(async () => {
       setNotice(null);
-      setPrepared(await prepareSui(kind));
+      setPrepared(await prepareSui(kind, amount));
     });
 
   const approve = () =>

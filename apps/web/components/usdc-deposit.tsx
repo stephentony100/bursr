@@ -26,10 +26,10 @@ export function UsdcDeposit({
   const sui = chain === "sui";
   return (
     <section className="rounded-2xl border border-line bg-card p-5">
-      <h2 className="text-base font-bold">Add USDC to my Bursr wallet</h2>
+      <h2 className="text-base font-bold">{sui ? "Send USDC on Sui to your Bursr wallet address" : "Add USDC to my Bursr wallet"}</h2>
       <p className="mt-1 text-sm text-muted">
         {sui
-          ? `Send USDC on Sui${testnet ? " (test network)" : ""} to your Bursr wallet address. It lands in your Bursr wallet, where only your limits let it out.`
+          ? `${testnet ? "Use test USDC: Bursr is on Sui's test network. " : ""}It lands in your Bursr wallet, where only your limits let it out.`
           : `Send USDC on Stellar${testnet ? " (test network)" : ""} to this address. It lands in your Bursr wallet, where only your limits let it out. Your wallet holds up to ${cap} for now.`}
       </p>
       <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-start">
@@ -47,8 +47,9 @@ export function UsdcDeposit({
           </button>
           {sui ? (
             <ul className="list-disc space-y-1 pl-5 text-muted">
-              <li>Only USDC on Sui. Other coins or networks can be lost.</li>
-              <li>Bursr adds it to your balance shortly after it arrives.</li>
+              <li>USDC on Sui only. It shows up within a minute.</li>
+              <li>Larger amounts are fine here.</li>
+              <li>Other coins, or USDC on another network, can be lost.</li>
             </ul>
           ) : (
             <ul className="list-disc space-y-1 pl-5 text-muted">

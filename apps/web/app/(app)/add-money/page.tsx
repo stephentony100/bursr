@@ -5,6 +5,11 @@ import { MoveHome } from "@/components/move-home";
 import { StellarAddMoney, StellarMoveHome } from "@/components/stellar-money";
 import { NairaIn, NairaOut } from "@/components/naira-ramp";
 import { UsdcDeposit } from "@/components/usdc-deposit";
+import { SuiAddMoney } from "@/components/sui-add-money";
+import { readVault } from "@/lib/sui";
+import { isSuiEdition, suiNetwork, suiUsdcToken } from "@/lib/sui-network";
+import { suiPanelState } from "@/lib/sui-screens";
+import { ownerAddress } from "@/lib/owner-id";
 import { rampPerson, rampProvider, refreshLinqOrders } from "@/lib/ramp-orders";
 import { stellarConfig } from "@/lib/stellar";
 import { VAULT_MAX_BALANCE } from "@/lib/stellar-vault";
@@ -26,6 +31,8 @@ export default async function AddMoneyPage() {
   if (!business) return <p className="text-muted">Set up your business first.</p>;
   const dryRun = readEnv().BURSAR_MODE === "dry-run";
   const stellar = isStellarEdition();
+  // The Sui edition (live only): its own wallet page, below.
+  const sui = !dryRun && isSuiEdition();
   const vaultId = stellar ? ((await getAccountRecord(await appDb()))?.agentId ?? null) : null;
   // A passkey owner (passkey account, `stellar:C…`) has no Stellar wallet to send from or back to: naira in and out instead.
   const passkeyOwner = stellar && Boolean((await getOwner())?.accountId.startsWith("stellar:C"));
@@ -40,7 +47,7 @@ export default async function AddMoneyPage() {
     const account = await agentAccount(await appDb());
     const s = await account.status();
     balance = rescale(s.balances[t.assetId] ?? 0n, t.decimals, USD_DECIMALS);
-    if (!stellar) home = await homeView(await appDb(), account);
+    if (!stellar && !sui) home = await homeView(await appDb(), account);
   } catch {
     balance = null;
   }
@@ -87,6 +94,8 @@ export default async function AddMoneyPage() {
       )}
       {stellar ? (
         !passkeyOwner && <StellarAddMoney suggestedUsd={short > 0n ? formatUnits(short, USD_DECIMALS).replace(/\.?0+$/, "") : null} vaultId={vaultId} />
+      ) : sui ? (
+        await suiMoney(short)
       ) : dryRun ? (
         <section className="rounded-2xl border border-line bg-card p-5">
           <h2 className="text-base font-bold">Practice money</h2>
@@ -125,5 +134,33 @@ export default async function AddMoneyPage() {
       </section>
       )}
     </div>
+  );
+}
+
+/** The Sui edition's wallet page: add money from a Sui wallet or the Bursr wallet's address, take it out to the passkey wallet. */
+async function suiMoney(short: bigint) {
+  const db = await appDb();
+  const owner = await getOwner();
+  const panel = await suiPanelState(db, owner);
+  const net = suiNetwork();
+  const usdc = suiUsdcToken();
+  // One read for the balance and the vault's own max balance; null (with the page saying so) when the network doesn't answer.
+  const vault = panel.vaultId ? await readVault(panel.vaultId).catch(() => null) : null;
+  const qrSvg = panel.vaultId ? await QRCode.toString(panel.vaultId, { type: "svg", margin: 1, width: 192 }) : null;
+  return (
+    <SuiAddMoney
+      view={panel.view}
+      note={panel.note}
+      vaultId={panel.vaultId}
+      packageId={net.packageId}
+      usdcType={usdc.assetId}
+      decimals={usdc.decimals}
+      network={net.network}
+      vaultBalance={vault ? vault.balance.toString() : null}
+      maxBalance={vault ? vault.maxBalance.toString() : null}
+      ownerAddress={owner?.accountId.startsWith("sui:") ? ownerAddress(owner.accountId) : null}
+      suggestedUsd={short > 0n ? formatUnits(rescale(short, USD_DECIMALS, usdc.decimals), usdc.decimals) : null}
+      addressCard={panel.vaultId && qrSvg ? <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={net.network === "testnet"} /> : null}
+    />
   );
 }

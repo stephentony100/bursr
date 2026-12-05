@@ -4,7 +4,8 @@ import { STELLAR_NETWORKS, stellarNetwork } from "@/lib/stellar-network";
 import type { NearConnector } from "@hot-labs/near-connect";
 import type { DAppKit, UiWallet } from "@mysten/dapp-kit-core";
 import { friendlyError } from "@/lib/errors";
-import { SUI_EDITION } from "@/lib/edition";
+import { SUI_EDITION, suiKitNetwork } from "@/lib/edition";
+import { suiDepositFailure, suiWalletErrorWords, type SuiFailure } from "@/lib/sui-money";
 import { SUI_UNCONFIRMED } from "@/lib/sui-words";
 
 // One wallet connection for the whole app (HOT and other NEAR wallets via
@@ -63,14 +64,23 @@ export async function signInWithNear(walletId?: string) {
 
 let suiKit: Promise<DAppKit> | null = null;
 
+/**
+ * The one network the Sui kit runs on (lib/edition.ts suiKitNetwork): mainnet
+ * in the NEAR edition (Sui sign-in and real-money top-ups, unchanged); the Sui
+ * edition's own network (testnet this milestone), so the owner's Sui wallet
+ * signs on the same network as their Bursr wallet.
+ */
+export const SUI_KIT_NETWORK = suiKitNetwork();
+
 function sui(): Promise<DAppKit> {
   suiKit ??= (async () => {
     const [{ createDAppKit }, { SuiGrpcClient }] = await Promise.all([import("@mysten/dapp-kit-core"), import("@mysten/sui/grpc")]);
     return createDAppKit({
-      networks: ["mainnet"],
+      networks: [SUI_KIT_NETWORK],
       // Sign-in is always a fresh choice: never reconnect a wallet by itself.
       autoConnect: false,
-      createClient: (network) => new SuiGrpcClient({ network, baseUrl: "https://fullnode.mainnet.sui.io:443" }),
+      // Mainnet: https://fullnode.mainnet.sui.io:443, as before. The same public full node lib/sui-network.ts uses by default.
+      createClient: (network) => new SuiGrpcClient({ network, baseUrl: `https://fullnode.${network}.sui.io:443` }),
       slushWalletConfig: { appName: "Bursr" },
     }) as unknown as DAppKit;
   })();
@@ -169,6 +179,80 @@ export async function sendUsdcFromSui(p: { amount: bigint; decimals: number; coi
   const r = await kit.signAndExecuteTransaction({ transaction: tx, account });
   if (r.$kind === "FailedTransaction") throw new Error("The transfer didn't go through on Sui, so nothing was sent. Please try again.");
   return { digest: r.Transaction.digest };
+}
+
+// --- Sui edition: adding money from any Sui wallet (vault::deposit; anyone may add money) ---
+
+const NOT_SUI = "This is part of Bursr on Sui.";
+
+/** Connects the Sui wallet the owner picked to add money from. Any of its accounts on this network will do: adding money needs no owner key. */
+export async function connectSuiWallet(walletId: string): Promise<{ address: string }> {
+  if (!SUI_EDITION) throw new Error(NOT_SUI);
+  const kit = await sui();
+  let picked: UiWallet | undefined;
+  for (const w of kit.stores.$wallets.get()) if ((await suiWalletId(w)) === walletId) picked = w;
+  if (!picked) throw new Error("That Sui wallet isn't available any more. Pick it again.");
+  try {
+    const { accounts } = await kit.connectWallet({ wallet: picked });
+    if (!accounts[0]) throw new Error("No accounts were authorized.");
+    return { address: accounts[0].address };
+  } catch (e) {
+    throw new Error(suiWalletErrorWords(e, SUI_KIT_NETWORK) ?? friendlyError(e));
+  }
+}
+
+/** The connected Sui wallet's USDC and SUI (for the network fee), in smallest units; null when it can't be read. */
+export async function suiWalletBalances(usdcType: string): Promise<{ usdc: bigint; sui: bigint } | null> {
+  if (!SUI_EDITION) return null;
+  const kit = await sui();
+  const now = kit.stores.$connection.get();
+  if (!now.isConnected) return null;
+  try {
+    const client = kit.getClient();
+    const [usdc, gas] = await Promise.all([client.core.getBalance({ owner: now.account.address, coinType: usdcType }), client.core.getBalance({ owner: now.account.address })]);
+    return { usdc: BigInt(usdc.balance.balance), sui: BigInt(gas.balance.balance) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One tap from the connected Sui wallet into the Bursr wallet:
+ * `vault::deposit<USDC>(vault, coin)`, signed and paid for by that wallet (not
+ * sponsored). Waits until the network has it, so the balance shown next is
+ * right. Amount in USDC's smallest units; the page checks it against the
+ * vault's max balance first (lib/sui-money.ts checkSuiDeposit).
+ */
+export async function addMoneyFromSuiWallet(p: { packageId: string; usdcType: string; vaultId: string; amount: bigint }): Promise<{ digest: string }> {
+  if (!SUI_EDITION) throw new Error(NOT_SUI);
+  const kit = await sui();
+  const now = kit.stores.$connection.get();
+  if (!now.isConnected) throw new Error("Connect your Sui wallet first.");
+  const account = now.account;
+  const client = kit.getClient();
+  const fee = await client.core.getBalance({ owner: account.address }).catch(() => null);
+  if (fee && BigInt(fee.balance.balance) < SUI_GAS_MIN) {
+    throw new Error(`Your Sui wallet needs a little SUI (about 0.01) for the network fee.${SUI_KIT_NETWORK === "testnet" ? " On Testnet, get free test SUI at faucet.sui.io." : ""}`);
+  }
+  const { Transaction } = await import("@mysten/sui/transactions");
+  const tx = new Transaction();
+  tx.setSender(account.address);
+  tx.moveCall({
+    target: `${p.packageId}::vault::deposit`,
+    typeArguments: [p.usdcType],
+    arguments: [tx.object(p.vaultId), tx.coin({ type: p.usdcType, balance: p.amount, useGasCoin: false })],
+  });
+  let r;
+  try {
+    r = await kit.signAndExecuteTransaction({ transaction: tx, account });
+  } catch (e) {
+    throw new Error(suiWalletErrorWords(e, SUI_KIT_NETWORK) ?? friendlyError(e, "Adding the money didn't go through, so nothing moved. Please try again."));
+  }
+  if (r.$kind === "FailedTransaction") throw new Error(suiDepositFailure(r.FailedTransaction.status.error as SuiFailure | null));
+  const digest = r.Transaction.digest;
+  // Executed means settled; this only waits for the full node to show it. If it's slow, the balance catches up on the next load.
+  await client.core.waitForTransaction({ digest, timeout: 20_000 }).catch(() => undefined);
+  return { digest };
 }
 
 // --- Stellar (the Stellar edition): Freighter's extension, or Albedo in any browser ---
