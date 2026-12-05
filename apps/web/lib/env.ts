@@ -131,6 +131,9 @@ const EnvSchema = z.object({
   // The network fees Bursr pays for one business's agent transactions in a day, in MIST. Empty means 0.2 SUI (200000000).
   // Owner approvals count toward it but are never refused by it; past it, the agent waits until the next day.
   SUI_DAILY_FEE_BUDGET: optional,
+  // The network fees Bursr pays in a day, per business, to pull in coins sent to its vault's address, in MIST.
+  // Kept apart from the agent's allowance so nobody can use that up by sending dust. Empty means 0.05 SUI (50000000).
+  SUI_DAILY_SWEEP_BUDGET: optional,
 });
 
 export type Env = z.infer<typeof EnvSchema>;

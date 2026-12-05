@@ -20,6 +20,9 @@ import {
   sponsorSpentToday,
   buildAgentSponsored,
   SUI_SWEEP_MAX_PAGES,
+  SUI_DAILY_SWEEP_BUDGET,
+  dailySweepBudget,
+  sweepSpentToday,
   SUI_AGENT_CALLS,
   SUI_DAILY_FEE_BUDGET,
   SUI_FEE_BUDGET_USED_UP,
@@ -1072,27 +1075,67 @@ describe("sweep dust minimum", () => {
     expect(received).toContain(refund.objectId);
   });
 
-  it("reads at most SUI_SWEEP_MAX_PAGES pages of dust, then leaves it", async () => {
+  it("reads at most SUI_SWEEP_MAX_PAGES pages; if it's all dust and more is waiting, it still pulls in the 50 largest, so each run makes progress", async () => {
     const pages = Array.from({ length: SUI_SWEEP_MAX_PAGES + 1 }, (_, p) => dust(50, p * 50));
     const { client, calls } = fakeClient({ pages, vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, skippedDust: true });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 50, amount: 50n, more: true });
     expect(calls.filter((c) => c.method === "listCoins")).toHaveLength(SUI_SWEEP_MAX_PAGES);
   });
 
   it("counts a coin listed twice only once", async () => {
-    // A node that hands back the same page again can't make dust look like a refund.
+    // A node that hands back the same page again: the coin is pulled in once, not five times.
     const { client } = fakeClient({ coins: [coin("a1", "6000")], more: true, vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, skippedDust: true });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 1, amount: 6000n, more: true });
   });
 
-  it("counts the sweep's fee against the vault's business, and is never refused by the allowance", async () => {
-    await recordSponsorSpend(A(), 300_000_000n); // far past it
-    const before = await sponsorSpentToday(A());
+  it("has its own daily fee limit, 0.05 SUI unless SUI_DAILY_SWEEP_BUDGET (MIST) says otherwise", () => {
+    expect(SUI_DAILY_SWEEP_BUDGET).toBe(50_000_000n);
+    withEnv({ SUI_DAILY_SWEEP_BUDGET: undefined }, () => expect(dailySweepBudget()).toBe(50_000_000n));
+    withEnv({ SUI_DAILY_SWEEP_BUDGET: "1000" }, () => expect(dailySweepBudget()).toBe(1000n));
+    withEnv({ SUI_DAILY_SWEEP_BUDGET: "-5" }, () => expect(dailySweepBudget()).toBe(50_000_000n));
+  });
+
+  it("counts its fee under its own key, never in the agent's allowance", async () => {
     const { client } = fakeClient({ coins: [coin("a1", "1500000")], vaultObject: usdcVault() });
     expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate(), db: A() })).swept).toBe(1);
     // The fake network leaves the fee out, so the fee limit counts: 1.3 x (1000000 + 2000000).
-    expect((await sponsorSpentToday(A())) - before).toBe(3_900_000n);
-    expect(await sponsorSpentToday(B())).toBe(0n);
+    expect(await sweepSpentToday(A())).toBe(3_900_000n);
+    const day = localDay(new Date(), "Africa/Lagos");
+    expect((await A().setting.findUnique({ where: { key: `sui_sweep_fee_spent:${day}` } }))?.value).toBe("3900000");
+    expect(await sponsorSpentToday(A())).toBe(0n);
+    expect(await sweepSpentToday(B())).toBe(0n);
+  });
+
+  it("sweep spending, however much, never makes the agent's payments refused", async () => {
+    const day = localDay(new Date(), "Africa/Lagos");
+    await A().setting.create({ data: { key: `sui_sweep_fee_spent:${day}`, value: "999000000000" } });
+    (await sponsorBudgetCheck(A(), 3_900_000n)).release();
+    const { client } = fakeClient();
+    const built = await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() });
+    built.hold.release();
+  });
+
+  it("past its own daily limit it is skipped, without signing; the agent still pays", async () => {
+    const day = localDay(new Date(), "Africa/Lagos");
+    await A().setting.create({ data: { key: `sui_sweep_fee_spent:${day}`, value: "48000000" } }); // 0.048 SUI: one more 0.0039 sweep won't fit
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client, calls } = fakeClient({ coins: [coin("a1", "1500000")], vaultObject: usdcVault() });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor, db: A() })).toEqual({ swept: 0, amount: 0n, more: false, skippedBudget: true });
+    expect(sign).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    expect(await sweepSpentToday(A())).toBe(48_000_000n);
+    // The agent's allowance is untouched.
+    const built = await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client: fakeClient().client, sponsor });
+    built.hold.release();
+  });
+
+  it("past its limit, an owner's or the agent's spend still counts only in the main allowance", async () => {
+    const day = localDay(new Date(), "Africa/Lagos");
+    await A().setting.create({ data: { key: `sui_sweep_fee_spent:${day}`, value: "60000000" } });
+    await recordSponsorSpend(A(), 1_000_000n);
+    expect(await sponsorSpentToday(A())).toBe(1_000_000n);
+    expect(await sweepSpentToday(A())).toBe(60_000_000n);
   });
 });
 
