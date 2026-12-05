@@ -1,5 +1,5 @@
 import { SuiGrpcClient } from "@mysten/sui/grpc";
-import { ObjectError, type SuiClientTypes } from "@mysten/sui/client";
+import { ObjectError, TransactionError, type SuiClientTypes } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
@@ -263,6 +263,36 @@ export async function readVaultOrders(
   return out;
 }
 
+const OUT_OF_GAS = /insufficient\s*gas|gas budget|out of gas/i;
+
+/** Why a simulation failed, in the owner's words: the vault's refusal, too big for one approval's fee, or not accepted. Always throws. */
+function simulationRefused(result: AnyResult & { $kind: "FailedTransaction" }, ceiling: bigint): never {
+  const failed = result.FailedTransaction;
+  const error = failed.status.success ? null : failed.status.error;
+  const abort = error ? vaultAbort(error) : null;
+  if (abort) {
+    const refusal = refusalForSuiVaultError(abort.code);
+    throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
+  }
+  const name = error && error.$kind !== "Unknown" ? JSON.stringify(error) : "";
+  if (OUT_OF_GAS.test(`${error?.message ?? ""} ${name}`)) throw new SuiFeeTooHigh(ceiling);
+  throw new Error("The network wouldn't accept this change. Nothing was sent.", { cause: new Error(error?.message ?? "unknown error") });
+}
+
+/**
+ * Whether the network has a transaction: "notFound" only when it says so
+ * outright (TransactionError notFound); "found" when it returns it; "unknown"
+ * for any other error. One call, no waiting.
+ */
+export async function transactionNotFound(digest: string, { client = suiClient() }: ClientOption = {}): Promise<"notFound" | "found" | "unknown"> {
+  try {
+    await client.getTransaction({ digest, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    return "found";
+  } catch (err) {
+    return err instanceof TransactionError && err.reason === "notFound" ? "notFound" : "unknown";
+  }
+}
+
 /** The network's current epoch (a setup that expired in an earlier epoch can never run). */
 export async function currentEpoch({ client = suiClient() }: ClientOption = {}): Promise<bigint> {
   const { systemState } = await withTimeout(client.getCurrentSystemState(), READ_TIMEOUT_MS, "say what epoch it is");
@@ -350,7 +380,7 @@ async function buildAndSponsor(
     BUILD_TIMEOUT_MS,
     "work out the network fee",
   );
-  if (simulated.$kind === "FailedTransaction") outcome(simulated as unknown as AnyResult); // throws the vault's refusal
+  if (simulated.$kind === "FailedTransaction") simulationRefused(simulated as unknown as AnyResult & { $kind: "FailedTransaction" }, ceiling);
   const used = (simulated as { Transaction: { effects?: { gasUsed?: SuiClientTypes.GasCostSummary } } }).Transaction.effects?.gasUsed;
   if (!used || !/^\d+$/.test(used.computationCost) || !/^\d+$/.test(used.storageCost)) throw new Error("Bursr couldn't work out the network fee. Try again in a moment.");
   const estimate = ((BigInt(used.computationCost) + BigInt(used.storageCost)) * GAS_MARGIN_TENTHS + 9n) / 10n;

@@ -29,6 +29,7 @@ const h = vi.hoisted(() => ({
   readVault: vi.fn(),
   readVaultOrders: vi.fn(),
   currentEpoch: vi.fn(),
+  transactionNotFound: vi.fn(),
   sponsor: null as unknown as { toSuiAddress(): string },
   /** What simulation says a transaction uses (MIST); the fee limit is 1.3x computation + storage. */
   gasUsed: { computationCost: "1000000", storageCost: "2000000", storageRebate: "0" },
@@ -73,6 +74,7 @@ vi.mock("./sui", async (importOriginal) => {
     readVault: h.readVault,
     readVaultOrders: h.readVaultOrders,
     currentEpoch: h.currentEpoch,
+    transactionNotFound: h.transactionNotFound,
   };
 });
 
@@ -136,6 +138,8 @@ beforeEach(async () => {
   h.readVault.mockReset();
   h.readVaultOrders.mockReset();
   h.currentEpoch.mockReset();
+  h.transactionNotFound.mockReset();
+  h.transactionNotFound.mockResolvedValue("unknown");
   h.gasUsed = { computationCost: "1000000", storageCost: "2000000", storageRebate: "0" };
   h.chain = { payees: [], per: 0n, weekly: 0n, tz: 0, frozen: false, balance: 0n, orders: {} };
   h.readVault.mockImplementation(async (id: string) => ({
@@ -658,12 +662,43 @@ describe("when the network can't confirm", () => {
     await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/still being set up/);
     expect(await t.db.agentAccount.count()).toBe(1);
 
-    // Past it: it can never run, so setup can start again.
+    // Past it, but the network won't say it never happened (an error, or it has it): keep waiting.
     h.currentEpoch.mockResolvedValue(12n);
+    h.transactionNotFound.mockResolvedValue("unknown");
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/still being set up/);
+    h.transactionNotFound.mockResolvedValue("found");
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow(/still being set up/);
+    expect(await t.db.agentAccount.count()).toBe(1);
+
+    // Past it, and the network says it has no such transaction: it never happened, so setup can start again.
+    const sealed = (await t.db.agentAccount.findUnique({ where: { id: "main" } }))!.grantSealed!;
+    h.transactionNotFound.mockResolvedValue("notFound");
     const again = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    expect(h.transactionNotFound).toHaveBeenCalledWith(digestOf(p));
     expect(again.kind).toBe("vault_create");
     expect(await t.db.agentAccount.count()).toBe(0);
     expect(await t.db.auditEvent.count({ where: { kind: "owner_vault_create_failed" } })).toBe(1);
+    // The sealed agent key is archived, never deleted.
+    const archived = await t.db.setting.findUnique({ where: { key: `sui_failed_setup:${digestOf(p)}` } });
+    expect(JSON.parse(archived!.value).grantSealed).toBe(sealed);
+    expect(archived!.value).not.toMatch(/suiprivkey/);
+    expect(openGrant(sealed, `pending:${digestOf(p)}`, dataKey())).toMatch(/^suiprivkey/);
+  });
+
+  it("settling is safe to repeat: two owner actions at once finish a pending setup once", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    h.chain = { payees: [], per: 1n, weekly: 1n, tz: 900, frozen: false, balance: 0n, orders: {} };
+    h.checkOutcome.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return created(digestOf(p));
+    });
+    const results = await Promise.allSettled([prepareSuiOwnerTx(t.db, owner, "agent_freeze"), prepareSuiOwnerTx(t.db, owner, "agent_freeze")]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    expect(h.checkOutcome).toHaveBeenCalledTimes(1);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_vault_create" } })).toBe(1);
+    expect(await t.db.agentAccount.findUnique({ where: { id: "main" } })).toMatchObject({ backend: "sui", agentId: VAULT_ID });
   });
 
   it("vault_create: if it turns out it didn't go through, the pending wallet is cleared and setup can start again", async () => {

@@ -1,12 +1,12 @@
 import { Transaction } from "@mysten/sui/transactions";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
-import { ObjectError } from "@mysten/sui/client";
+import { ObjectError, TransactionError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
 import { bcs } from "@mysten/sui/bcs";
 import { deriveDynamicFieldID } from "@mysten/sui/utils";
-import { buildSponsored, checkOutcome, currentEpoch, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
+import { buildSponsored, checkOutcome, currentEpoch, transactionNotFound, executeSigned, readVault, readVaultOrders, sponsorKeypair, SUI_MAX_SPONSORED_GAS, SuiFeeTooHigh, SuiOutcomeUnknown, SuiVaultRefusal, sweepIntoVault } from "./sui";
 import { suiNetwork } from "./sui-network";
 
 // No network here: every test injects a fake client that records its calls.
@@ -75,6 +75,7 @@ function fakeClient(
     simulated?: unknown;
     objects?: Record<string, Uint8Array>;
     epoch?: string;
+    getTransaction?: () => Promise<unknown>;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -119,6 +120,10 @@ function fakeClient(
           opts.objects?.[id] ? { objectId: id, type: "0x2::dynamic_field::Field<vector<u8>, 0xpkg::vault::StandingOrder>", content: Promise.resolve(opts.objects[id]) } : new ObjectError("notExists", "not found", { reason: "notFound", objectId: id } as never),
         ),
       };
+    },
+    getTransaction: async (args: unknown) => {
+      calls.push({ method: "getTransaction", args });
+      return opts.getTransaction ? opts.getTransaction() : { $kind: "Transaction", Transaction: { digest: "D" } };
     },
     getCurrentSystemState: async (args: unknown) => {
       calls.push({ method: "getCurrentSystemState", args });
@@ -221,6 +226,29 @@ describe("buildSponsored", () => {
     expect(err).toBeInstanceOf(SuiVaultRefusal);
     expect(err.message).toBe("Not enough money in your Bursr wallet.");
     expect(sign).not.toHaveBeenCalled();
+  });
+
+  const failedSim = (error: unknown) => ({ $kind: "FailedTransaction", FailedTransaction: { digest: "SIM", status: { success: false, error } } });
+
+  it("a simulation that runs out of gas means too much for one approval (SuiFeeTooHigh), not a refusal", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    for (const error of [
+      { $kind: "Unknown", message: "InsufficientGas", Unknown: null },
+      { $kind: "Unknown", message: "Insufficient gas: the budget is too low", Unknown: null },
+    ]) {
+      const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
+      expect(err).toBeInstanceOf(SuiFeeTooHigh);
+    }
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("any other simulated failure says the network wouldn't accept it, and nothing was sent", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const error = { $kind: "Unknown", message: "InputObjectDeleted", Unknown: null };
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
+    expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+    expect(err).not.toBeInstanceOf(SuiFeeTooHigh);
   });
 
   it("has the sponsor sign exactly the returned bytes", async () => {
@@ -651,6 +679,21 @@ describe("readVaultOrders", () => {
     const { client, calls } = fakeClient();
     expect(await readVaultOrders(TABLE, [], { client })).toEqual({});
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("transactionNotFound", () => {
+  it("is 'notFound' only when the network says it has no such transaction", async () => {
+    const notFound = fakeClient({ getTransaction: async () => { throw new TransactionError("notFound", "D"); } }).client;
+    expect(await transactionNotFound("D", { client: notFound })).toBe("notFound");
+  });
+
+  it("is 'found' when the network has it, and 'unknown' for any other error", async () => {
+    expect(await transactionNotFound("D", { client: fakeClient().client })).toBe("found");
+    const down = fakeClient({ getTransaction: async () => { throw new Error("unavailable"); } }).client;
+    expect(await transactionNotFound("D", { client: down })).toBe("unknown");
+    const other = fakeClient({ getTransaction: async () => { throw new TransactionError("unknown" as never, "D"); } }).client;
+    expect(await transactionNotFound("D", { client: other })).toBe("unknown");
   });
 });
 

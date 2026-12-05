@@ -23,6 +23,7 @@ import {
   SuiFeeTooHigh,
   SuiOutcomeUnknown,
   SuiVaultRefusal,
+  transactionNotFound,
   type SuiExecuted,
   type SuiVaultState,
 } from "./sui";
@@ -133,6 +134,8 @@ interface Pending {
 const pending = new Map<string, Pending>();
 // Owners with a setup being prepared right now (one at a time per owner, in this process).
 const preparingSetup = new Set<string>();
+// A settle running for an owner: a second caller joins it instead of settling again.
+const settling = new Map<string, Promise<"none" | "done" | "failed" | "unknown">>();
 
 let sweeper: ReturnType<typeof setInterval> | null = null;
 function forgetExpired(now = Date.now()) {
@@ -580,11 +583,21 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
 /**
  * A setup the network hadn't confirmed (backend "sui-pending"): ask the
  * network again. Confirmed → the wallet is saved with its agent key resealed
- * to the vault's id. Failed, or still unknown after its last valid epoch → the
- * pending wallet is cleared and setup can start again. Still unknown within
- * its epoch → left as it is. Nothing pending → "none".
+ * to the vault's id. Failed on the network, or past its last valid epoch AND
+ * the network says outright it has no such transaction → the pending wallet is
+ * cleared (its sealed key archived) and setup can start again. Anything less
+ * certain → left as it is ("unknown"). Nothing pending → "none". One settle per
+ * owner at a time; the database changes are conditional, so repeating is safe.
  */
-async function settlePendingVault(db: PrismaClient, owner: OwnerSession): Promise<"none" | "done" | "failed" | "unknown"> {
+function settlePendingVault(db: PrismaClient, owner: OwnerSession): Promise<"none" | "done" | "failed" | "unknown"> {
+  const running = settling.get(owner.accountId);
+  if (running) return running;
+  const run = settleOnce(db, owner).finally(() => settling.delete(owner.accountId));
+  settling.set(owner.accountId, run);
+  return run;
+}
+
+async function settleOnce(db: PrismaClient, owner: OwnerSession): Promise<"none" | "done" | "failed" | "unknown"> {
   const record = await getAccountRecord(db);
   if (!record || record.backend !== SUI_PENDING_BACKEND) return "none";
   const digest = record.agentId;
@@ -592,35 +605,47 @@ async function settlePendingVault(db: PrismaClient, owner: OwnerSession): Promis
   try {
     executed = await checkOutcome(digest);
   } catch (e) {
-    if (e instanceof SuiOutcomeUnknown && !(await setupExpired(db))) return "unknown";
-    await db.agentAccount.delete({ where: { id: "main" } });
-    await clearSuiSetup(db, { signed: true });
-    await db.auditEvent.create({
-      data: { kind: "owner_vault_create_failed", actor: owner.accountId, message: "Setting up your Bursr wallet didn't go through", data: JSON.stringify({ digest }) },
-    });
+    if (e instanceof SuiOutcomeUnknown && !(await neverHappened(db, digest))) return "unknown";
+    // Keep the sealed agent key (still sealed, never plain) in case the network ever shows otherwise.
+    const archive = JSON.stringify({ grantSealed: record.grantSealed, policy: record.policy, at: new Date().toISOString() });
+    await db.setting.upsert({ where: { key: `sui_failed_setup:${digest}` }, create: { key: `sui_failed_setup:${digest}`, value: archive }, update: {} });
+    const { count } = await db.agentAccount.deleteMany({ where: { id: "main", backend: SUI_PENDING_BACKEND, agentId: digest } });
+    if (count > 0) {
+      await clearSuiSetup(db, { signed: true });
+      await db.auditEvent.create({
+        data: { kind: "owner_vault_create_failed", actor: owner.accountId, message: "Setting up your Bursr wallet didn't go through", data: JSON.stringify({ digest }) },
+      });
+    }
     return "failed";
   }
   const vaultId = createdVault(executed);
   if (!vaultId) throw new Error(UNRECORDED);
   const key = dataKey();
   const secret = openGrant(record.grantSealed!, pendingAad(digest), key);
-  await db.agentAccount.update({
-    where: { id: "main" },
+  const { count } = await db.agentAccount.updateMany({
+    where: { id: "main", backend: SUI_PENDING_BACKEND, agentId: digest },
     data: { backend: "sui", agentId: vaultId, grantSealed: sealGrant(secret, vaultId, key), policyRevision: 1, signedAt: new Date() },
   });
-  await clearSuiSetup(db, { signed: false });
-  await trustSignedPayees(db);
-  await audit(db, owner, "vault_create", { digest, vaultId });
+  if (count > 0) {
+    await clearSuiSetup(db, { signed: false });
+    await trustSignedPayees(db);
+    await audit(db, owner, "vault_create", { digest, vaultId });
+  }
   return "done";
 }
 
-/** True once the network is past the setup's last valid epoch: a transaction that never landed by then never will. */
-async function setupExpired(db: PrismaClient): Promise<boolean> {
+/**
+ * True only when the network is past the setup's last valid epoch (so it can
+ * never run from now on) and says outright it has no such transaction. Any
+ * doubt (no expiry, an error, or it has it) is false: keep waiting.
+ */
+async function neverHappened(db: PrismaClient, digest: string): Promise<boolean> {
   const setup = await pendingSetup(db);
   if (!setup?.maxEpoch) return false;
   try {
-    return (await currentEpoch()) > BigInt(setup.maxEpoch);
+    if ((await currentEpoch()) <= BigInt(setup.maxEpoch)) return false;
   } catch {
-    return false; // can't tell: keep waiting
+    return false;
   }
+  return (await transactionNotFound(digest)) === "notFound";
 }
