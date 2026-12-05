@@ -15,6 +15,7 @@ import { UsdcDeposit } from "@/components/usdc-deposit";
 import { readEnv } from "@/lib/env";
 import { isSuiEdition } from "@/lib/sui-network";
 import { suiPanelState } from "@/lib/sui-screens";
+import { SUI_NEEDS_PASSKEY, suiOwnerNeedsPasskey } from "@/lib/sui-passkey";
 import { SUI_STEP_TITLES } from "@/lib/sui-setup";
 import QRCode from "qrcode";
 import { comingUp } from "@/lib/agent/view";
@@ -47,8 +48,10 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
   const step: Step =
     state.live && !owner ? "wallet" : asked && STEPS.includes(asked) && (state.done[asked] || asked === state.current) ? asked : state.current;
   const business = await getBusiness((await appDb()));
+  // Sui edition: every owner approval is signed with the passkey made at sign-up, so an owner who came in with a Sui wallet is stopped here, before any setup.
+  const needsPasskey = state.live && owner && isSuiEdition() ? await suiOwnerNeedsPasskey(await appDb(), owner.accountId) : false;
   // Setup finished: a signed-in owner arriving here goes to their dashboard (going back to a step is still possible).
-  if (owner && business && state.finished && !asked) redirect("/this-week");
+  if (owner && business && state.finished && !asked && !needsPasskey) redirect("/this-week");
   // Signed out (live): show a blank set of steps; whether this Bursr is set up, and how far, is the owner's business.
   const signedOut = state.live && !owner;
   const shownDone = signedOut ? (Object.fromEntries(STEPS.map((s) => [s, false])) as Record<Step, boolean>) : state.done;
@@ -110,6 +113,17 @@ export default async function Welcome({ searchParams }: { searchParams: Promise<
               <Link href="/this-week" className="block text-sm text-indigo underline">
                 Back to the sample restaurant
               </Link>
+            </div>
+          ) : needsPasskey ? (
+            <div className="space-y-4">
+              <h1 className="display text-3xl">Use a passkey</h1>
+              <p role="alert" className="text-ink">
+                {SUI_NEEDS_PASSKEY}
+              </p>
+              <p className="text-muted">
+                Signed in as <span className="num font-semibold">{ownerLabel(owner!.accountId)}</span>.
+              </p>
+              <DisconnectWallet label="Sign out" />
             </div>
           ) : (
             <>

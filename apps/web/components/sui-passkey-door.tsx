@@ -9,10 +9,11 @@ import { suiSignIn, suiSignUp } from "./sui-passkey";
 // Sui edition: the way in for everyone, with no wallet app. A new owner makes
 // a passkey (Face ID, fingerprint or the device PIN), which becomes their
 // account on Sui; a returning owner signs in with it (components/sui-passkey.ts).
-// `onWallet` shows the Sui wallet list for people who'd rather connect one.
-// Mirrors the Stellar edition's PasskeyDoor.
+// Unlike the Stellar edition's PasskeyDoor there is no "use a wallet instead":
+// every owner approval in the Sui edition is signed with this passkey, so a
+// Sui wallet sign-in couldn't approve anything (see lib/sui-owner.ts).
 
-export function SuiPasskeyDoor({ next, onWallet }: { next: string; onWallet: () => void }) {
+export function SuiPasskeyDoor({ next }: { next: string }) {
   const router = useRouter();
   const [busy, setBusy] = useState<"new" | "back" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,10 +60,6 @@ export function SuiPasskeyDoor({ next, onWallet }: { next: string; onWallet: () 
           {error}
         </p>
       )}
-
-      <button onClick={onWallet} disabled={busy !== null} className="mt-5 text-sm text-muted underline hover:text-ink">
-        Use a Sui wallet instead
-      </button>
     </div>
   );
 }

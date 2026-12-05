@@ -17,7 +17,7 @@ import { signOut } from "./wallet";
 const input = "mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2";
 
 /** The wallet step for an owner who is already signed in: disconnect to use another wallet. */
-export function DisconnectWallet() {
+export function DisconnectWallet({ label = "Disconnect" }: { label?: string }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   return (
@@ -34,7 +34,7 @@ export function DisconnectWallet() {
       disabled={busy}
       className="rounded-xl border border-line px-5 py-3 font-semibold text-ink hover:border-ink/40 disabled:opacity-60"
     >
-      {busy ? "Disconnecting…" : "Disconnect"}
+      {busy ? "Disconnecting…" : label}
     </button>
   );
 }

@@ -5,7 +5,7 @@ import { toBase64 } from "@mysten/sui/utils";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { passkeySignInBody, passkeySignUpBody } from "@/components/sui-passkey";
 import { openPayload, sealPayload } from "./owner";
-import { completeSuiSignIn, completeSuiSignUp, SuiPasskeyError, suiPasskeyChallenge } from "./sui-passkey";
+import { completeSuiSignIn, completeSuiSignUp, SUI_NEEDS_PASSKEY, SuiPasskeyError, suiOwnerNeedsPasskey, suiPasskeyChallenge } from "./sui-passkey";
 import { createTestDb } from "./test-db";
 
 // A software passkey: a real P-256 key in Node's crypto, answering WebAuthn
@@ -199,5 +199,21 @@ describe("sign-in", () => {
   it("refuses malformed candidates", async () => {
     const c = suiPasskeyChallenge("signin");
     await expect(completeSuiSignIn(t.db, { candidates: [{ publicKey: toBase64(new Uint8Array(32)), signature: "AA==" }] }, c.sealed, { rp: RP })).rejects.toThrow(SuiPasskeyError);
+  });
+});
+
+describe("an owner signed in some other way than a passkey", () => {
+  it("needs a passkey when they signed in with a Sui wallet (no passkey saved for their address)", async () => {
+    expect(await suiOwnerNeedsPasskey(t.db, "sui:0x" + "ab".repeat(32))).toBe(true);
+    expect(SUI_NEEDS_PASSKEY).toBe("Bursr on Sui needs a passkey. Sign out and create one.");
+  });
+
+  it("needs a passkey when the sign-in isn't a Sui address at all", async () => {
+    expect(await suiOwnerNeedsPasskey(t.db, "alice.near")).toBe(true);
+  });
+
+  it("is fine when they signed up with a passkey", async () => {
+    const { r } = await signedUp();
+    expect(await suiOwnerNeedsPasskey(t.db, r.ownerId)).toBe(false);
   });
 });

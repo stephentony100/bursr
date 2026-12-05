@@ -34,6 +34,18 @@ const CHALLENGE_PREFIX: Record<SuiPasskeyPurpose, string> = {
 
 export class SuiPasskeyError extends Error {}
 
+export const SUI_NEEDS_PASSKEY = "Bursr on Sui needs a passkey. Sign out and create one.";
+
+/**
+ * True when this sign-in can't approve anything in the Sui edition: every owner
+ * approval is signed with the passkey Bursr saved at sign-up (lib/sui-owner.ts),
+ * so an owner who came in with a Sui wallet (or anything else) has none.
+ */
+export async function suiOwnerNeedsPasskey(db: PrismaClient, accountId: string): Promise<boolean> {
+  if (!accountId.startsWith("sui:")) return true;
+  return !(await db.suiPasskey.findUnique({ where: { address: accountId.slice("sui:".length) }, select: { address: true } }));
+}
+
 /** The passkey domain and site the answer must come from (lib/passkey.ts passkeyConfig). */
 export interface PasskeySite {
   rpId: string;
