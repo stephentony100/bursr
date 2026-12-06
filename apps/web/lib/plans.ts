@@ -117,21 +117,34 @@ export async function getPlan(db: PrismaClient, id: string): Promise<PlanView | 
  */
 /**
  * An item that settles its pay date or invoice: in a plan and not failed (failed ones may be tried again), or one the
- * owner chose not to pay this time (Sui, "Not this time": lib/owner-actions.ts skipOwnerPayment), so it isn't planned again.
+ * owner chose not to pay this time (Sui, "Not this time": lib/owner-actions.ts skipOwnerPayment). A skipped week or
+ * month is skipped for good (retryAt null); a skipped invoice only until its retryAt (the next payday), when the plan
+ * picks it up again.
  */
-const HANDLED = { OR: [{ placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, { placement: "removed", payCode: SUI_OWNER_SKIPPED }] };
+export const handledItemWhere = (now: Date) => ({
+  OR: [
+    { placement: "in", payStatus: { notIn: ["failed", "refunded"] } },
+    { placement: "removed", payCode: SUI_OWNER_SKIPPED, OR: [{ retryAt: null }, { retryAt: { gt: now } }] },
+  ],
+});
 
-export async function handledDueKeys(db: PrismaClient): Promise<Map<string, string | null>> {
+/** Invoices already paid, being paid, or skipped until a later payday (handledItemWhere). */
+export async function handledInvoiceIds(db: PrismaClient, now = new Date()): Promise<Set<string>> {
+  const rows = await db.planItem.findMany({ where: { invoiceId: { not: null }, plan: { status: { in: ["approved", "done"] } }, ...handledItemWhere(now) }, select: { invoiceId: true } });
+  return new Set(rows.map((r) => r.invoiceId!));
+}
+
+export async function handledDueKeys(db: PrismaClient, now = new Date()): Promise<Map<string, string | null>> {
   const rows = await db.planItem.findMany({
-    where: { dueKey: { not: null }, plan: { status: { in: ["approved", "done"] } }, ...HANDLED },
+    where: { dueKey: { not: null }, plan: { status: { in: ["approved", "done"] } }, ...handledItemWhere(now) },
     select: { dueKey: true, payPeriod: true },
   });
   return new Map(rows.map((r) => [r.dueKey!, r.payPeriod]));
 }
 
 /** True when a pay date (dueKey) already has a live item for it, in any plan (draft, approved or done): paid, on its way, or waiting to be. */
-export async function dueKeyTaken(db: PrismaClient, dueKey: string): Promise<boolean> {
-  const row = await db.planItem.findFirst({ where: { dueKey, ...HANDLED }, select: { id: true } });
+export async function dueKeyTaken(db: PrismaClient, dueKey: string, now = new Date()): Promise<boolean> {
+  const row = await db.planItem.findFirst({ where: { dueKey, ...handledItemWhere(now) }, select: { id: true } });
   return Boolean(row);
 }
 
@@ -162,19 +175,15 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
   const account = await agentAccount(db);
   const [payees, invoices, status] = await Promise.all([listPayees(db), listInvoices(db), account.status()]);
 
-  const paidItems = await db.planItem.findMany({
-    where: { plan: { status: { in: ["approved", "done"] } }, ...HANDLED },
-    select: { invoiceId: true, kind: true, payeeId: true, sentAt: true, plan: { select: { approvedAt: true } } },
-  });
-  const handledInvoiceIds = new Set(paidItems.map((i) => i.invoiceId).filter((x): x is string => Boolean(x)));
-  const handledKeys = await handledDueKeys(db);
+  const handledInvoices = await handledInvoiceIds(db, now);
+  const handledKeys = await handledDueKeys(db, now);
 
   const draft = buildPlan({
     invoices: [...invoices].reverse(), // oldest first
     payees,
     rules: business.rules,
     spentThisWeekUsd: status.spentThisWeekUsd,
-    handledInvoiceIds,
+    handledInvoiceIds: handledInvoices,
     handledKeys,
     now,
     dueBy: options.dueBy,

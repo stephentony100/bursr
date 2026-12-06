@@ -3,7 +3,7 @@ import type { PrismaClient } from "./generated/prisma/client";
 import { readEnv } from "./env";
 import { formatUsd } from "./money";
 import { DEFAULT_READER_MODEL } from "./reader";
-import { statementLines } from "./statement";
+import { byBursr, statementLines } from "./statement";
 
 // The monthly summary in plain words. Bursr computes every figure itself from
 // its own records; NEAR AI may only phrase them. A summary that contains any
@@ -31,7 +31,8 @@ export async function monthFacts(db: PrismaClient, now = new Date()): Promise<Mo
   const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   const inMonth = (d: Date) => d >= from && d < to;
 
-  const lines = (await statementLines(db)).filter((l) => inMonth(l.date));
+  // Only what Bursr paid: a payment the owner made outside Bursr isn't Bursr's.
+  const lines = (await statementLines(db)).filter((l) => inMonth(l.date) && byBursr(l));
   const paid = lines.filter((l) => l.status !== "Not paid");
   const payees = await db.payee.findMany({ select: { name: true, category: true } });
   const category = new Map(payees.map((p) => [p.name, p.category]));

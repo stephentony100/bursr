@@ -10,6 +10,7 @@ import { formatUsd } from "@/lib/money";
 
 const STATUS: Record<string, { label: string; tone: string }> = {
   delivered: { label: "Paid", tone: "text-ok" },
+  outside: { label: "Paid outside Bursr", tone: "text-muted" },
   sent: { label: "On its way", tone: "text-ledger" },
   paying: { label: "Paying", tone: "text-ledger" },
   waiting: { label: "Retrying", tone: "text-hold" },
@@ -30,7 +31,8 @@ export async function recentPayments(db: PrismaClient, take = 6) {
     } catch {
       /* no payout */
     }
-    return { id: r.id, name: r.payeeName, forWhat: r.forWhat, chain, amountUsd: BigInt(r.amountUsd), status: r.payStatus, at: r.sentAt };
+    // Shown as paid, but plainly not by Bursr (Sui, "I paid this another way").
+    return { id: r.id, name: r.payeeName, forWhat: r.forWhat, chain, amountUsd: BigInt(r.amountUsd), status: r.payCode === "owner_outside" ? "outside" : r.payStatus, at: r.sentAt };
   });
 }
 

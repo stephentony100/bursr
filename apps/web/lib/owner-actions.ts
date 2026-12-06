@@ -13,7 +13,7 @@ import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
 import { dueKeyTaken, handledDueKeys } from "./plans";
 import { paySwitchDates, paySwitchMessage } from "./pay-switch";
-import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
+import { addDays, localDay, mayPayOn, paidDatesByPayee, paydayOnOrAfter, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
@@ -403,15 +403,32 @@ export async function markPaidOutside(db: PrismaClient, owner: OwnerSession, ite
   await audit(db, owner, "owner_paid_outside", `You paid ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))} (${item.forWhat}) outside Bursr.`, { itemId });
 }
 
-/** "Not this time": taken out of the run, and its pay date or invoice counts as handled (lib/plans.ts), so it doesn't come back. */
-export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string) {
+/**
+ * "Not this time".
+ * - Regular pay for a week or month: that period is skipped for good (its pay date counts as handled, lib/plans.ts).
+ * - An invoice: taken out of this run but left unpaid; from the next payday the plan picks it up again (handledItemWhere).
+ * - A one-off (no plan brings it back): it stays with the owner, out of "Needs you" until the next payday.
+ */
+export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()) {
   const { item, still } = await parkedForOwner(db, owner, itemId);
-  const { count } = await db.planItem.updateMany({
-    where: still,
-    data: { placement: "removed", reason: "You chose not to pay this one.", payCode: SUI_OWNER_SKIPPED, payReason: null, retryAt: null, neededUsd: null },
-  });
+  const rules = (await getBusiness(db))!.rules;
+  const payday = paydayOnOrAfter(addDays(localDay(now, rules.timeZone), 1), rules.paydayWeekday);
+  const nextPayday = new Date(`${payday}T00:00:00Z`);
+  const regular = item.kind === "wages";
+  const data = regular
+    ? { placement: "removed", reason: "You chose not to pay this one.", payCode: SUI_OWNER_SKIPPED, payReason: null, retryAt: null, neededUsd: null }
+    : item.invoiceId
+      ? { placement: "removed", reason: "You chose not to pay this one now. It comes back on the next payday.", payCode: SUI_OWNER_SKIPPED, payReason: null, retryAt: nextPayday, neededUsd: null }
+      : { retryAt: nextPayday };
+  const { count } = await db.planItem.updateMany({ where: still, data });
   if (count === 0) throw new Error(NOT_PARKED);
-  await audit(db, owner, "plan_item_removed", `You chose not to pay ${item.payeeName} (${item.forWhat}) this time.`, { itemId });
+  await audit(
+    db,
+    owner,
+    "plan_item_removed",
+    regular ? `You chose not to pay ${item.payeeName} (${item.forWhat}) this time.` : `You chose not to pay ${item.payeeName} (${item.forWhat}) now. It comes back on the next payday.`,
+    { itemId },
+  );
 }
 
 /**

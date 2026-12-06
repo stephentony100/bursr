@@ -2,7 +2,7 @@ import { connection } from "next/server";
 import { guardPage, appDb } from "@/lib/session";
 import { formatUsd, parseUnits, rescale } from "@/lib/money";
 import { refreshPayments } from "@/lib/pay";
-import { statementLines } from "@/lib/statement";
+import { byBursr, statementLines } from "@/lib/statement";
 import { monthFacts, plainSummary } from "@/lib/summary";
 import { aiSummaryAction } from "@/app/actions";
 import { AiSummaryButton } from "@/components/ai-summary";
@@ -32,7 +32,7 @@ export default async function StatementPage() {
   await connection();
   await refreshPayments((await appDb()));
   const lines = await statementLines((await appDb()));
-  const total = lines.filter((l) => l.status !== "Not paid").reduce((a, l) => a + l.amountUsd, 0n);
+  const total = lines.filter((l) => l.status !== "Not paid" && byBursr(l)).reduce((a, l) => a + l.amountUsd, 0n);
   const facts = await monthFacts((await appDb()));
   const stellar = isStellarEdition();
 
@@ -90,7 +90,7 @@ export default async function StatementPage() {
                       l.references && <p className="num mt-1 text-xs text-muted">proof: {l.references}</p>
                     )}
                   </td>
-                  <td className={`px-4 py-3 ${l.status === "Not paid" ? "text-refuse" : l.status === "Paid" ? "text-ok" : ""}`}>
+                  <td className={`px-4 py-3 ${l.status === "Not paid" ? "text-refuse" : l.status === "Paid" ? "text-ok" : l.outside ? "text-muted" : ""}`}>
                     {l.status}
                     {l.note && <p className="text-xs">{l.note}</p>}
                   </td>

@@ -6,7 +6,8 @@ import { listInvoices } from "../invoices";
 import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
 import { isSuiBackend } from "../sui-state";
-import { isSuiOwnerCode, SUI_OWNER_CODE, SUI_OWNER_SKIPPED, suiOwnerCode } from "../sui-route";
+import { isSuiOwnerCode, SUI_OWNER_CODE, suiOwnerCode } from "../sui-route";
+import { handledItemWhere } from "../plans";
 import { suiUsdcToken } from "../sui-network";
 import { ownerPayKindFor, type SuiOwnerPayKind } from "../sui-owner-pay";
 
@@ -76,8 +77,8 @@ export async function agentFeed(db: PrismaClient, take = 30): Promise<FeedEntry[
   return entries.slice(0, take);
 }
 
-export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
-  const since = new Date(Date.now() - 14 * 24 * 60 * 60_000);
+export async function needsYou(db: PrismaClient, now = new Date()): Promise<NeedsYou[]> {
+  const since = new Date(now.getTime() - 14 * 24 * 60 * 60_000);
   const rows = await db.planItem.findMany({
     where: {
       placement: "in",
@@ -87,7 +88,8 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
         { payStatus: "failed" },
         { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient"] } },
         // Sui: handed to the owner, "owner:<why>" (lib/sui-route.ts); the reason is in payReason.
-        { payStatus: "waiting", payCode: { startsWith: SUI_OWNER_CODE } },
+        // A one-off the owner chose not to pay this time waits until its retryAt (the next payday), then comes back.
+        { payStatus: "waiting", payCode: { startsWith: SUI_OWNER_CODE }, OR: [{ retryAt: null }, { retryAt: { lte: now } }] },
       ],
     },
     orderBy: { id: "asc" },
@@ -161,7 +163,7 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
     listPayees(db),
     listInvoices(db),
     db.planItem.findMany({
-      where: { dueKey: { not: null }, OR: [{ placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, { placement: "removed", payCode: SUI_OWNER_SKIPPED }] },
+      where: { dueKey: { not: null }, ...handledItemWhere(now) },
       select: { dueKey: true, payPeriod: true },
     }),
   ]);

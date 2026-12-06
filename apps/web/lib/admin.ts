@@ -1,3 +1,4 @@
+import { SUI_OWNER_OUTSIDE } from "./sui-route";
 import type { PrismaClient } from "./generated/prisma/client";
 import { readEnv } from "./env";
 import { formatUnits } from "./money";
@@ -53,6 +54,8 @@ export interface AdminStats {
 }
 
 const PAID = ["sent", "delivered"];
+/** Payments Bursr made: sent or delivered, but not one the owner paid outside Bursr (Sui, "I paid this another way"). */
+const PAID_BY_BURSR = { payStatus: { in: PAID }, OR: [{ payCode: null }, { payCode: { not: SUI_OWNER_OUTSIDE } }] };
 
 /** Monday 00:00 UTC of the week containing `d`. */
 export function weekOf(d: Date): string {
@@ -82,7 +85,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     db.agentAccount.count(),
     db.payee.findMany({ where: { removedAt: null }, select: { id: true } }),
     db.invoice.count(),
-    db.planItem.findMany({ where: { payStatus: { in: PAID } }, select: { businessId: true, payeeId: true, payeeName: true, forWhat: true, amountUsd: true, sentAt: true, references: true } }),
+    db.planItem.findMany({ where: PAID_BY_BURSR, select: { businessId: true, payeeId: true, payeeName: true, forWhat: true, amountUsd: true, sentAt: true, references: true } }),
     db.rampOrder.findMany({ select: { businessId: true, kind: true, status: true, usdMicros: true, ngnKobo: true, bursrFeeMicros: true, setupFeeMicros: true, txHash: true, createdAt: true, updatedAt: true } }),
   ]);
   const name = new Map(businesses.map((b) => [b.id, b.name]));
@@ -174,7 +177,7 @@ export async function adminCsv(db: PrismaClient, table: "payments" | "naira" | "
     for (const b of await db.business.findMany({ orderBy: { createdAt: "asc" } })) rows.push([b.id, b.name, b.createdAt.toISOString(), wallets.has(b.id) ? "yes" : "no"]);
   } else if (table === "payments") {
     rows.push(["sent_at", "business", "paid_to", "for", "usd", "status", "tx"]);
-    for (const i of await db.planItem.findMany({ where: { payStatus: { in: PAID } }, orderBy: { sentAt: "asc" } })) {
+    for (const i of await db.planItem.findMany({ where: PAID_BY_BURSR, orderBy: { sentAt: "asc" } })) {
       rows.push([i.sentAt?.toISOString() ?? "", names.get(i.businessId) ?? i.businessId, i.payeeName, i.forWhat, usd(i.amountUsd), i.payStatus, txFrom(i.references) ?? ""]);
     }
   } else {

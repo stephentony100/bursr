@@ -3,6 +3,7 @@ import { formatUnits, formatUsd } from "./money";
 import { getPlan, type PlanItemView } from "./plans";
 import { getBusiness } from "./store";
 import { chainName } from "./tokens";
+import { SUI_OWNER_OUTSIDE } from "./sui-route";
 
 // The statement: one line per payment Bursr sent or tried to send. Because
 // settlement is confidential, this is the owner's main record of what
@@ -22,7 +23,12 @@ export interface StatementLine {
   planId: string;
   references: string;
   note: string;
+  /** The owner paid it outside Bursr (Sui, "I paid this another way"): shown in Records, never counted as Bursr's. */
+  outside: boolean;
 }
+
+/** What Bursr itself paid or tried to pay: the statement, its totals and the month's summary leave out what the owner paid outside Bursr. */
+export const byBursr = (l: Pick<StatementLine, "outside">) => !l.outside;
 
 const STATUS_WORDS: Record<PlanItemView["payStatus"], string> = {
   planned: "Not sent yet",
@@ -45,6 +51,7 @@ export async function statementLines(db: PrismaClient): Promise<StatementLine[]>
     for (const i of plan.items) {
       if (i.placement !== "in" || i.payStatus === "planned" || !i.payout) continue;
       const token = i.payout.token;
+      const outside = i.payCode === SUI_OWNER_OUTSIDE;
       lines.push({
         date: i.sentAt ?? plan.approvedAt ?? plan.createdAt,
         payee: i.payeeName,
@@ -54,13 +61,14 @@ export async function statementLines(db: PrismaClient): Promise<StatementLine[]>
         received: i.amountReceived !== null ? formatUnits(i.amountReceived, token.decimals) : "",
         networkFee: i.networkFee !== null ? formatUnits(i.networkFee, token.decimals) : "",
         receivedAs: `${token.symbol} on ${chainName(token.chain)} to ${i.payout.address}`,
-        status: STATUS_WORDS[i.payStatus],
+        status: outside ? "Paid outside Bursr" : STATUS_WORDS[i.payStatus],
         approval:
           `Approved by ${plan.approvedBy ?? "?"} on ${plan.approvedAt ? `${plan.approvedAt.toISOString().slice(0, 16).replace("T", " ")} UTC` : "?"}` +
           (i.ownTapAt ? `; own OK ${i.ownTapAt.toISOString().slice(0, 16).replace("T", " ")} UTC` : ""),
         planId: plan.id,
         references: i.references.join(" "),
-        note: i.payReason ?? "",
+        note: outside ? "" : (i.payReason ?? ""),
+        outside,
       });
     }
   }
@@ -76,7 +84,7 @@ function cell(v: string): string {
 }
 
 export function statementCsv(lines: StatementLine[]): string {
-  const rows = lines.map((l) => [
+  const rows = lines.filter(byBursr).map((l) => [
     l.date.toISOString().slice(0, 19).replace("T", " "),
     l.payee,
     l.forWhat,
