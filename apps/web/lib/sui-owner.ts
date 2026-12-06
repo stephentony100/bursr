@@ -54,7 +54,6 @@ import {
   ownerAlreadyPaidRef,
   ownerPayKey,
   ownerPayKindFor,
-  payingCodeOf,
   recordOwnerPaid,
   releaseOwnerPay,
   settleOwnerPays,
@@ -366,13 +365,15 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   const to = await payeeNow(db, item);
   const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
 
-  // Bursr's own record: this payment, or this person's pay for that week or month, already paid.
+  // Bursr's own record: this payment, or this person's pay for that week or month, paid or on its way (being paid, or
+  // tried with a reference that may have gone through).
   const same = [
     ...(item.kind === "wages" && item.payPeriod ? [{ payeeId: item.payeeId, kind: "wages", payPeriod: item.payPeriod }] : []),
     ...(item.invoiceId ? [{ invoiceId: item.invoiceId }] : []),
     ...(item.dueKey && !item.dueKey.startsWith("oneoff:") ? [{ dueKey: item.dueKey }] : []),
   ];
-  const twin = same.length ? await db.planItem.findFirst({ where: { id: { not: item.id }, payStatus: { in: ["sent", "delivered"] }, OR: same }, select: { id: true } }) : null;
+  const onItsWay = { OR: [{ payStatus: { in: ["sent", "delivered", "paying"] } }, { payStatus: "waiting", references: { not: "[]" } }] };
+  const twin = same.length ? await db.planItem.findFirst({ where: { id: { not: item.id }, OR: same, AND: [onItsWay] }, select: { id: true } }) : null;
   if (twin) throw new Error(kind === "pay_order_owner" ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
 
   const amount = rescale(BigInt(item.amountUsd), USD_DECIMALS, suiUsdcToken().decimals);
@@ -380,7 +381,7 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   const chain = await readVault(vaultId);
   if (amount > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this payment. Add money first.`);
   const key = tx.pure.vector("u8", Array.from(suiPaymentKey(ownerPayKey(item.id, item.attempts))));
-  const base = { itemId: item.id, parkedCode: item.payCode!, attempts: item.attempts, to };
+  const base = { itemId: item.id, parkedCode: item.payCode!, parkedRetryAt: item.retryAt, attempts: item.attempts, to };
   const what = `Pay ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))}`;
 
   if (kind === "pay_owner") {
@@ -395,21 +396,19 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   } catch {
     throw new Error("Bursr can't tell which week or month this pays for, so it can't be paid this way.");
   }
-  // The vault takes a period up to the one after this one, never further (EPeriodTooFar), in its own time zone.
-  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted) + 1) throw new Error(`That ${every} hasn't started yet, so it can't be paid now.`);
+  // Only a period that has started, in the vault's own time zone. The vault would take the next one too, but an owner
+  // paying ahead moves the order's last period past this one, and the agent could no longer pay the current period.
+  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted)) throw new Error(`The agent will pay this when that ${every} starts.`);
   if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
   const order = (await readVaultOrderRecords(chain.ordersTable, [item.payeeId]))[item.payeeId];
   if (!order) throw new Error(`Your wallet doesn't have ${item.payeeName}'s regular pay yet. Confirm your changes first, then pay it.`);
   if (order.kind !== (every === "week" ? 0 : 1)) throw new Error(`${item.payeeName}'s regular pay on your wallet isn't paid by the ${every} any more. Confirm your changes first.`);
-  // owner_pay_order<USDC>(vault, clock, key, person, period, to, amount). It doesn't refuse a period already paid:
-  // Bursr's record was checked above; the wallet's is said in the summary.
+  // owner_pay_order doesn't refuse a period already paid, so Bursr does: the wallet shows exactly this one paid.
+  if (order.paid && order.lastPeriod === period) throw new Error(`Already paid for that ${every}.`);
+  // owner_pay_order<USDC>(vault, clock, key, person, period, to, amount).
   vaultCall(tx, "owner_pay_order", [vault, tx.object.clock(), key, person(tx, item.payeeId), tx.pure.u64(period), tx.pure.address(to), tx.pure.u64(amount)]);
-  const note =
-    order.paid && order.lastPeriod > period
-      ? ` The wallet already shows a later ${every} paid; this pays this ${every} too.`
-      : order.paid && order.lastPeriod === period
-        ? ` The wallet already shows this ${every} paid. Approve only if they weren't paid for it.`
-        : "";
+  // A later period paid (the agent paid on, this one was missed): the owner may still pay this one.
+  const note = order.paid && order.lastPeriod > period ? ` The wallet already shows a later ${every} paid; this pays this ${every} too.` : "";
   return { ...base, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
 }
 
@@ -523,17 +522,20 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   } catch (e) {
     if (!(pay && e instanceof SuiVaultRefusal)) throw e;
     // The owner's key for this item was used already: an earlier approval of it went through. Record it, once.
-    if (await claimOwnerPay(db, pay.itemId, pay.parkedCode, new Date())) {
-      await recordOwnerPaid(db, pay.itemId, payingCodeOf(pay.parkedCode), ownerAlreadyPaidRef(pay.itemId, pay.attempts), { actor: owner.accountId, digest: e.digest });
-    }
+    const code = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date());
+    if (code) await recordOwnerPaid(db, pay.itemId, code, ownerAlreadyPaidRef(pay.itemId, pay.attempts), { actor: owner.accountId, digest: e.digest });
     throw new Error(ALREADY_PAID_NOW);
   }
   const expiresAt = Date.now() + APPROVAL_MS;
   if (pay) {
-    // Claimed only now, from parked: of two approvals prepared at once, one holds it; the agent's loop skips it.
-    if (!(await claimOwnerPay(db, pay.itemId, pay.parkedCode, new Date(expiresAt + OWNER_CLAIM_GRACE_MS)))) throw new Error(BEING_PAID);
+    // Its reference must carry an expiry, so an unclear send can always be settled (neverHappened needs it).
     const maxEpoch = maxEpochOf(built.bytes);
-    entry.pay = { itemId: pay.itemId, payingCode: payingCodeOf(pay.parkedCode), ref: maxEpoch ? `${built.digest}@${maxEpoch}` : built.digest, to: pay.to, attempts: pay.attempts };
+    if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
+    // Claimed only now, from parked, by this approval (its correlation id is in the claim, lib/sui-owner-pay.ts): of
+    // two approvals prepared at once one holds it, and the agent's loop skips it.
+    const payingCode = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
+    if (!payingCode) throw new Error(BEING_PAID);
+    entry.pay = { itemId: pay.itemId, payingCode, ref: `${built.digest}@${maxEpoch}`, to: pay.to, attempts: pay.attempts };
   }
   pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
   return {

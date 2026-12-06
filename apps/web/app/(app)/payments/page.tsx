@@ -47,6 +47,7 @@ export default async function PlanPage() {
   await guardPage();
   await connection();
   const dryRun = readEnv().BURSAR_MODE === "dry-run";
+  const now = new Date();
   const business = await getBusiness((await appDb()));
   if (!business) {
     return (
@@ -149,7 +150,10 @@ export default async function PlanPage() {
                       <p className="text-muted">{i.forWhat}</p>
                       {i.ownTapReason && !i.ownTapAt && <p className="text-hold">{i.ownTapReason}</p>}
                       {i.payReason && <p className={i.payCode === SUI_OWNER_OUTSIDE ? "text-muted" : "text-refuse"}>{i.payReason}</p>}
-                      {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && (
+                      {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && i.retryAt && i.retryAt > now && (
+                        <p className="mt-1 text-muted">Skipped for now. It comes back on the next payday.</p>
+                      )}
+                      {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && !(i.retryAt && i.retryAt > now) && (
                         <div className="mt-2">
                           <SuiOwnerPay
                             itemId={i.id}

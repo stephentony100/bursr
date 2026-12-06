@@ -16,6 +16,7 @@ import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { addDays, localDay, mayPayOn, paidDatesByPayee, paydayOnOrAfter, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
+import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
 
@@ -409,11 +410,11 @@ export async function markPaidOutside(db: PrismaClient, owner: OwnerSession, ite
  * - An invoice: taken out of this run but left unpaid; from the next payday the plan picks it up again (handledItemWhere).
  * - A one-off (no plan brings it back): it stays with the owner, out of "Needs you" until the next payday.
  */
-export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()) {
+export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()): Promise<"period" | "invoice" | "one_off"> {
   const { item, still } = await parkedForOwner(db, owner, itemId);
   const rules = (await getBusiness(db))!.rules;
   const payday = paydayOnOrAfter(addDays(localDay(now, rules.timeZone), 1), rules.paydayWeekday);
-  const nextPayday = new Date(`${payday}T00:00:00Z`);
+  const nextPayday = startOfLocalDay(payday, rules.timeZone);
   const regular = item.kind === "wages";
   const data = regular
     ? { placement: "removed", reason: "You chose not to pay this one.", payCode: SUI_OWNER_SKIPPED, payReason: null, retryAt: null, neededUsd: null }
@@ -429,6 +430,17 @@ export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, it
     regular ? `You chose not to pay ${item.payeeName} (${item.forWhat}) this time.` : `You chose not to pay ${item.payeeName} (${item.forWhat}) now. It comes back on the next payday.`,
     { itemId },
   );
+  return regular ? "period" : item.invoiceId ? "invoice" : "one_off";
+}
+
+/** The moment `day` (YYYY-MM-DD) starts in `timeZone`: the business's own midnight. */
+function startOfLocalDay(day: string, timeZone: string): Date {
+  const [y, m, d] = day.split("-").map(Number);
+  const midnightUtc = Date.UTC(y, m - 1, d);
+  // The zone's offset near that midnight, read again at the first guess in case summer time changes overnight.
+  const offsetMin = (at: number) => suiTzShifted(timeZone, new Date(at)) - 840;
+  const guess = midnightUtc - offsetMin(midnightUtc) * 60_000;
+  return new Date(midnightUtc - offsetMin(guess) * 60_000);
 }
 
 /**

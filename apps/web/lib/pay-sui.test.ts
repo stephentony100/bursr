@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAccount, ActionOutcome, ActionRequest } from "./agent-account";
 import type { Payout } from "./domain";
-import { payItem } from "./pay";
+import { payItem, waitForOwner } from "./pay";
 import { telegramOwnerSession } from "./owner";
 import { retryPayment } from "./owner-actions";
 import { getPlan, type PlanItemView } from "./plans";
@@ -383,5 +383,27 @@ describe("payItem, Sui edition", () => {
       expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
       expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "transient", payReason: message, attempts: 0, retryAt: later });
     });
+  });
+});
+
+describe("the agent never touches a payment the owner is making", () => {
+  const CLAIM = "owner_paying:unlisted|c0ffee|";
+
+  it("a stale 'planned' copy reaching payItem after the owner claimed it leaves the claim alone and pays nothing", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_ben", payeeName: "Ben", payout: sui(BEN), amountUsd: 20n * M });
+    // The owner claimed it ("Pay it yourself") after this copy was read.
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: CLAIM, retryAt: new Date(WED.getTime() + 5 * 60_000) } });
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("paying");
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: CLAIM, references: "[]" });
+  });
+
+  it("handing to the owner doesn't overwrite a claim either", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: CLAIM } });
+    expect(await waitForOwner(t.db, item, "unlisted", "Pay it yourself.")).toBe("paying");
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: CLAIM });
+    expect(await t.db.auditEvent.count({ where: { kind: "needs_owner" } })).toBe(0);
   });
 });

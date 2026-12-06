@@ -31,21 +31,36 @@ export function ownerPayKindFor(item: { kind: string; payPeriod: string | null }
 
 /** The owner's idempotency key for an item: never one of the agent's (`<id>:withdraw[:n]`, lib/pay.ts stepKey). */
 export const ownerPayKey = (itemId: string, attempts: number) => `${itemId}:owner:${attempts}`;
-export const payingCodeOf = (parkedCode: string) => `${SUI_OWNER_PAYING}${parkedCode.slice(SUI_OWNER_CODE.length)}`;
-export const parkedCodeOf = (payingCode: string) => `${SUI_OWNER_CODE}${payingCode.slice(SUI_OWNER_PAYING.length)}`;
+/**
+ * The claim's payCode: "owner_paying:<kind>|<claim>|<retryAt before, ms>". `<claim>` is the approval's correlation id,
+ * so every change to a claim (send, record, release) is conditional on that exact code: a stale approval (its claim
+ * lapsed and a newer approval took the payment) can never release or use the newer one's claim. The retryAt the item
+ * had when parked (a one-off skipped until payday) comes back when the claim is released.
+ */
+export const payingCodeOf = (parkedCode: string, claim: string, before: Date | null) =>
+  `${SUI_OWNER_PAYING}${parkedCode.slice(SUI_OWNER_CODE.length)}|${claim}|${before ? before.getTime() : ""}`;
+function claimOf(payingCode: string): { parked: string; before: Date | null } {
+  const [kind, , before] = payingCode.slice(SUI_OWNER_PAYING.length).split("|");
+  return { parked: `${SUI_OWNER_CODE}${kind}`, before: before && /^\d+$/.test(before) ? new Date(Number(before)) : null };
+}
+export const parkedCodeOf = (payingCode: string) => claimOf(payingCode).parked;
 
 /** After the approval card runs out, how long its claim is kept: a submit already under way writes its digest well within it. */
 export const OWNER_CLAIM_GRACE_MS = 60_000;
 
 const ALREADY_PAID = "already-paid:";
 
-/** Claims a parked payment for the owner's approval. Only from parked, so only one approval can hold it. */
-export async function claimOwnerPay(db: PrismaClient, itemId: string, parkedCode: string, until: Date): Promise<boolean> {
+/**
+ * Claims a parked payment for the owner's approval `claim` (its correlation id). Only from parked as read (code and
+ * retryAt), so only one approval can hold it. The claim's payCode, or null when it was taken or changed.
+ */
+export async function claimOwnerPay(db: PrismaClient, itemId: string, parked: { code: string; retryAt: Date | null }, claim: string, until: Date): Promise<string | null> {
+  const payingCode = payingCodeOf(parked.code, claim, parked.retryAt);
   const { count } = await db.planItem.updateMany({
-    where: { id: itemId, placement: "in", payStatus: "waiting", payCode: parkedCode },
-    data: { payStatus: "paying", payCode: payingCodeOf(parkedCode), retryAt: until, references: "[]" },
+    where: { id: itemId, placement: "in", payStatus: "waiting", payCode: parked.code, retryAt: parked.retryAt },
+    data: { payStatus: "paying", payCode: payingCode, retryAt: until, references: "[]" },
   });
-  return count === 1;
+  return count === 1 ? payingCode : null;
 }
 
 /** Right before sending: the transaction's reference goes on the claim, so from now on only the network decides. False when the claim was lost. */
@@ -61,7 +76,7 @@ export async function markOwnerPaySending(db: PrismaClient, itemId: string, payi
 export async function releaseOwnerPay(db: PrismaClient, itemId: string, payingCode: string, { unsentOnly = false }: { unsentOnly?: boolean } = {}): Promise<boolean> {
   const { count } = await db.planItem.updateMany({
     where: { id: itemId, payStatus: "paying", payCode: payingCode, ...(unsentOnly ? { references: "[]" } : {}) },
-    data: { payStatus: "waiting", payCode: parkedCodeOf(payingCode), retryAt: null, references: "[]" },
+    data: { payStatus: "waiting", payCode: claimOf(payingCode).parked, retryAt: claimOf(payingCode).before, references: "[]" },
   });
   return count === 1;
 }
@@ -131,7 +146,7 @@ export async function settleOwnerPays(
       if (row.retryAt && row.retryAt.getTime() < now.getTime()) {
         await db.planItem.updateMany({
           where: { id: row.id, payStatus: "paying", payCode: code, references: "[]", retryAt: { lt: now } },
-          data: { payStatus: "waiting", payCode: parkedCodeOf(code), retryAt: null },
+          data: { payStatus: "waiting", payCode: claimOf(code).parked, retryAt: claimOf(code).before },
         });
       }
       continue;

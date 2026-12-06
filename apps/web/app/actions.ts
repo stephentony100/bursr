@@ -887,8 +887,8 @@ export async function paidOutsideAction(_prev: FormResult, f: FormData): Promise
 export async function skipOwnerPaymentAction(_prev: FormResult, f: FormData): Promise<FormResult> {
   return run(async () => {
     suiOnly();
-    await skipOwnerPayment(await appDb(), await requireOwner(), text(f, "itemId"));
-    return "Skipped. Nothing was paid, and it won't come back.";
+    const kind = await skipOwnerPayment(await appDb(), await requireOwner(), text(f, "itemId"));
+    return kind === "period" ? "Skipped this week." : kind === "invoice" ? "Skipped for now. It comes back next payday." : "Skipped for now.";
   });
 }
 

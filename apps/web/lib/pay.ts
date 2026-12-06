@@ -13,7 +13,18 @@ import { chainName } from "./tokens";
 import { friendlyError } from "./errors";
 import { isNairaPayout } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { effectiveSuiRoute, isSuiOwnerCode, SUI_NOT_YET, suiOwnerCode, suiPastReason, suiRoute, type SuiOwnerKind, type SuiRoute } from "./sui-route";
+import {
+  effectiveSuiRoute,
+  isSuiOwnerCode,
+  isSuiOwnerPayingCode,
+  SUI_NOT_YET,
+  SUI_OWNER_PAYING,
+  suiOwnerCode,
+  suiPastReason,
+  suiRoute,
+  type SuiOwnerKind,
+  type SuiRoute,
+} from "./sui-route";
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 
 // Pays an approved plan, item by item, through the agent account
@@ -117,14 +128,34 @@ export async function suiAgentRoute(db: PrismaClient, item: PlanItemView, now = 
 type ItemWords = Pick<PlanItemView, "id" | "payeeName" | "amountUsd" | "forWhat">;
 
 /**
+ * The agent may change an item only while it is "planned" or "waiting" and not one the owner is paying ("Pay it
+ * yourself" claims it as "paying", "owner_paying:…", lib/sui-owner-pay.ts). Every agent write that could cross the
+ * owner's claim is conditional on this, so a stale copy of an item can't overwrite it.
+ */
+const AGENT_MAY_CHANGE = {
+  payStatus: { in: ["planned", "waiting"] },
+  OR: [{ payCode: null }, { NOT: { payCode: { startsWith: SUI_OWNER_PAYING } } }],
+};
+
+/** The agent's own try ("paying" with no owner claim) may also be handed to the owner, e.g. after the vault refused it. */
+const AGENT_MAY_HAND_OVER = { ...AGENT_MAY_CHANGE, payStatus: { in: ["planned", "waiting", "paying"] } };
+
+async function statusNow(db: PrismaClient, id: string): Promise<PlanItemView["payStatus"]> {
+  const row = await db.planItem.findUnique({ where: { id }, select: { payStatus: true } });
+  return (row?.payStatus ?? "planned") as PlanItemView["payStatus"];
+}
+
+/**
  * Hands a payment to the owner in plain words (Sui: lib/sui-route.ts), parked as `owner:<kind>`: not failed, never
  * tried or routed again by the agent, so it can't pay what the owner may have paid another way. Said once.
  */
-export async function waitForOwner(db: PrismaClient, item: ItemWords, kind: SuiOwnerKind, reason: string): Promise<"waiting"> {
+export async function waitForOwner(db: PrismaClient, item: ItemWords, kind: SuiOwnerKind, reason: string): Promise<PlanItemView["payStatus"]> {
   const code = suiOwnerCode(kind);
   const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, payReason: true } });
   if (row?.payStatus === "waiting" && row.payCode === code && row.payReason === reason) return "waiting";
-  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: code, payReason: reason, retryAt: null, neededUsd: null } });
+  // Never over the owner's claim (or anything past waiting): then it stays as it is.
+  const { count } = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_HAND_OVER }, data: { payStatus: "waiting", payCode: code, payReason: reason, retryAt: null, neededUsd: null } });
+  if (count === 0) return statusNow(db, item.id);
   await db.auditEvent.create({
     data: {
       kind: "needs_owner",
@@ -137,9 +168,9 @@ export async function waitForOwner(db: PrismaClient, item: ItemWords, kind: SuiO
 }
 
 /** Regular pay for a week or month that hasn't come yet: not the owner's, nothing to say; the agent checks each run. */
-async function waitForItsPeriod(db: PrismaClient, item: ItemWords, reason: string): Promise<"waiting"> {
-  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: SUI_NOT_YET, payReason: reason, retryAt: null, neededUsd: null } });
-  return "waiting";
+async function waitForItsPeriod(db: PrismaClient, item: ItemWords, reason: string): Promise<PlanItemView["payStatus"]> {
+  const { count } = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { payStatus: "waiting", payCode: SUI_NOT_YET, payReason: reason, retryAt: null, neededUsd: null } });
+  return count === 0 ? statusNow(db, item.id) : "waiting";
 }
 
 /** The idempotency key of a payment step: it changes only after a try that certainly sent nothing (payItem). */
@@ -235,7 +266,9 @@ export async function payItem(
 ): Promise<PlanItemView["payStatus"]> {
   // People paid in naira to a bank: only the owner pays them, all at once (lib/ramp-orders.ts startNairaPayouts).
   if (isNairaPayout(item.payout)) return item.payStatus;
-  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true, payCode: true } });
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true, payCode: true, payStatus: true } });
+  // The copy passed in may be stale: only a payment still planned or waiting, and not one the owner is paying, is tried.
+  if (row && (!["planned", "waiting"].includes(row.payStatus) || isSuiOwnerPayingCode(row.payCode))) return row.payStatus as PlanItemView["payStatus"];
   const attempts = row?.attempts ?? 0;
   // Keys change only after a try that certainly sent nothing, so an unclear result is always replayed, never repeated.
   const key = (step: string) => stepKey(item.id, attempts, step);
@@ -366,7 +399,9 @@ export async function payItem(
       return stop({ kind: "payee", message: `${item.payeeName}'s Stellar wallet can't receive USDC yet. Ask them to add USDC to it (in Freighter: Manage assets, then add USDC by Circle). I'll check again every day.` });
     }
 
-    await db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying" } });
+    // Taken for this try only if nothing else took it since (the owner's own payment above all).
+    const taken = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { payStatus: "paying" } });
+    if (taken.count === 0) return statusNow(db, item.id);
     const references: string[] = [];
     let amountSent = amountOut;
     const status = account.backend === "agent-api" ? await account.status() : null;

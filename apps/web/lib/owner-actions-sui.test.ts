@@ -5,6 +5,7 @@ import { adminStats } from "./admin";
 import { needsYou } from "./agent/view";
 import { letAgentTryAgain, markPaidOutside, NotOwnerError, skipOwnerPayment } from "./owner-actions";
 import { dueKeyTaken, handledDueKeys, handledInvoiceIds } from "./plans";
+import { paymentStatus } from "./payment-status";
 import { statementCsv, statementLines } from "./statement";
 import { monthFacts, plainSummary } from "./summary";
 import { suiUsdcToken } from "./sui-network";
@@ -94,7 +95,7 @@ describe("a payment handed to the owner, Sui edition", () => {
 
   it("'Not this time' on regular pay: that week is skipped for good, so it doesn't come back", async () => {
     const item = await parkedAdaPast();
-    await skipOwnerPayment(t.db, owner, item.id, NOW);
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("period");
     expect(await row(item.id)).toMatchObject({ placement: "removed", payCode: "owner_skipped", reason: "You chose not to pay this one.", retryAt: null });
     expect(await t.db.auditEvent.findFirst({ where: { kind: "plan_item_removed" } })).toMatchObject({ message: "You chose not to pay Ada (Weekly pay) this time." });
     const muchLater = new Date("2027-06-01T00:00:00Z");
@@ -123,7 +124,7 @@ describe("a payment handed to the owner, Sui edition", () => {
         payReason: "Cy isn't on your wallet's approved list yet.",
       },
     });
-    await skipOwnerPayment(t.db, owner, item.id, NOW);
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("invoice");
     // Friday 11 Dec is the next payday (Wednesday 9 Dec now).
     const payday = new Date("2026-12-11T00:00:00Z");
     expect(await row(item.id)).toMatchObject({ placement: "removed", payCode: "owner_skipped", retryAt: payday });
@@ -139,11 +140,31 @@ describe("a payment handed to the owner, Sui edition", () => {
 
   it("'Not this time' on a one-off: it waits, out of 'Needs you', and comes back there on the next payday", async () => {
     const item = await parkedCy();
-    await skipOwnerPayment(t.db, owner, item.id, NOW);
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("one_off");
     const payday = new Date("2026-12-11T00:00:00Z");
     expect(await row(item.id)).toMatchObject({ placement: "in", payStatus: "waiting", payCode: "owner:unlisted", retryAt: payday });
     expect((await needsYou(t.db, NOW)).map((n) => n.itemId)).not.toContain(item.id);
     expect((await needsYou(t.db, payday)).map((n) => n.itemId)).toContain(item.id);
+  });
+
+  it("'the next payday' is the business's own midnight, not UTC's", async () => {
+    const b = await t.db.business.findUniqueOrThrow({ where: { id: "main" } });
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...JSON.parse(b.rules), timeZone: "Africa/Lagos" }) } });
+    const item = await parkedCy();
+    await skipOwnerPayment(t.db, owner, item.id, NOW);
+    // Midnight starting Friday 11 Dec in Lagos (UTC+1) is 23:00 UTC on Thursday.
+    expect((await row(item.id)).retryAt).toEqual(new Date("2026-12-10T23:00:00Z"));
+  });
+
+  it("the chat card's words: paid outside Bursr, and waiting for the owner's approval", async () => {
+    const outside = await parkedAdaPast();
+    await markPaidOutside(t.db, owner, outside.id, NOW);
+    expect(await paymentStatus(t.db, outside.id)).toEqual({ status: "paid", text: "Marked as paid outside Bursr.", receipt: null });
+    const cy = await parkedCy();
+    await t.db.planItem.update({ where: { id: cy.id }, data: { payStatus: "paying", payCode: "owner_paying:unlisted|c1|" } });
+    expect(await paymentStatus(t.db, cy.id)).toEqual({ status: "waiting", text: "Waiting for your approval.", receipt: null });
+    await t.db.planItem.update({ where: { id: cy.id }, data: { references: JSON.stringify(["d@1"]) } });
+    expect((await paymentStatus(t.db, cy.id)).status).toBe("sending");
   });
 
   it("paid outside Bursr: shown in Records as such, but not in the statement, the month's 'Bursr paid' or admin totals", async () => {

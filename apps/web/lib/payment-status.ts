@@ -6,6 +6,7 @@ import { isNairaPayout } from "./naira-payee";
 import { isStellarEdition } from "./stellar-owner";
 import { stellarExpertTx } from "./stellar-vault";
 import { getAccountRecord } from "./store";
+import { isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE } from "./sui-route";
 
 // The chat card's live line for a payment it started. "Sending…" only when
 // nothing stands in its way: the reasons the agent skips a payment are the
@@ -19,6 +20,9 @@ export async function paymentStatus(db: PrismaClient, itemId: string): Promise<P
   const i = await db.planItem.findFirst({ where: { id: itemId } });
   if (!i) return { status: "failed", text: "I can't find this payment.", receipt: null };
   const waiting = (text: string): PaymentStatus => ({ status: "waiting", text, receipt: null });
+  if (i.payStatus === "delivered" && i.payCode === SUI_OWNER_OUTSIDE) return { status: "paid", text: "Marked as paid outside Bursr.", receipt: null };
+  // Sui: the owner's own approval is open, nothing sent yet.
+  if (i.payStatus === "paying" && isSuiOwnerPayingCode(i.payCode) && i.references === "[]") return waiting("Waiting for your approval.");
   if (i.payStatus === "delivered") {
     const hash = txFrom(i.references);
     const receipt = hash && isStellarEdition() ? stellarExpertTx(hash) : null;

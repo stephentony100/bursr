@@ -50,6 +50,8 @@ const h = vi.hoisted(() => ({
   gasUsed: { computationCost: "1000000", storageCost: "2000000", storageRebate: "0" },
   /** The vault as the network has it (a stand-in readVault / readVaultOrders read). */
   chain: null as unknown as Chain,
+  /** Build transactions with no expiry (maxEpochOf gives null). */
+  noExpiry: false,
 }));
 
 vi.mock("./sui", async (importOriginal) => {
@@ -62,6 +64,7 @@ vi.mock("./sui", async (importOriginal) => {
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         data.gasData.price ??= "1000";
+        if (h.noExpiry) data.expiration = { $kind: "None", None: true };
         data.expiration ??= {
           $kind: "ValidDuring",
           ValidDuring: { minEpoch: "10", maxEpoch: "11", minTimestamp: null, maxTimestamp: null, chain: CHAIN, nonce: 7 },
@@ -175,6 +178,7 @@ beforeEach(async () => {
   h.transactionNotFound.mockReset();
   h.transactionNotFound.mockResolvedValue("unknown");
   h.gasUsed = { computationCost: "1000000", storageCost: "2000000", storageRebate: "0" };
+  h.noExpiry = false;
   h.chain = { payees: [], per: 0n, weekly: 0n, tz: 0, frozen: false, balance: 0n, orders: {} };
   h.readVault.mockImplementation(async (id: string) => ({
     id,
@@ -982,7 +986,7 @@ describe("pay it yourself", () => {
     expect(u64(pure(amount))).toBe(50_000_000n);
 
     // Marked as being paid by the owner, so the agent's loop skips it.
-    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: "owner_paying:past", references: "[]" });
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: expect.stringMatching(/^owner_paying:past\|/), references: "[]" });
   });
 
   it("pay_owner: owner_pay(vault, key, to, amount) for a one-off to an address not on the list", async () => {
@@ -1036,7 +1040,7 @@ describe("pay it yourself", () => {
     h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
     const sig = await sign(p);
     await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: sig })).resolves.toEqual({ state: "unknown", digest: digestOf(p) });
-    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: "owner_paying:past", references: JSON.stringify([`${digestOf(p)}@11`]) });
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: expect.stringMatching(/^owner_paying:past\|/), references: JSON.stringify([`${digestOf(p)}@11`]) });
     // Not the owner's to pay again while it is checked.
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(/being paid/);
 
@@ -1174,7 +1178,7 @@ describe("pay it yourself", () => {
     expect((await row(item.id)).payStatus).toBe("waiting");
   });
 
-  it("the wallet shows a later week paid, but Bursr has no payment for this one: allowed, and the summary says so", async () => {
+  it("the wallet shows a later week paid (not this one), and Bursr has no payment for this one: allowed, and the summary says so", async () => {
     const item = await parked();
     h.chain.orders[ids.ada] = { ...h.chain.orders[ids.ada], paid: true, lastPeriod: week("2026-12-07") };
     const p = await prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id });
@@ -1183,10 +1187,61 @@ describe("pay it yourself", () => {
     );
   });
 
-  it("a week the wallet can't pay yet (two ahead) is refused before anything is built", async () => {
-    const item = await parked({ payPeriod: "2026-12-21", payCode: "owner:mismatch" });
-    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("That week hasn't started yet, so it can't be paid now.");
+  it("a week that hasn't started (next week, or later) is refused: paying ahead would push the agent's week into the past", async () => {
+    for (const payPeriod of ["2026-12-14", "2026-12-21"]) {
+      const item = await parked({ payPeriod, payCode: "owner:mismatch" });
+      await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("The agent will pay this when that week starts.");
+      expect((await row(item.id)).payStatus).toBe("waiting");
+    }
+  });
+
+  it("the wallet shows exactly this week paid, even with no payment in Bursr: refused", async () => {
+    const item = await parked();
+    h.chain.orders[ids.ada] = { ...h.chain.orders[ids.ada], paid: true, lastPeriod: week(LAST_WEEK) };
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
     expect((await row(item.id)).payStatus).toBe("waiting");
+  });
+
+  it("a payment for the same week already on its way (being paid, or tried with a reference) is refused", async () => {
+    const item = await parked();
+    const base = { planId: item.planId, kind: "wages", payeeId: ids.ada, payeeName: "Ada", forWhat: "Weekly pay", amountUsd: usd(50), payout: payout(ADA_SUI), placement: "in", payPeriod: LAST_WEEK };
+    const twin = await t.db.planItem.create({ data: { ...base, payStatus: "paying" } });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
+    await t.db.planItem.update({ where: { id: twin.id }, data: { payStatus: "waiting", payCode: "transient", references: JSON.stringify(["d@1"]) } });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
+    // One that only waits (nothing sent) doesn't stop it.
+    await t.db.planItem.update({ where: { id: twin.id }, data: { references: "[]" } });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).resolves.toMatchObject({ kind: "pay_order_owner" });
+  });
+
+  it("a transaction with no expiry is never sponsored: its reference must always be checkable", async () => {
+    const item = await parked();
+    h.noExpiry = true;
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Couldn't prepare this. Try again.");
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+  });
+
+  it("a one-off skipped until payday keeps that date when an approval of it is cancelled or runs out", async () => {
+    const later = new Date("2026-12-11T00:00:00Z");
+    const item = await benOneOff();
+    await t.db.planItem.update({ where: { id: item.id }, data: { retryAt: later } });
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_owner", { itemId: item.id });
+    await cancelSuiOwnerTx(t.db, owner, p.correlationId);
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", retryAt: later });
+    await prepareSuiOwnerTx(t.db, owner, "pay_owner", { itemId: item.id });
+    await settleOwnerPays(t.db, { now: new Date(WED.getTime() + 6 * 60_000) });
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", retryAt: later });
+  });
+
+  it("cancelling an old approval never releases a newer one's hold on the payment", async () => {
+    const item = await parked();
+    const old = await prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id });
+    // The old one's hold lapsed, and a new approval took the payment.
+    vi.setSystemTime(WED.getTime() + 3 * 60_000);
+    await settleOwnerPays(t.db, { now: new Date(WED.getTime() + 6 * 60_000) });
+    await prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id });
+    await cancelSuiOwnerTx(t.db, owner, old.correlationId);
+    expect((await row(item.id)).payStatus).toBe("paying");
   });
 
   it("only USDC to a Sui address can be paid from the wallet; not someone paid another way", async () => {
