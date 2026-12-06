@@ -3,9 +3,8 @@ import { normalizeSuiAddress } from "@mysten/sui/utils";
 import type { Payee, Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
-import { isNairaPayout } from "./naira-payee";
 import { suiUsdcToken } from "./sui-network";
-import { suiOwnerCode } from "./sui-route";
+import { suiOrderMax, suiOwnerCode } from "./sui-route";
 import { suiTzShifted } from "./sui-vault";
 
 // What the Sui vault holds beyond a Policy (standing orders and the time zone),
@@ -47,9 +46,6 @@ export function suiPayees(policy: Policy): string[] {
   return [...new Set(list.filter((d) => "chain" in d && d.chain === "sui").map((d) => normalizeSuiAddress(d.address)))];
 }
 
-/** Headroom on the standing order of someone paid on another chain, for 1Click's fee (owner decision, M4 plan): 3%. */
-export const SUI_OTHER_CHAIN_HEADROOM_PCT = 3n;
-
 /**
  * The standing orders the owner's people call for: everyone with weekly or
  * monthly pay, on any payout (the agent pays an order to whatever address the
@@ -64,9 +60,7 @@ export function suiOrdersFor(payees: Payee[]): SuiChainState["orders"] {
   const orders: SuiChainState["orders"] = {};
   for (const p of payees) {
     if (!p.recurring || p.oneTime) continue;
-    const pay = rescale(BigInt(p.recurring.amountUsd), USD_DECIMALS, usdc.decimals);
-    const otherChain = p.payout.token.chain !== "sui" && !isNairaPayout(p.payout);
-    const max = otherChain ? (pay * (100n + SUI_OTHER_CHAIN_HEADROOM_PCT) + 99n) / 100n : pay;
+    const max = suiOrderMax(p.payout, BigInt(p.recurring.amountUsd), usdc.decimals);
     if (max <= 0n) continue;
     orders[p.id] = { kind: p.recurring.every === "week" ? 0 : 1, max: max.toString() };
   }

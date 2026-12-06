@@ -195,7 +195,15 @@ export interface LiveSuiQuote {
   /** The request as 1Click echoed it: where the money really goes, and where refunds go. Null if it didn't say. */
   echo: QuoteRequestEcho | null;
   correlationId: string | null;
+  /** 1Click's signature over the quote for this deposit address, and the timestamp it derived the address from. */
+  signature: string | null;
+  timestamp: string | null;
   timeEstimateSec: number;
+  /**
+   * The whole answer as 1Click sent it. OpenAPI QuoteResponse.signature: "Must be saved on the client side (along with
+   * the whole quote) in order to resolve any disputes or mistakes." lib/pay.ts keeps it on the item and in its record.
+   */
+  raw: QuoteResponse;
 }
 
 export type LiveSuiQuoteResult = { ok: true; quote: LiveSuiQuote } | { ok: false; reason: string };
@@ -220,6 +228,8 @@ export async function liveQuoteFromSui(
 ): Promise<LiveSuiQuoteResult> {
   if (!onSuiMainnet()) return { ok: false, reason: ONECLICK_MAINNET_ONLY };
   if (amountOut <= 0n) return { ok: false, reason: "Nothing to pay." };
+  // A live quote hands out where money goes: only over a secure connection.
+  if (!isHttps(readEnv().ONECLICK_BASE_URL)) return { ok: false, reason: "Bursr only asks the exchange service for a live price over a secure connection (https)." };
   const deadline = new Date(now.getTime() + SUI_QUOTE_DEADLINE_MS).toISOString();
   let res: QuoteResponse;
   try {
@@ -258,9 +268,20 @@ export async function liveQuoteFromSui(
       deadline: q.deadline ?? deadline,
       echo: res.quoteRequest ?? null,
       correlationId: res.correlationId ?? null,
+      signature: res.signature ?? null,
+      timestamp: res.timestamp ?? null,
       timeEstimateSec: q.timeEstimate ?? 60,
+      raw: res,
     },
   };
+}
+
+function isHttps(url: string): boolean {
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /** The 1Click error's own message when it sent one, else the HTTP one. */

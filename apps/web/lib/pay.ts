@@ -201,6 +201,10 @@ interface SavedLiveQuote {
   deadline: string;
   echo: LiveSuiQuote["echo"];
   correlationId: string | null;
+  /** 1Click's signed quote, kept whole ("Must be saved on the client side ... to resolve any disputes"). */
+  signature: string | null;
+  timestamp: string | null;
+  raw: LiveSuiQuote["raw"];
   timeEstimateSec: number;
 }
 
@@ -340,7 +344,7 @@ async function markPaidEarlier(
       kind: "payment_sent",
       actor: "agent",
       message: `Sent ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}): my earlier try had gone through.`,
-      data: JSON.stringify({ itemId: item.id, references }),
+      data: JSON.stringify({ itemId: item.id, references, ...(live ? { quote: live.raw } : {}) }),
     },
   });
   return "sent";
@@ -469,7 +473,10 @@ export async function payItem(
       return stop({ kind: "budget", message: "Your weekly limit is used up. I'll pay it when the limit refills.", until: usage.weekResetsAt });
     }
 
-    // Taken for this try, and the quote saved with its key, in one step, before anything is paid.
+    // Taken for this try, and the quote saved with its key, in one step, before anything is paid. Only a payment still
+    // "planned" or "waiting" can be taken (AGENT_MAY_CHANGE), so of two runs that both got a fresh quote for the same
+    // key, only the first saves and pays its quote; the other finds it "paying" and stops. A saved quote is never
+    // overwritten under its own key: a later try under that key reuses it (above), and only a new key saves another.
     const taken = await db.planItem.updateMany({
       where: { id: item.id, ...AGENT_MAY_CHANGE },
       data: { payStatus: "paying", ...(reused ? {} : { quote: withLiveQuote(saved?.quote, live, k, now) }) },
@@ -512,7 +519,8 @@ export async function payItem(
         kind: "payment_sent",
         actor: "agent",
         message: `Sent ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}) in ${token.symbol} on ${chainName(token.chain)}, through NEAR Intents.`,
-        data: JSON.stringify({ itemId: item.id, references }),
+        // 1Click's signed quote, whole, in the payment's record: it outlives the item's own copy (a later try replaces that).
+        data: JSON.stringify({ itemId: item.id, references, quote: live.raw }),
       },
     });
     return "sent";
@@ -693,6 +701,23 @@ async function alreadyPaidForPeriod(db: PrismaClient, item: PlanItemView): Promi
     ? await db.planItem.findFirst({ where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: { in: ["sent", "delivered"] } }, select: { id: true } })
     : null;
   if (!paid) {
+    // Through 1Click, this week's payment went out and came back (refunded, or this item's own earlier try): the vault
+    // counts that week as paid, so the agent can't pay it again. (Paying a refunded week through a fresh checked quote
+    // is a mainnet-milestone follow-up.)
+    const cameBack = item.payPeriod
+      ? await db.planItem.findFirst({
+          where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id, references: { contains: ONECLICK_REF } }] },
+          select: { id: true },
+        })
+      : null;
+    if (cameBack) {
+      return waitForOwner(
+        db,
+        item,
+        "past",
+        `The money for this ${period} came back because the exchange service couldn't deliver it. The agent can't pay this ${period} again: pay them another way, then mark it paid.`,
+      );
+    }
     return waitForOwner(db, item, "past", `The agent can't pay this ${period} any more because a later ${period} was already paid. Pay it yourself.`);
   }
   const reason = `Already paid for that ${period}.`;
@@ -727,53 +752,63 @@ export async function payApprovedPlan(db: PrismaClient, account: AgentAccount, p
 export async function refreshLivePayments(db: PrismaClient, account: AgentAccount) {
   const sent = await db.planItem.findMany({ where: { payStatus: "sent" } });
   for (const i of sent) {
-    const refs = JSON.parse(i.references) as string[];
-    const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith("tx:"));
-    const last = ids.at(-1);
-    if (!last) continue;
-    let o: Outcome;
-    if (last.startsWith(ONECLICK_REF)) {
-      // Through 1Click (Sui, other chains): the vault's payment to the deposit address first (if it failed, nothing was
-      // sent), then 1Click's delivery.
-      const vaultPaid = ids.length > 1 ? await account.outcome(ids[ids.length - 2]) : null;
-      if (vaultPaid?.state === "pending") continue;
-      o = vaultPaid && vaultPaid.state !== "done" ? vaultPaid : await account.outcome(last);
-      // Spec §5: a delivery that doesn't match the saved details freezes the agent and tells the owner.
-      const payout = JSON.parse(i.payout) as Payout;
-      if (o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
-        await stopForDeliveryMismatch(db, account, i, refs, o);
-        continue;
-      }
-    } else {
-      o = await account.outcome(last);
+    try {
+      await refreshOne(db, account, i);
+    } catch (e) {
+      // One status that can't be read (a 404, a timeout) leaves that payment "sent" for the next check; the rest go on.
+      console.error(`[bursar] couldn't check payment ${i.id}:`, e instanceof Error ? e.message : String(e));
     }
-    if (o.state === "pending") continue;
-    const next = o.state === "done" ? "delivered" : o.state === "refunded" ? "refunded" : "failed";
-    // What actually arrived settles the real network fee; if the estimate was low, say so plainly.
-    let payReason = o.state === "done" ? null : (o.reason ?? null);
-    let networkFee = i.networkFee;
-    if (o.state === "done" && o.amountOut !== undefined && i.networkFee !== null) {
-      const token = (JSON.parse(i.payout) as Payout).token;
-      const owed = amountOutFor(BigInt(i.amountUsd), token);
-      const withdrawn = BigInt(i.amountReceived ?? owed.toString()) + BigInt(i.networkFee);
-      networkFee = (withdrawn - o.amountOut).toString();
-      if (o.amountOut < owed) {
-        const got = formatUsd(rescale(o.amountOut, token.decimals, USD_DECIMALS));
-        payReason = `They received ${got} of ${formatUsd(BigInt(i.amountUsd))}: the network fee was a little higher than estimated.`;
-      }
-    }
-    await db.planItem.update({
-      where: { id: i.id },
-      data: {
-        payStatus: next,
-        payReason,
-        networkFee,
-        amountReceived: o.amountOut !== undefined ? o.amountOut.toString() : i.amountReceived,
-        references: JSON.stringify(o.txHash ? [...refs, `tx:${o.txHash}`] : refs),
-      },
-    });
   }
   await closeFinishedPlans(db);
+}
+
+/** Where one sent payment stands now, recorded on it (refreshLivePayments). Throws when the account can't be read. */
+async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<ReturnType<PrismaClient["planItem"]["findMany"]>>[number]) {
+  const refs = JSON.parse(i.references) as string[];
+  const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith("tx:"));
+  const last = ids.at(-1);
+  if (!last) return;
+  let o: Outcome;
+  if (last.startsWith(ONECLICK_REF)) {
+    // Through 1Click (Sui, other chains): the vault's payment to the deposit address first (if it failed, nothing was
+    // sent), then 1Click's delivery.
+    const vaultPaid = ids.length > 1 ? await account.outcome(ids[ids.length - 2]) : null;
+    if (vaultPaid?.state === "pending") return;
+    o = vaultPaid && vaultPaid.state !== "done" ? vaultPaid : await account.outcome(last);
+    // Spec §5: a delivery that doesn't match the saved details freezes the agent and tells the owner.
+    const payout = JSON.parse(i.payout) as Payout;
+    if (o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
+      await stopForDeliveryMismatch(db, account, i, refs, o);
+      return;
+    }
+  } else {
+    o = await account.outcome(last);
+  }
+  if (o.state === "pending") return;
+  const next = o.state === "done" ? "delivered" : o.state === "refunded" ? "refunded" : "failed";
+  // What actually arrived settles the real network fee; if the estimate was low, say so plainly.
+  let payReason = o.state === "done" ? null : (o.reason ?? null);
+  let networkFee = i.networkFee;
+  if (o.state === "done" && o.amountOut !== undefined && i.networkFee !== null) {
+    const token = (JSON.parse(i.payout) as Payout).token;
+    const owed = amountOutFor(BigInt(i.amountUsd), token);
+    const withdrawn = BigInt(i.amountReceived ?? owed.toString()) + BigInt(i.networkFee);
+    networkFee = (withdrawn - o.amountOut).toString();
+    if (o.amountOut < owed) {
+      const got = formatUsd(rescale(o.amountOut, token.decimals, USD_DECIMALS));
+      payReason = `They received ${got} of ${formatUsd(BigInt(i.amountUsd))}: the network fee was a little higher than estimated.`;
+    }
+  }
+  await db.planItem.update({
+    where: { id: i.id },
+    data: {
+      payStatus: next,
+      payReason,
+      networkFee,
+      amountReceived: o.amountOut !== undefined ? o.amountOut.toString() : i.amountReceived,
+      references: JSON.stringify(o.txHash ? [...refs, `tx:${o.txHash}`] : refs),
+    },
+  });
 }
 
 /** PlanItem.payCode of a payment 1Click delivered somewhere other than the saved details (lib/agent/engine.ts says it its own way). */

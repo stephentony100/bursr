@@ -6,6 +6,7 @@ import { NIGERIAN_BANKS, PRACTICE_BANK } from "@/lib/banks";
 import { isNairaPayout, NAIRA_BANK, parseNairaAddress } from "@/lib/naira-payee";
 import { rampProvider } from "@/lib/ramp-orders";
 import { isStellarEdition } from "@/lib/stellar-owner";
+import { isSuiEdition } from "@/lib/sui-network";
 import { PayoutChoice, type PayoutOption } from "./payout-choice";
 
 const input = "mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2";
@@ -87,6 +88,7 @@ export function PayoutFields({ tokens, payee }: { tokens: PayoutToken[]; payee?:
       options={options}
       banks={[...(provider?.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS]}
       current={payee ? { token: payee.payout.token.assetId, address: payee.payout.address, memo: payee.payout.memo, ...(bank ?? {}) } : undefined}
+      memo={!isSuiEdition()}
     />
   );
 }

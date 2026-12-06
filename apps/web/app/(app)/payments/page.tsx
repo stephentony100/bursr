@@ -158,7 +158,7 @@ export default async function PlanPage() {
                           <SuiOwnerPay
                             itemId={i.id}
                             payKind={i.payout?.token.chain === "sui" && i.payout.token.assetId === suiUsdcToken().assetId ? ownerPayKindFor(i) : null}
-                            canRelease={i.payCode !== suiOwnerCode("past") && i.payCode !== suiOwnerCode("cross_chain_testnet")}
+                            canRelease={i.payCode !== suiOwnerCode("past") && i.payCode !== suiOwnerCode("cross_chain_testnet") && i.payCode !== suiOwnerCode("memo")}
                             compact
                           />
                         </div>

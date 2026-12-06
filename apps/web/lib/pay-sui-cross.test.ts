@@ -53,18 +53,23 @@ const DIGEST = "8Fq3mZ6bV1sYpXJr9t2u7wKcLdQe4hNgA5oRiTyUzE1x";
 const onTron: Payout = { token: USDT_TRON, address: TRON, memo: null };
 
 function liveQuote(over: Partial<LiveSuiQuote> = {}, echo: Record<string, string> = {}): LiveSuiQuoteResult {
+  const quoteRequest = { recipient: TRON, destinationAsset: USDT_TRON.assetId, originAsset: SUI_USDC_ONECLICK, refundTo: VAULT, ...echo };
+  const depositAddress = over.depositAddress ?? DEPOSIT;
   return {
     ok: true,
     quote: {
-      depositAddress: DEPOSIT,
+      depositAddress,
       depositMemo: null,
       amountIn: 51_000_000n,
       minAmountIn: 50_500_000n,
       amountOut: 50_000_000n,
       deadline: "2026-12-09T10:20:00.000Z",
-      echo: { recipient: TRON, destinationAsset: USDT_TRON.assetId, originAsset: SUI_USDC_ONECLICK, refundTo: VAULT, ...echo },
+      echo: quoteRequest,
       correlationId: "c0ffee",
+      signature: "ed25519:signed-by-1click",
+      timestamp: "2026-12-09T10:00:00.000Z",
       timeEstimateSec: 40,
+      raw: { correlationId: "c0ffee", timestamp: "2026-12-09T10:00:00.000Z", signature: "ed25519:signed-by-1click", quoteRequest, quote: { depositAddress, amountIn: "51000000", amountOut: "50000000" } },
       ...over,
     },
   };
@@ -147,6 +152,55 @@ describe("payItem, Sui edition: someone on another chain (mainnet)", () => {
       networkFee: "1000000",
     });
     expect(await savedLive(item.id)).toMatchObject({ key: `${item.id}:oneclick`, depositAddress: DEPOSIT, amountIn: "51000000" });
+  });
+
+  it("keeps 1Click's signed quote, whole, on the item and in its record ('Must be saved on the client side')", async () => {
+    const item = await tundeItem();
+    expect(await payItem(t.db, fakeAccount().account, item, noQuote, WED)).toBe("sent");
+    const live = (await savedLive(item.id)) as unknown as { signature: string; timestamp: string; correlationId: string; raw: { signature: string; quote: { depositAddress: string } } };
+    expect(live).toMatchObject({ signature: "ed25519:signed-by-1click", timestamp: "2026-12-09T10:00:00.000Z", correlationId: "c0ffee" });
+    expect(live.raw).toMatchObject({ signature: "ed25519:signed-by-1click", quote: { depositAddress: DEPOSIT } });
+    // The payment's record keeps it too, so it outlives a later try that replaces the item's quote.
+    const sent = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "payment_sent" } });
+    expect(JSON.parse(sent.data ?? "{}").quote).toMatchObject({ signature: "ed25519:signed-by-1click", correlationId: "c0ffee", quote: { depositAddress: DEPOSIT } });
+  });
+
+  it("a payout on another chain that needs a memo goes to the owner: no quote, nothing paid", async () => {
+    await t.db.payee.update({ where: { id: "p_tron" }, data: { payout: JSON.stringify({ ...onTron, memo: "123456" }) } });
+    const plan = await t.db.plan.create({
+      data: {
+        capLeftUsd: "0",
+        status: "approved",
+        items: { create: [{ kind: "wages", payeeId: "p_tron", payeeName: "Tunde", forWhat: "Weekly pay", amountUsd: usd(50), payout: JSON.stringify({ ...onTron, memo: "123456" }), placement: "in", payPeriod: "2026-12-07" }] },
+      },
+    });
+    const item = (await getPlan(t.db, plan.id))!.items[0];
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+    expect(h.liveQuote).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payCode: "owner:memo", payReason: "This payout needs a memo, which the exchange service can't carry. Pay it yourself." });
+  });
+
+  describe("a week whose money came back can't be paid again by the agent (one payment per week on the vault)", () => {
+    const REFUNDED_WEEK = "The money for this week came back because the exchange service couldn't deliver it. The agent can't pay this week again: pay them another way, then mark it paid.";
+    const periodPaid = () => fakeAccount(() => ({ status: "refused", refusal: { code: "period_already_paid", layer: "policy", message: "Already paid for that week or month." } }));
+
+    it("this payment's own earlier try went through 1Click and came back: the owner is told why, plainly", async () => {
+      const item = await tundeItem();
+      // Its first try was refunded; the owner asked to try again (lib/owner-actions.ts retryPayment keeps its references).
+      await t.db.planItem.update({ where: { id: item.id }, data: { attempts: 1, references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`]) } });
+      expect(await payItem(t.db, periodPaid().account, await view(item.id), noQuote, WED)).toBe("waiting");
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past", payReason: REFUNDED_WEEK });
+    });
+
+    it("another payment for the same week came back refunded: the same words", async () => {
+      const refunded = await tundeItem();
+      await t.db.planItem.update({ where: { id: refunded.id }, data: { payStatus: "refunded", references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`]) } });
+      const item = await tundeItem();
+      expect(await payItem(t.db, periodPaid().account, item, noQuote, WED)).toBe("waiting");
+      expect(await row(item.id)).toMatchObject({ payCode: "owner:past", payReason: REFUNDED_WEEK });
+    });
   });
 
   it("on testnet it stays with the owner, and no quote is asked for", async () => {
@@ -315,6 +369,23 @@ describe("following a payment through 1Click (refreshLivePayments)", () => {
   }
   const answers = (vault: Outcome, delivery: Outcome) => async (ref: string): Promise<Outcome> => (ref.startsWith("1click:") ? delivery : vault);
   const there = { recipient: TRON, asset: USDT_TRON.assetId };
+
+  it("one status check that fails (a 404, a timeout) doesn't stop the rest: that payment stays sent, the next is followed", async () => {
+    const broken = await sentItem();
+    h.liveQuote.mockResolvedValue(liveQuote({ depositAddress: DEPOSIT_2 }));
+    const next = await sentItem();
+    const { account, outcome } = fakeAccount();
+    outcome.mockImplementation(async (ref) => {
+      if (ref === `1click:${DEPOSIT}`) throw new Error("GET /v0/status → 404");
+      return ref.startsWith("1click:") ? { state: "done", txHash: "tronhash", deliveredTo: there } : { state: "done" };
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await refreshLivePayments(t.db, account);
+    expect(logged).toHaveBeenCalledWith(expect.any(String), "GET /v0/status → 404");
+    logged.mockRestore();
+    expect((await row(broken.id)).payStatus).toBe("sent");
+    expect((await row(next.id)).payStatus).toBe("delivered");
+  });
 
   it("checks the vault's payment, then 1Click's delivery: delivered, with the destination transaction", async () => {
     const item = await sentItem();

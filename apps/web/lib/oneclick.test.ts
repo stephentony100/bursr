@@ -102,9 +102,24 @@ describe("liveQuoteFromSui", () => {
         deadline: "2026-12-09T10:20:00.000Z",
         echo: { recipient: TRON, destinationAsset: USDT_TRON.assetId, originAsset: SUI_USDC_ONECLICK, refundTo: VAULT, swapType: "EXACT_OUTPUT" },
         correlationId: "c0ffee",
+        signature: "sig",
+        timestamp: NOW.toISOString(),
         timeEstimateSec: 40,
+        // The whole answer, as 1Click signed it: "Must be saved on the client side (along with the whole quote) in order to resolve any disputes".
+        raw: quoteResponse(),
       },
     });
+  });
+
+  it("asks for a live quote over https only", async () => {
+    h.network = "mainnet";
+    process.env.ONECLICK_BASE_URL = "http://1click.example";
+    try {
+      expect(await liveQuoteFromSui({ payout, amountOut: 50_000_000n, refundTo: VAULT }, NOW)).toMatchObject({ ok: false });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.ONECLICK_BASE_URL;
+    }
   });
 
   it("depositMode is a checked field: only SIMPLE or MEMO", () => {

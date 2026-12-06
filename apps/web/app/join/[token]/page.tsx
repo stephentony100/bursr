@@ -58,10 +58,12 @@ export default async function Join({ params }: { params: Promise<{ token: string
                 <input name="address" required spellCheck={false} autoComplete="off" className="num mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2 text-sm" />
                 <span className="mt-1 block font-normal text-muted">Copy it from your wallet app (&quot;Receive&quot;). Double-check the network matches.</span>
               </label>
-              <label className="block text-sm font-medium">
-                Memo <span className="font-normal text-muted">(only if your wallet or exchange gave you one)</span>
-                <input name="memo" autoComplete="off" className="num mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2 text-sm" />
-              </label>
+              {invite.memo && (
+                <label className="block text-sm font-medium">
+                  Memo <span className="font-normal text-muted">(only if your wallet or exchange gave you one)</span>
+                  <input name="memo" autoComplete="off" className="num mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2 text-sm" />
+                </label>
+              )}
             </ActionForm>
           </section>
         )}

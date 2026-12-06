@@ -660,12 +660,22 @@ describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit 
     expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", deliveredTo });
   });
 
-  it.each([
-    ["FAILED", "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet."],
-    ["INCOMPLETE_DEPOSIT", "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet."],
-  ])("%s is failed, plainly", async (s, reason) => {
-    h.getStatus.mockResolvedValue(status(s));
-    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "failed", reason, deliveredTo });
+  it("FAILED is failed, plainly", async () => {
+    h.getStatus.mockResolvedValue(status("FAILED"));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({
+      state: "failed",
+      reason: "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet.",
+      deliveredTo,
+    });
+  });
+
+  it("INCOMPLETE_DEPOSIT is refunded: 1Click sends a short deposit back to the vault", async () => {
+    h.getStatus.mockResolvedValue(status("INCOMPLETE_DEPOSIT"));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({
+      state: "refunded",
+      reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.",
+      deliveredTo,
+    });
   });
 
   it.each(["PENDING_DEPOSIT", "KNOWN_DEPOSIT_TX", "PROCESSING"])("%s is still on its way", async (s) => {

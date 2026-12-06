@@ -124,6 +124,16 @@ export function normaliseAddress(address: string): string {
   return EVM_ADDRESS.test(a) ? a.toLowerCase() : a;
 }
 
+/**
+ * Whether a payout may carry a memo. Not in the Sui edition (its treasury is USDC on Sui): the vault pays an address
+ * only, and 1Click's quote, which pays everyone on other chains, has no field for a recipient memo.
+ */
+export function memoAllowed(treasury: PayoutToken): boolean {
+  return treasury.chain !== "sui";
+}
+
+export const NO_MEMO_ON_SUI = "Bursr on Sui can't send a memo with a payment. Use an address that doesn't need one.";
+
 /** The same payout: token, address (normalised) and memo. A payment is only made to the details it was planned with. */
 export function samePayout(a: Payout, b: Payout): boolean {
   return a.token.assetId === b.token.assetId && normaliseAddress(a.address) === normaliseAddress(b.address) && (a.memo ?? null) === (b.memo ?? null);

@@ -2,7 +2,7 @@ import { isLiveBackend } from "./agent-account/types";
 import type { Policy } from "@near-intents-agent-api/sdk";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { normaliseAddress, PayoutSchema, PriceItemSchema, RulesSchema, type Payee, type Payout, type PriceItem, type Rules } from "./domain";
+import { memoAllowed, NO_MEMO_ON_SUI, normaliseAddress, PayoutSchema, PriceItemSchema, RulesSchema, type Payee, type Payout, type PriceItem, type Rules } from "./domain";
 import { isNairaPayout } from "./naira-payee";
 import { addressProblem } from "./address";
 import type { PrismaClient } from "./generated/prisma/client";
@@ -142,6 +142,7 @@ function cleanPayout(rules: Rules, payout: Payout): Payout {
   }
   const problem = addressProblem(p.token.chain, p.address);
   if (problem) throw new Error(problem);
+  if (p.memo?.trim() && !isNairaPayout(p) && !memoAllowed(rules.treasury)) throw new Error(NO_MEMO_ON_SUI);
   return { ...p, address: normaliseAddress(p.address), memo: p.memo?.trim() || null };
 }
 

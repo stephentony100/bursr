@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { addressProblem } from "./address";
-import { normaliseAddress, PayeeCategory, PayeeSchema, type Payout, type PayoutToken } from "./domain";
+import { memoAllowed, NO_MEMO_ON_SUI, normaliseAddress, PayeeCategory, PayeeSchema, type Payout, type PayoutToken } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { addPayee, NotOwnerError, requestOneOffPayment } from "./owner-actions";
 import type { OwnerSession } from "./owner";
@@ -115,6 +115,8 @@ export interface PublicInvite {
   group: boolean;
   state: "open" | "sent" | "closed";
   tokens: PayoutToken[];
+  /** Whether to offer a memo (not in the Sui edition: domain.ts memoAllowed). */
+  memo: boolean;
 }
 
 /** `db` is the unscoped database: the link itself says which business it belongs to. */
@@ -123,7 +125,7 @@ export async function publicInvite(db: PrismaClient, token: string, now = new Da
   const business = row ? await getBusiness(scoped(db, row.businessId)) : null;
   if (!row || !business) return null;
   const state = row.status === "open" && row.expiresAt > now ? "open" : row.status === "submitted" ? "sent" : "closed";
-  return { businessName: business.name, name: row.name, group: row.group, state, tokens: business.rules.payoutTokens };
+  return { businessName: business.name, name: row.name, group: row.group, state, tokens: business.rules.payoutTokens, memo: memoAllowed(business.rules.treasury) };
 }
 
 export async function submitInvite(raw: PrismaClient, token: string, input: { assetId: string; address: string; memo: string; name?: string }, now = new Date()) {
@@ -136,6 +138,7 @@ export async function submitInvite(raw: PrismaClient, token: string, input: { as
   if (!tokenChoice) throw new Error("Pick how you want to be paid.");
   const problem = addressProblem(tokenChoice.chain, input.address);
   if (problem) throw new Error(problem.replace("Check it with the payee.", "Please check it."));
+  if (input.memo.trim() && !memoAllowed(business.rules.treasury)) throw new Error(NO_MEMO_ON_SUI);
   const payout: Payout = { token: tokenChoice, address: normaliseAddress(input.address), memo: input.memo.trim() || null };
   if (row.group) {
     // A group link stays open: each answer becomes its own entry for the owner to check.

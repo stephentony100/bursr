@@ -144,9 +144,9 @@ export function startOfTomorrow(now: Date, timeZone: string): Date {
 
 /**
  * 1Click's status of a payment the vault made to its deposit address (docs.near-intents.org check-swap-execution-status):
- * SUCCESS is delivered; REFUNDED came back to the vault (refundTo; shieldArrivals pulls it into the balance); FAILED and
- * INCOMPLETE_DEPOSIT are failed; PENDING_DEPOSIT, KNOWN_DEPOSIT_TX and PROCESSING are still on their way. Where it
- * delivers comes from 1Click's copy of the original request, for lib/pay.ts to compare with the saved details.
+ * SUCCESS is delivered; REFUNDED and INCOMPLETE_DEPOSIT (a short deposit, sent back) came back to the vault (refundTo;
+ * shieldArrivals pulls it into the balance); FAILED is failed; PENDING_DEPOSIT, KNOWN_DEPOSIT_TX and PROCESSING are still
+ * on their way. Where it delivers comes from 1Click's copy of the original request, for lib/pay.ts to compare with the saved details.
  */
 export function oneClickOutcome(s: StatusResponse): Outcome {
   const req = s.quoteResponse?.quoteRequest;
@@ -166,8 +166,9 @@ export function oneClickOutcome(s: StatusResponse): Outcome {
       return { state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", ...deliveredTo };
     case "FAILED":
       return { state: "failed", reason: "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet.", ...deliveredTo };
+    // "Deposit below required amount": 1Click refunds it to refundTo, the vault.
     case "INCOMPLETE_DEPOSIT":
-      return { state: "failed", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...deliveredTo };
+      return { state: "refunded", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...deliveredTo };
     default:
       return { state: "pending", reason: s.status, ...deliveredTo };
   }

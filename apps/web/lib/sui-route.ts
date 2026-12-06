@@ -1,6 +1,7 @@
 import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import { normaliseAddress, type Payee, type Payout, type PayoutToken } from "./domain";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
+import { isNairaPayout } from "./naira-payee";
 import { SUI_USDC_ONECLICK, type LiveSuiQuote } from "./oneclick";
 import type { PlanItemView } from "./plans";
 import type { SuiNetworkName } from "./sui-network";
@@ -26,7 +27,7 @@ import { suiPeriodFor, suiPeriodIndex, suiTzShifted } from "./sui-vault";
  * (lib/sui-state.ts releaseUnsignedWaits): confirming is choosing the agent's way. "mismatch" (the period no longer
  * matches their regular pay) is parked like the rest.
  */
-export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch";
+export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch" | "memo";
 
 export type SuiRoute =
   | { via: "direct"; to: string }
@@ -68,11 +69,26 @@ export interface SuiRouteInput {
 }
 
 const CONFIRM_FIRST = "Confirm your changes first, or pay it yourself.";
+/** 1Click's quote has no field for a recipient memo, so a payout that needs one could be lost on the way. */
+export const SUI_NEEDS_MEMO = "This payout needs a memo, which the exchange service can't carry. Pay it yourself.";
 export const SUI_OTHER_CHAINS_LATER = "Paying people on other chains starts when Bursr on Sui goes live.";
 const ONLY_USDC = "Bursr on Sui pays in USDC on Sui only, so the agent can't pay this. Pay it yourself.";
 const UNCLEAR_PERIOD = "This payment's week or month doesn't match their regular pay any more, so the agent can't pay it. Pay it yourself.";
 
 const owner = (kind: SuiOwnerKind, reason: string): SuiRoute => ({ via: "owner", kind, reason });
+
+/** Headroom on the standing order of someone paid on another chain, for 1Click's fee (owner decision, M4 plan): 3%. */
+export const SUI_OTHER_CHAIN_HEADROOM_PCT = 3n;
+
+/**
+ * The standing order's max for someone's pay, in USDC units: their pay, or for someone paid on another chain (through
+ * 1Click) 3% more, rounded up. People paid in naira keep their dollar pay. lib/sui-state.ts suiOrdersFor signs this.
+ */
+export function suiOrderMax(payout: Payout, amountUsd: bigint, usdcDecimals: number): bigint {
+  const pay = rescale(amountUsd, USD_DECIMALS, usdcDecimals);
+  const otherChain = payout.token.chain !== "sui" && !isNairaPayout(payout);
+  return otherChain ? (pay * (100n + SUI_OTHER_CHAIN_HEADROOM_PCT) + 99n) / 100n : pay;
+}
 
 /** Why the agent can't pay a week or month that has passed. */
 export const suiPastReason = (every: "week" | "month") => `This ${every} has passed, so the agent can't pay it. Pay it yourself.`;
@@ -90,6 +106,7 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
   const onSui = payout.token.chain === "sui";
   // On testnet nobody on another chain can be paid from the vault, by the agent or by the owner.
   if (!onSui && network !== "mainnet") return owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER);
+  if (!onSui && payout.memo?.trim()) return owner("memo", SUI_NEEDS_MEMO);
   if (onSui && payout.token.assetId !== usdc.assetId) return owner("unlisted", ONLY_USDC);
 
   // One-offs, invoices, Bursr's fee (and older pay rows with no saved period): only to an address on the signed list.
@@ -117,6 +134,9 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
 
   const order = payee.id ? signed.state?.orders[payee.id] : undefined;
   if (!payee.id || !order || order.kind !== (every === "week" ? 0 : 1) || maybeSigned.orders.includes(payee.id)) return owner("unsigned", CONFIRM_FIRST);
+  // The signed max isn't what their pay and payout call for now (their pay changed, or they moved to or from another
+  // chain, which changes the headroom): the owner confirms the new order first.
+  if (suiOrderMax(payout, BigInt(payee.recurring.amountUsd), usdc.decimals) !== BigInt(order.max)) return owner("unsigned", CONFIRM_FIRST);
   // The order's max is in USDC units (lib/sui-state.ts suiOrdersFor).
   const max = BigInt(order.max);
   if (rescale(item.amountUsd, USD_DECIMALS, usdc.decimals) > max) {
@@ -173,8 +193,14 @@ export function checkSuiCrossQuote(input: SuiCrossQuoteInput): SuiCrossQuoteVerd
   const { quote, payout, amountOut, max, capUnits, refundTo, now } = input;
   const no = (kind: Exclude<SuiCrossQuoteVerdict, { ok: true }>["kind"], reason: string): SuiCrossQuoteVerdict => ({ ok: false, kind, reason });
   const NOT_THEIRS = "The exchange service's price wasn't for their saved payment details, so nothing was sent.";
+  if (payout.memo?.trim()) return no("mismatch", "Their payout needs a memo, which the exchange service can't carry, so nothing was sent.");
   const echo = quote.echo;
   if (!echo?.recipient || !echo.destinationAsset || !echo.refundTo) return no("mismatch", "The exchange service didn't confirm where this payment goes, so nothing was sent.");
+  // Delivered on their chain, refunded to the vault on Sui, deposited on Sui: never into an Intents account instead.
+  if ((echo.recipientType ?? "DESTINATION_CHAIN") !== "DESTINATION_CHAIN") return no("mismatch", NOT_THEIRS);
+  if ((echo.refundType ?? "ORIGIN_CHAIN") !== "ORIGIN_CHAIN" || (echo.depositType ?? "ORIGIN_CHAIN") !== "ORIGIN_CHAIN") {
+    return no("mismatch", "The exchange service wouldn't send a refund back to your Bursr wallet, so nothing was sent.");
+  }
   if (!sameAddressOn(payout.token.chain, echo.recipient, payout.address)) return no("mismatch", NOT_THEIRS);
   if (echo.destinationAsset !== payout.token.assetId) return no("mismatch", NOT_THEIRS);
   if (echo.originAsset !== undefined && echo.originAsset !== SUI_USDC_ONECLICK) return no("mismatch", "The exchange service's price wasn't for USDC on Sui, so nothing was sent.");

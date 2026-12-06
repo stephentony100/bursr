@@ -18,10 +18,13 @@ export function PayoutChoice({
   options,
   banks,
   current,
+  memo = true,
 }: {
   options: PayoutOption[];
   banks: { code: string; name: string }[];
   current?: { token: string; address: string; memo: string | null; bankCode?: string; accountNumber?: string };
+  /** Offer a memo (not in the Sui edition, which can't send one). */
+  memo?: boolean;
 }) {
   const [token, setToken] = useState(current?.token ?? options[0]?.value ?? "");
   const naira = options.find((o) => o.value === token)?.naira ?? false;
@@ -62,10 +65,12 @@ export function PayoutChoice({
             Their wallet address
             <input name="address" defaultValue={naira ? "" : current?.address} required spellCheck={false} className={`${input} num text-sm`} />
           </label>
-          <label className="block text-sm font-medium sm:col-start-2">
-            Memo <span className="font-normal text-muted">(leave empty unless they gave you one)</span>
-            <input name="memo" defaultValue={current?.memo ?? ""} className={`${input} num text-sm`} />
-          </label>
+          {memo && (
+            <label className="block text-sm font-medium sm:col-start-2">
+              Memo <span className="font-normal text-muted">(leave empty unless they gave you one)</span>
+              <input name="memo" defaultValue={current?.memo ?? ""} className={`${input} num text-sm`} />
+            </label>
+          )}
         </>
       )}
     </div>

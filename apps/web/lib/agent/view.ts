@@ -148,7 +148,7 @@ export async function needsYou(db: PrismaClient, now = new Date()): Promise<Need
 function ownerPayFor(r: { kind: string; payPeriod: string | null; payout: string; payCode: string | null }): NonNullable<NeedsYou["ownerPay"]> {
   const token = (JSON.parse(r.payout) as Payout | null)?.token;
   const usdcOnSui = token?.chain === "sui" && token.assetId === suiUsdcToken().assetId;
-  const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet");
+  const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet") || r.payCode === suiOwnerCode("memo");
   return { payKind: usdcOnSui ? ownerPayKindFor(r) : null, canRelease: !stuck };
 }
 

@@ -175,14 +175,37 @@ describe("other chains", () => {
     expect(route({ item: oneOff(), payee: ada(onTron) })).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
   });
 
-  it("on mainnet, regular pay to another chain goes through the order, cross-chain, to their saved payout", () => {
-    expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet" })).toEqual({
+  it("on mainnet, regular pay to another chain goes through the order (with its 3% headroom), cross-chain, to their saved payout", () => {
+    const signed = { payees: [ADA], state: orders(weeklyOrder((515n * M) / 10n)) };
+    expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet", signed })).toEqual({
       via: "cross-chain",
       payout: onTron,
       person: "p_ada",
       period: 2971,
-      max: 50n * M,
+      max: (515n * M) / 10n,
     });
+  });
+
+  it("on mainnet, a payout on another chain with a memo goes to the owner: 1Click can't carry a memo", () => {
+    const withMemo = { ...onTron, memo: "123456" };
+    const signed = { payees: [ADA], state: orders(weeklyOrder((515n * M) / 10n)) };
+    expect(route({ item: wages("2026-12-07"), payee: ada(withMemo), network: "mainnet", signed })).toEqual({
+      via: "owner",
+      kind: "memo",
+      reason: "This payout needs a memo, which the exchange service can't carry. Pay it yourself.",
+    });
+    expect(route({ item: oneOff(), payee: ada(withMemo), network: "mainnet", signed })).toMatchObject({ via: "owner", kind: "memo" });
+    // A blank memo is no memo.
+    expect(route({ item: wages("2026-12-07"), payee: ada({ ...onTron, memo: "  " }), network: "mainnet", signed }).via).toBe("cross-chain");
+  });
+
+  it("an order whose signed max isn't what their pay and chain call for now (a chain change, a pay change) waits for the owner to confirm", () => {
+    // Moved from Sui to Tron: the signed order is their exact pay, without the headroom paying on Tron needs.
+    expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet" })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+    // Moved from Tron to Sui: the signed order still has the headroom.
+    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders(weeklyOrder((515n * M) / 10n)) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+    // Their pay changed and the owner hasn't confirmed it yet.
+    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders(weeklyOrder(60n * M)) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
   });
 
   it("on mainnet, the order rules still apply: past week, no order", () => {
@@ -191,7 +214,8 @@ describe("other chains", () => {
   });
 
   it("on mainnet a cross-chain route is the agent's; on testnet it stays the owner's (the one place both the engine and payItem ask)", () => {
-    const crossChain = route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet" });
+    const crossChain = route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet", signed: { payees: [ADA], state: orders(weeklyOrder((515n * M) / 10n)) } });
+    expect(crossChain.via).toBe("cross-chain");
     expect(effectiveSuiRoute(crossChain, "mainnet")).toBe(crossChain);
     expect(effectiveSuiRoute(crossChain, "testnet")).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
     for (const network of ["testnet", "mainnet"] as const) {
@@ -294,6 +318,17 @@ describe("checking a live 1Click quote before the vault pays it (never pay a mis
 
   it("refuses a quote about to run out: its address would stop taking money", () => {
     expect(check(quote({ deadline: "2026-12-09T10:01:00.000Z" }))).toMatchObject({ ok: false, kind: "expired" });
+  });
+
+  it("refuses a quote that says it delivers or refunds anywhere but the chains themselves", () => {
+    expect(check(quote({}, { recipientType: "INTENTS" }))).toMatchObject({ ok: false, kind: "mismatch" });
+    expect(check(quote({}, { refundType: "INTENTS" }))).toMatchObject({ ok: false, kind: "mismatch" });
+    expect(check(quote({}, { depositType: "INTENTS" }))).toMatchObject({ ok: false, kind: "mismatch" });
+    expect(check(quote({}, { recipientType: "DESTINATION_CHAIN", refundType: "ORIGIN_CHAIN", depositType: "ORIGIN_CHAIN" }))).toEqual({ ok: true });
+  });
+
+  it("refuses to pay a payout that needs a memo", () => {
+    expect(check(quote(), { payout: { ...onTron, memo: "123456" } })).toMatchObject({ ok: false, kind: "mismatch" });
   });
 
   it("refuses nothing to pay", () => {
