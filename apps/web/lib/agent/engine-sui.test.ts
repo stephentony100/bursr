@@ -186,4 +186,27 @@ describe("the agent's pay loop, Sui edition", () => {
     const { out } = await runToolForTest(t.db, {} as never, "needs_you", {}, "What needs me?");
     expect(out).toEqual([expect.objectContaining({ what: "Cy isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.", to: "Cy" })]);
   });
+
+  it("the owner's buttons for it: pay it yourself (as a one-off here), and the agent may try again for this kind", async () => {
+    await runAgent(t.db, { now: NOW });
+    const [n] = (await needsYou(t.db)).filter((x) => x.kind === "owner");
+    expect(n.ownerPay).toEqual({ payKind: "pay_owner", canRelease: true });
+    const past = await adaWeek("2026-11-30", "owner:past");
+    const forPast = (await needsYou(t.db)).find((x) => x.itemId === past.id)!;
+    expect(forPast.ownerPay).toEqual({ payKind: "pay_order_owner", canRelease: false });
+  });
+
+  it("one the owner is paying is never taken by the agent; if that approval lapsed unsent, it goes back to the owner", async () => {
+    const item = await cy();
+    const until = new Date(NOW.getTime() + 5 * 60_000);
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: "owner_paying:unlisted", payReason: "Pay it yourself.", retryAt: until } });
+    const r = await runAgent(t.db, { now: NOW });
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === CY)).toBe(false);
+    expect(r.attempted).toBe(1); // Ben only
+    expect(await cy()).toMatchObject({ payStatus: "paying", payCode: "owner_paying:unlisted" });
+
+    await runAgent(t.db, { now: new Date(until.getTime() + 1) });
+    expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", retryAt: null, payReason: "Pay it yourself." });
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === CY)).toBe(false);
+  });
 });

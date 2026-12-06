@@ -5,6 +5,7 @@ import { listInvoices } from "./invoices";
 import { buildPlan } from "./plan";
 import { quotePayout, type PayoutQuote } from "./quotes";
 import { getBusiness, listPayees } from "./store";
+import { SUI_OWNER_SKIPPED } from "./sui-route";
 
 // Plans in the database. The agent side builds a draft plan; only the owner
 // approves it (lib/owner-actions.ts); lib/pay.ts pays approved items through
@@ -114,9 +115,15 @@ export async function getPlan(db: PrismaClient, id: string): Promise<PlanView | 
  * dueKeys of payments already handled: in an approved plan and not failed (failed ones may be tried again),
  * each with the week or month it was for (PlanItem.payPeriod; null on older rows and on invoices and one-offs).
  */
+/**
+ * An item that settles its pay date or invoice: in a plan and not failed (failed ones may be tried again), or one the
+ * owner chose not to pay this time (Sui, "Not this time": lib/owner-actions.ts skipOwnerPayment), so it isn't planned again.
+ */
+const HANDLED = { OR: [{ placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, { placement: "removed", payCode: SUI_OWNER_SKIPPED }] };
+
 export async function handledDueKeys(db: PrismaClient): Promise<Map<string, string | null>> {
   const rows = await db.planItem.findMany({
-    where: { dueKey: { not: null }, plan: { status: { in: ["approved", "done"] } }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } },
+    where: { dueKey: { not: null }, plan: { status: { in: ["approved", "done"] } }, ...HANDLED },
     select: { dueKey: true, payPeriod: true },
   });
   return new Map(rows.map((r) => [r.dueKey!, r.payPeriod]));
@@ -124,7 +131,7 @@ export async function handledDueKeys(db: PrismaClient): Promise<Map<string, stri
 
 /** True when a pay date (dueKey) already has a live item for it, in any plan (draft, approved or done): paid, on its way, or waiting to be. */
 export async function dueKeyTaken(db: PrismaClient, dueKey: string): Promise<boolean> {
-  const row = await db.planItem.findFirst({ where: { dueKey, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { id: true } });
+  const row = await db.planItem.findFirst({ where: { dueKey, ...HANDLED }, select: { id: true } });
   return Boolean(row);
 }
 
@@ -156,7 +163,7 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
   const [payees, invoices, status] = await Promise.all([listPayees(db), listInvoices(db), account.status()]);
 
   const paidItems = await db.planItem.findMany({
-    where: { plan: { status: { in: ["approved", "done"] } }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } },
+    where: { plan: { status: { in: ["approved", "done"] } }, ...HANDLED },
     select: { invoiceId: true, kind: true, payeeId: true, sentAt: true, plan: { select: { approvedAt: true } } },
   });
   const handledInvoiceIds = new Set(paidItems.map((i) => i.invoiceId).filter((x): x is string => Boolean(x)));

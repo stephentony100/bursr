@@ -40,6 +40,16 @@ export const suiOwnerCode = (kind: SuiOwnerKind) => `${SUI_OWNER_CODE}${kind}`;
 export const isSuiOwnerCode = (code: string | null | undefined): boolean => !!code?.startsWith(SUI_OWNER_CODE);
 /** PlanItem.payCode for regular pay whose week or month hasn't come close enough yet: not the owner's, it just waits. */
 export const SUI_NOT_YET = "not_yet";
+/**
+ * The owner is paying it from the Bursr wallet ("Pay it yourself", lib/sui-owner.ts), with payStatus "paying":
+ * "owner_paying:<kind>", so it goes back to "owner:<kind>" if that approval is cancelled or runs out (lib/sui-owner-pay.ts).
+ */
+export const SUI_OWNER_PAYING = "owner_paying:";
+export const isSuiOwnerPayingCode = (code: string | null | undefined): boolean => !!code?.startsWith(SUI_OWNER_PAYING);
+/** The owner chose "Not this time": taken out (placement "removed"), and its pay date or invoice counts as handled (lib/plans.ts). */
+export const SUI_OWNER_SKIPPED = "owner_skipped";
+/** The owner said "I paid this another way": delivered, never paid by Bursr. */
+export const SUI_OWNER_OUTSIDE = "owner_outside";
 
 export interface SuiRouteInput {
   item: Pick<PlanItemView, "kind" | "amountUsd" | "payPeriod" | "payeeName">;

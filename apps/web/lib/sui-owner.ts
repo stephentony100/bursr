@@ -5,6 +5,7 @@ import { Transaction, TransactionDataBuilder, type TransactionArgument } from "@
 import { isValidSuiAddress, normalizeStructTag, normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
 import { verifyTransactionSignature } from "@mysten/sui/verify";
 import type { PrismaClient } from "./generated/prisma/client";
+import { isOnPayoutHold, PayoutSchema, samePayout, type Payout } from "./domain";
 import { dataKey, openGrant, sealGrant } from "./grant-store";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { isOwnerSession, type OwnerSession } from "./owner";
@@ -12,7 +13,7 @@ import { desiredPolicy, NotOwnerError, setFrozen } from "./owner-actions";
 import { ownerAddress, ownerChain } from "./owner-id";
 import { passkeyConfig } from "./passkey";
 import { payeeDiff } from "./stellar-vault";
-import { getAccountRecord, getBusiness, listPayees } from "./store";
+import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import {
   buildSponsored,
   checkOutcome,
@@ -20,6 +21,7 @@ import {
   maxEpochOf,
   neverHappened,
   readVault,
+  readVaultOrderRecords,
   readVaultOrders,
   recordSponsorSpend,
   sponsorChargeOf,
@@ -45,7 +47,21 @@ import {
   suiStateFor,
   type SuiChainState,
 } from "./sui-state";
-import { suiPaymentKey, suiPersonKey, suiVaultLimits } from "./sui-vault";
+import {
+  claimOwnerPay,
+  markOwnerPaySending,
+  OWNER_CLAIM_GRACE_MS,
+  ownerAlreadyPaidRef,
+  ownerPayKey,
+  ownerPayKindFor,
+  payingCodeOf,
+  recordOwnerPaid,
+  releaseOwnerPay,
+  settleOwnerPays,
+  type SuiOwnerPayKind,
+} from "./sui-owner-pay";
+import { isSuiOwnerCode, isSuiOwnerPayingCode } from "./sui-route";
+import { SUI_VAULT_ERRORS, suiPaymentKey, suiPeriodFor, suiPeriodIndex, suiPersonKey, suiVaultLimits } from "./sui-vault";
 import { SUI_SETUP_STILL_PENDING, SUI_UNRECORDED } from "./sui-words";
 import { trustSignedPayees } from "./trust";
 
@@ -79,7 +95,7 @@ import { trustSignedPayees } from "./trust";
 //   business's daily fee allowance (lib/sui.ts), but the owner's own approvals
 //   are never refused by it.
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw";
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind;
 
 /** What the browser needs to ask the passkey: the bytes, and which passkey. Never the sponsor's signature. */
 export interface PreparedSuiTx {
@@ -110,6 +126,8 @@ const WORDS: Record<SuiOwnerKind, string> = {
   agent_freeze: "You paused all payments",
   agent_unfreeze: "You turned payments back on",
   withdraw: "You moved money back to your own wallet",
+  pay_order_owner: "You paid a week or month yourself",
+  pay_owner: "You paid someone yourself",
 };
 
 const FEE_WORDS = "Bursr pays the network fee.";
@@ -118,6 +136,24 @@ const UNRECORDED = SUI_UNRECORDED;
 const SETUP_FAILED = "Setting up your Bursr wallet didn't go through, so nothing changed. Please try again.";
 const TOO_MANY_PEOPLE = "That's a lot of people for one approval. Set up with fewer, then add the rest.";
 const TOO_MANY_CHANGES = "That's a lot of changes for one approval. Make some now and the rest after.";
+const WRONG_APPROVAL = "This payment needs a different approval. Refresh the page and try again.";
+const NOT_WAITING = "This payment isn't waiting for you any more.";
+const BEING_PAID = "This payment is already being paid from your Bursr wallet. Finish or cancel that approval first, or wait a moment.";
+const ALREADY_PAID_NOW = "This payment was already paid.";
+const ONLY_SUI_USDC = "Your Bursr wallet only pays USDC to a Sui address, so it can't pay this one.";
+
+/** "Pay it yourself": the payment it pays, from the plan item and the payee record (never from the browser). */
+interface OwnerPay {
+  itemId: string;
+  /** "owner_paying:<kind>": the item's claim while this approval lives (lib/sui-owner-pay.ts). */
+  payingCode: string;
+  /** `<digest>@<maxEpoch>`, written on the item right before sending. */
+  ref: string;
+  /** The saved Sui address the transaction pays, normalized. */
+  to: string;
+  /** The item's tries when prepared: its key is `<id>:owner:<attempts>`. */
+  attempts: number;
+}
 
 interface Pending {
   kind: SuiOwnerKind;
@@ -132,6 +168,7 @@ interface Pending {
   adds?: { payees: string[]; orders: string[] };
   agentSecret?: string;
   amount?: bigint;
+  pay?: OwnerPay;
   /** Sent, but the network couldn't confirm: a second submit checks instead of sending again. */
   sent?: boolean;
   /** Claimed by a submit that hasn't finished: no other submit may use it. */
@@ -269,15 +306,111 @@ async function rulesUpdateCalls(
   return { lines, adds: { payees: add, orders: setOrders } };
 }
 
-/** Builds and sponsors; a fee over the ceiling becomes plain words for this kind of approval. */
-async function sponsor(tx: Transaction, sender: string, tooBig: string) {
+/** Builds and sponsors; a fee over the ceiling becomes plain words for this kind of approval. `keepPaid`: a key already used stays a SuiVaultRefusal. */
+async function sponsor(tx: Transaction, sender: string, tooBig: string, { keepPaid = false }: { keepPaid?: boolean } = {}) {
   try {
     return await buildSponsored(tx, sender);
   } catch (e) {
     if (e instanceof SuiFeeTooHigh) throw new Error(tooBig);
+    if (e instanceof SuiVaultRefusal && keepPaid && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) throw e;
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
     throw e;
   }
+}
+
+// --- "Pay it yourself" ------------------------------------------------------------------
+
+/** "the week of 30 Nov", or "November 2026". */
+function periodWords(every: "week" | "month", payPeriod: string): string {
+  if (every === "week") return `the week of ${new Date(`${payPeriod}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}`;
+  return new Date(`${payPeriod}-15T12:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+}
+
+/**
+ * The person as they are now: not removed, still the details the payment was set up with, not on the 48-hour
+ * hold, and paid in USDC on Sui. Their saved Sui address, normalized. Asked when preparing and again before sending.
+ */
+async function payeeNow(db: PrismaClient, item: { kind: string; payeeId: string; payout: string }, now = new Date()): Promise<string> {
+  const planned = PayoutSchema.nullable().parse(JSON.parse(item.payout));
+  let payee: { payout: Payout; payoutChangedAt: string | null } | null;
+  if (item.kind === "fee") {
+    const fee = (await getBusiness(db))?.rules.fee;
+    if (!fee) throw new Error("Bursr's fee was removed from your rules, so it isn't paid.");
+    payee = { payout: fee.payout, payoutChangedAt: null };
+  } else {
+    payee = await getPayee(db, item.payeeId);
+    if (!payee) throw new Error("You removed this person, so they can't be paid.");
+  }
+  if (!planned || !samePayout(payee.payout, planned)) throw new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+  if (isOnPayoutHold(payee, now)) throw new Error("Their payment details changed recently and are on a 48-hour safety hold, so they can't be paid yet.");
+  const usdc = suiUsdcToken();
+  if (payee.payout.token.chain !== "sui" || payee.payout.token.assetId !== usdc.assetId || !isValidSuiAddress(payee.payout.address)) throw new Error(ONLY_SUI_USDC);
+  return normalizeSuiAddress(payee.payout.address);
+}
+
+/**
+ * The owner's own payment of a parked item (lib/sui-route.ts "owner:<kind>"), built from the plan item and the
+ * payee record only: owner_pay_order for regular pay (its week or month marked on the standing order, so the agent
+ * can't pay it again), owner_pay for anything else. Refused in plain words when it can't or shouldn't be paid.
+ */
+async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, kind: SuiOwnerPayKind, itemId: string | undefined) {
+  if (!itemId) throw new Error(WRONG_APPROVAL);
+  // A claim that lapsed goes back to the owner, and one that was sent is asked of the network, first.
+  await settleOwnerPays(db, { itemId });
+  const item = await db.planItem.findUnique({ where: { id: itemId } });
+  if (!item || item.placement !== "in") throw new Error(NOT_WAITING);
+  if (item.payStatus === "sent" || item.payStatus === "delivered") throw new Error(ALREADY_PAID_NOW);
+  if (item.payStatus === "paying" && isSuiOwnerPayingCode(item.payCode)) throw new Error(BEING_PAID);
+  if (item.payStatus !== "waiting" || !isSuiOwnerCode(item.payCode)) throw new Error(NOT_WAITING);
+  if (ownerPayKindFor(item) !== kind) throw new Error(WRONG_APPROVAL);
+  const to = await payeeNow(db, item);
+  const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+
+  // Bursr's own record: this payment, or this person's pay for that week or month, already paid.
+  const same = [
+    ...(item.kind === "wages" && item.payPeriod ? [{ payeeId: item.payeeId, kind: "wages", payPeriod: item.payPeriod }] : []),
+    ...(item.invoiceId ? [{ invoiceId: item.invoiceId }] : []),
+    ...(item.dueKey && !item.dueKey.startsWith("oneoff:") ? [{ dueKey: item.dueKey }] : []),
+  ];
+  const twin = same.length ? await db.planItem.findFirst({ where: { id: { not: item.id }, payStatus: { in: ["sent", "delivered"] }, OR: same }, select: { id: true } }) : null;
+  if (twin) throw new Error(kind === "pay_order_owner" ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
+
+  const amount = rescale(BigInt(item.amountUsd), USD_DECIMALS, suiUsdcToken().decimals);
+  if (amount <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
+  const chain = await readVault(vaultId);
+  if (amount > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this payment. Add money first.`);
+  const key = tx.pure.vector("u8", Array.from(suiPaymentKey(ownerPayKey(item.id, item.attempts))));
+  const base = { itemId: item.id, parkedCode: item.payCode!, attempts: item.attempts, to };
+  const what = `Pay ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))}`;
+
+  if (kind === "pay_owner") {
+    // owner_pay<USDC>(vault, key, to, amount): marks no week or month.
+    vaultCall(tx, "owner_pay", [vault, key, tx.pure.address(to), tx.pure.u64(amount)]);
+    return { ...base, summary: `${what} (${item.forWhat}) from your Bursr wallet. ${FEE_WORDS}` };
+  }
+
+  let period: number;
+  try {
+    period = suiPeriodIndex(every, item.payPeriod!);
+  } catch {
+    throw new Error("Bursr can't tell which week or month this pays for, so it can't be paid this way.");
+  }
+  // The vault takes a period up to the one after this one, never further (EPeriodTooFar), in its own time zone.
+  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted) + 1) throw new Error(`That ${every} hasn't started yet, so it can't be paid now.`);
+  if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
+  const order = (await readVaultOrderRecords(chain.ordersTable, [item.payeeId]))[item.payeeId];
+  if (!order) throw new Error(`Your wallet doesn't have ${item.payeeName}'s regular pay yet. Confirm your changes first, then pay it.`);
+  if (order.kind !== (every === "week" ? 0 : 1)) throw new Error(`${item.payeeName}'s regular pay on your wallet isn't paid by the ${every} any more. Confirm your changes first.`);
+  // owner_pay_order<USDC>(vault, clock, key, person, period, to, amount). It doesn't refuse a period already paid:
+  // Bursr's record was checked above; the wallet's is said in the summary.
+  vaultCall(tx, "owner_pay_order", [vault, tx.object.clock(), key, person(tx, item.payeeId), tx.pure.u64(period), tx.pure.address(to), tx.pure.u64(amount)]);
+  const note =
+    order.paid && order.lastPeriod > period
+      ? ` The wallet already shows a later ${every} paid; this pays this ${every} too.`
+      : order.paid && order.lastPeriod === period
+        ? ` The wallet already shows this ${every} paid. Approve only if they weren't paid for it.`
+        : "";
+  return { ...base, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
 }
 
 // --- prepare --------------------------------------------------------------------------
@@ -287,7 +420,7 @@ export async function prepareSuiOwnerTx(
   db: PrismaClient,
   owner: OwnerSession,
   kind: SuiOwnerKind,
-  opts: { amount?: bigint } = {},
+  opts: { amount?: bigint; itemId?: string } = {},
 ): Promise<PreparedSuiTx> {
   const { address } = await assertSuiOwner(db, owner);
   if (kind !== "vault_create") return prepareOwnerTx(db, owner, address, kind, opts);
@@ -310,7 +443,7 @@ export async function prepareSuiOwnerTx(
   }
 }
 
-async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint }): Promise<PreparedSuiTx> {
+async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint; itemId?: string }): Promise<PreparedSuiTx> {
   const passkey = await db.suiPasskey.findUnique({ where: { address } });
   if (!passkey) throw new Error("Approving needs your passkey. Sign in with your passkey first.");
   const { rpId } = passkeyConfig();
@@ -326,6 +459,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
+  let pay: Awaited<ReturnType<typeof payCalls>> | null = null;
 
   if (kind === "vault_create") {
     if (record) throw new Error("This business already has a Bursr wallet.");
@@ -367,6 +501,10 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       vaultCall(tx, frozen ? "freeze_payments" : "unfreeze_payments", [vault]);
       summary = `${frozen ? "Pause all payments from your Bursr wallet" : "Turn payments from your Bursr wallet back on"}. ${FEE_WORDS}`;
       Object.assign(entry, { policy: { ...record.policy, frozen } });
+    } else if (kind === "pay_order_owner" || kind === "pay_owner") {
+      // Only the item's id comes from the browser: what is paid, to whom and for which week, is Bursr's record.
+      pay = await payCalls(db, tx, vault, vaultId, kind, opts.itemId);
+      summary = pay.summary;
     } else {
       const amount = opts.amount ?? 0n;
       if (amount <= 0n) throw new Error("Enter an amount more than zero.");
@@ -379,8 +517,24 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     }
   }
 
-  const built = await sponsor(tx, address, tooBig);
+  let built: Awaited<ReturnType<typeof sponsor>>;
+  try {
+    built = await sponsor(tx, address, tooBig, { keepPaid: pay !== null });
+  } catch (e) {
+    if (!(pay && e instanceof SuiVaultRefusal)) throw e;
+    // The owner's key for this item was used already: an earlier approval of it went through. Record it, once.
+    if (await claimOwnerPay(db, pay.itemId, pay.parkedCode, new Date())) {
+      await recordOwnerPaid(db, pay.itemId, payingCodeOf(pay.parkedCode), ownerAlreadyPaidRef(pay.itemId, pay.attempts), { actor: owner.accountId, digest: e.digest });
+    }
+    throw new Error(ALREADY_PAID_NOW);
+  }
   const expiresAt = Date.now() + APPROVAL_MS;
+  if (pay) {
+    // Claimed only now, from parked: of two approvals prepared at once, one holds it; the agent's loop skips it.
+    if (!(await claimOwnerPay(db, pay.itemId, pay.parkedCode, new Date(expiresAt + OWNER_CLAIM_GRACE_MS)))) throw new Error(BEING_PAID);
+    const maxEpoch = maxEpochOf(built.bytes);
+    entry.pay = { itemId: pay.itemId, payingCode: payingCodeOf(pay.parkedCode), ref: maxEpoch ? `${built.digest}@${maxEpoch}` : built.digest, to: pay.to, attempts: pay.attempts };
+  }
   pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
   return {
     correlationId,
@@ -441,6 +595,16 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
     }
     if (normalizeSuiAddress(signer) !== address) throw new Error("That approval wasn't made with your passkey, so nothing was sent.");
 
+    if (entry.pay) {
+      const ready = await readyToPay(db, entry.pay);
+      if (ready !== true) {
+        // Nothing was sent: the payment goes back to the owner, and this approval is gone.
+        pending.delete(p.correlationId);
+        release = false;
+        throw ready;
+      }
+    }
+
     const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]), { charge: true });
     release = r.state === "unknown";
     return r;
@@ -474,6 +638,15 @@ async function finish(
       return { state: "unknown", digest: entry.digest };
     }
     pending.delete(correlationId);
+    if (entry.pay) {
+      // The owner's key for this item was already used: an earlier send of it went through, so it is paid.
+      if (e instanceof SuiVaultRefusal && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) {
+        await recordOwnerPaid(db, entry.pay.itemId, entry.pay.payingCode, ownerAlreadyPaidRef(entry.pay.itemId, entry.pay.attempts), { actor: owner.accountId, digest: entry.digest });
+        return { state: "done", digest: entry.digest };
+      }
+      // Refused, failed or turned away: certainly not paid (only SuiOutcomeUnknown is unsure). Back with the owner.
+      await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode);
+    }
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
     throw e;
   }
@@ -490,6 +663,27 @@ async function finish(
       .catch(() => undefined);
     throw new Error(UNRECORDED);
   }
+}
+
+/**
+ * "Pay it yourself", right before sending: the person is checked again (removed, changed details or the hold since
+ * preparing send nothing, and the payment goes back to the owner), then the transaction's digest goes on the item,
+ * which only works while this approval still holds it. True, or the error to show.
+ */
+async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error> {
+  const item = await db.planItem.findUnique({ where: { id: pay.itemId } });
+  if (!item) return new Error(TIMED_OUT);
+  let problem: Error | null = null;
+  try {
+    if ((await payeeNow(db, item)) !== pay.to) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+  } catch (e) {
+    problem = e instanceof Error ? e : new Error(String(e));
+  }
+  if (problem) {
+    await releaseOwnerPay(db, pay.itemId, pay.payingCode, { unsentOnly: true });
+    return problem;
+  }
+  return (await markOwnerPaySending(db, pay.itemId, pay.payingCode, pay.ref)) ? true : new Error(TIMED_OUT);
 }
 
 /** Counts what sending cost Bursr toward the day's fee allowance. Never fails the owner's action: a lost count is only logged. */
@@ -602,8 +796,26 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
     await audit(db, owner, entry.kind, { digest });
     return undefined;
   }
+  if (entry.pay) {
+    // Recorded once: a check that settled it first (settleOwnerPays) has already.
+    await recordOwnerPaid(db, entry.pay.itemId, entry.pay.payingCode, digest, { actor: owner.accountId, digest });
+    return undefined;
+  }
   await audit(db, owner, entry.kind, { digest, amount: entry.amount?.toString() });
   return undefined;
+}
+
+/**
+ * The owner closed the approval card without approving. Its payment goes back to the owner at once (otherwise it
+ * would when the claim lapses). One already on its way can't be cancelled.
+ */
+export async function cancelSuiOwnerTx(db: PrismaClient, owner: OwnerSession, correlationId: string): Promise<void> {
+  await assertSuiOwner(db, owner);
+  const entry = pending.get(correlationId);
+  if (!entry || entry.ownerId !== owner.accountId) return;
+  if (entry.inFlight || entry.sent) throw new Error("This confirmation is already on its way.");
+  pending.delete(correlationId);
+  if (entry.pay) await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode, { unsentOnly: true });
 }
 
 /**

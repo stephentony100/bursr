@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { suiApprovalLock } from "./sui-approval-lock";
 import { SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_STILL_WAITING, suiErrorView, suiOutcome } from "./sui-outcome";
-import { approveSui, prepareSui, type PreparedSui, type SuiOwnerKind, type SuiOwnerResult } from "./wallet";
+import { approveSui, cancelSui, isSuiPayKind, prepareSui, type PreparedSui, type SuiOwnerKind, type SuiOwnerResult } from "./wallet";
 
 // Sui edition: one owner approval on screen, in two taps (browsers only open
 // a passkey prompt from a tap). The first prepares it and shows its plain
@@ -103,12 +103,18 @@ export function useSuiApproval({ afterSetup }: { /** Called when a setup was sen
     }
   }
 
-  /** `amount`: a withdraw's USDC in smallest units (6 decimals). */
-  const prepare = (kind: SuiOwnerKind, amount?: bigint) =>
+  /** `amount`: a withdraw's USDC in smallest units (6 decimals). `itemId`: the payment "Pay it yourself" pays. */
+  const prepare = (kind: SuiOwnerKind, amount?: bigint, itemId?: string) =>
     run(async () => {
       setNotice(null);
-      setPrepared(await prepareSui(kind, amount));
+      setPrepared(await prepareSui(kind, amount, itemId));
     });
+
+  /** Closes the card. A payment it held goes back to the owner on the server at once (otherwise when it lapses). */
+  function cancel() {
+    if (prepared && isSuiPayKind(prepared.kind)) void cancelSui(prepared.correlationId).catch(() => undefined);
+    setPrepared(null);
+  }
 
   const approve = () =>
     run(async () => {
@@ -153,7 +159,7 @@ export function useSuiApproval({ afterSetup }: { /** Called when a setup was sen
     notice,
     prepare,
     approve,
-    cancel: () => setPrepared(null),
+    cancel,
     /** The "waiting" notice no longer fits (e.g. the page now shows the wallet being set up, or it's ready). */
     clearWaiting: () => setNotice((n) => (n?.tone === "waiting" ? null : n)),
     guard,

@@ -123,3 +123,8 @@ export function normaliseAddress(address: string): string {
   const a = address.trim();
   return EVM_ADDRESS.test(a) ? a.toLowerCase() : a;
 }
+
+/** The same payout: token, address (normalised) and memo. A payment is only made to the details it was planned with. */
+export function samePayout(a: Payout, b: Payout): boolean {
+  return a.token.assetId === b.token.assetId && normaliseAddress(a.address) === normaliseAddress(b.address) && (a.memo ?? null) === (b.memo ?? null);
+}

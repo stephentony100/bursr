@@ -8,6 +8,7 @@ import { closeFinishedPlans, holdSuiItem, payItem, refreshPayments, suiAgentRout
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
+import { settleOwnerPays } from "../sui-owner-pay";
 import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
@@ -114,6 +115,17 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       }
     } catch (e) {
       await sayOnce(db, "shield-failed", 6 * HOUR, "agent_blocked", `I couldn't get the money you added ready to pay yet (${friendlyError(e)}). I'll try again shortly.`);
+    }
+  }
+
+  // Sui: payments the owner is paying themselves ("Pay it yourself", lib/sui-owner-pay.ts). The agent never takes
+  // them (it only takes planned and waiting ones); here an approval that lapsed unsent goes back to the owner, and
+  // one sent without a clear answer is asked of the network, so it shows as sent below.
+  if (account.backend === "sui") {
+    try {
+      await settleOwnerPays(db, { now });
+    } catch (e) {
+      console.error("[bursar] settling the owner's own payments:", e instanceof Error ? e.message : String(e));
     }
   }
 

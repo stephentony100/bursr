@@ -2,7 +2,7 @@ import { isLiveBackend } from "./agent-account/types";
 import { hasUsdcTrustline } from "./stellar";
 import { agentAccount, type ActionOutcome, type AgentAccount } from "./agent-account";
 import { readEnv } from "./env";
-import { isOnPayoutHold, normaliseAddress, type Payee, type Payout, type Rules } from "./domain";
+import { isOnPayoutHold, samePayout, type Payee, type Payout, type Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { canReceiveOnNear, notRegisteredText } from "./near-storage";
 import { getPlan, type PlanItemView } from "./plans";
@@ -34,10 +34,6 @@ export async function settle(account: AgentAccount, correlationId: string, timeo
     if (o.state !== "pending" || Date.now() > until) return o;
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
-}
-
-function samePayout(a: Payout, b: Payout) {
-  return a.token.assetId === b.token.assetId && normaliseAddress(a.address) === normaliseAddress(b.address) && (a.memo ?? null) === (b.memo ?? null);
 }
 
 function refusedText(o: ActionOutcome): string | null {

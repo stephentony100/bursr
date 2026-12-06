@@ -263,8 +263,30 @@ const PersonKeyBcs = bcs.vector(bcs.u8());
 export async function readVaultOrders(
   ordersTable: string,
   personIds: string[],
-  { client = suiClient() }: ClientOption = {},
+  options: ClientOption = {},
 ): Promise<Record<string, { kind: number; max: bigint }>> {
+  const records = await readVaultOrderRecords(ordersTable, personIds, options);
+  return Object.fromEntries(Object.entries(records).map(([id, r]) => [id, { kind: r.kind, max: r.max }]));
+}
+
+/** A standing order as the vault keeps it (vault.move StandingOrder). */
+export interface SuiOrderRecord {
+  kind: number;
+  max: bigint;
+  /** A period was paid at least once (by the agent or an owner). */
+  paid: boolean;
+  /** The latest period paid (only moves up). */
+  lastPeriod: number;
+  /** The last local day of that period (days since 1970). */
+  paidThroughDay: number;
+}
+
+/** readVaultOrders, with the whole record: whether a period was paid and which one was last (vault.move `order` / `order_paid_through_day`). */
+export async function readVaultOrderRecords(
+  ordersTable: string,
+  personIds: string[],
+  { client = suiClient() }: ClientOption = {},
+): Promise<Record<string, SuiOrderRecord>> {
   if (personIds.length === 0) return {};
   if (!isValidSuiObjectId(ordersTable)) throw new Error("Bursr couldn't read your wallet's standing orders.");
   const keys = personIds.map((id) => PersonKeyBcs.serialize(Array.from(new TextEncoder().encode(id))).toBytes());
@@ -275,7 +297,7 @@ export async function readVaultOrders(
   } catch (err) {
     throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.", { cause: err });
   }
-  const out: Record<string, { kind: number; max: bigint }> = {};
+  const out: Record<string, SuiOrderRecord> = {};
   for (let i = 0; i < personIds.length; i++) {
     const o = objects[i];
     if (o instanceof ObjectError && (o.reason === "notFound" || o.reason === "deleted")) continue;
@@ -283,7 +305,13 @@ export async function readVaultOrders(
     // Field<vector<u8>, StandingOrder>: the field's UID, then the key, then the order.
     const content = await o.content;
     const order = StandingOrderBcs.parse(content.slice(32 + keys[i].length));
-    out[personIds[i]] = { kind: order.kind, max: BigInt(order.max_amount) };
+    out[personIds[i]] = {
+      kind: order.kind,
+      max: BigInt(order.max_amount),
+      paid: order.paid,
+      lastPeriod: Number(order.last_period),
+      paidThroughDay: Number(order.paid_through_day),
+    };
   }
   return out;
 }

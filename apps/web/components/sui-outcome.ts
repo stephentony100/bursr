@@ -20,6 +20,8 @@ export const SUI_DONE: Record<SuiOwnerKind, string> = {
   agent_freeze: "All payments are paused. Nothing can go out until you turn them back on.",
   agent_unfreeze: "Payments are back on.",
   withdraw: "Done. The money is back in your own wallet.",
+  pay_order_owner: "Paid from your Bursr wallet. It's on its way to them.",
+  pay_owner: "Paid from your Bursr wallet. It's on its way to them.",
 };
 
 export const SUI_WAITING = "We couldn't confirm it yet. We'll check again.";
@@ -38,6 +40,8 @@ export const SUI_APPROVE_TITLES: Record<SuiOwnerKind, string> = {
   agent_freeze: "Pause all payments",
   agent_unfreeze: "Turn payments back on",
   withdraw: "Move money back to my wallet",
+  pay_order_owner: "Pay it yourself",
+  pay_owner: "Pay it yourself",
 };
 
 /** How often, and for how long, an unconfirmed approval is checked again (Bursr remembers it for 10 minutes). */

@@ -6,6 +6,7 @@ import { AgentChat } from "@/components/agent-chat";
 import { ActionForm } from "@/components/forms";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { NairaPayouts } from "@/components/naira-payouts";
+import { SuiOwnerPay } from "@/components/sui-owner-pay";
 import { DetailFields, PayoutFields } from "@/components/payee-fields";
 import { agentAccount } from "@/lib/agent-account";
 import { DEFAULT_CHAT_MODEL, QUICK_QUESTIONS } from "@/lib/agent/chat";
@@ -38,6 +39,8 @@ export default async function AgentPage() {
   // Everything the owner waits on, server-rendered once and shown first in the chat's pinned tray.
   // The chat tray owns "approve" and "naira" items, so the panel below only shows the rest.
   const approveItems = needs.filter((n) => n.kind === "approve");
+  // Sui: payments the agent handed to the owner, with "Pay it yourself" right in the chat's tray.
+  const ownerItems = needs.filter((n) => n.kind === "owner" && n.ownerPay);
   const naira = !dryRun && isStellarEdition() ? rampProvider() : null;
   if (naira?.name === "linq") {
     // Fire-and-forget: a slow naira provider must never hold up this page's 5s refresh.
@@ -64,7 +67,7 @@ export default async function AgentPage() {
   const need = balance !== null ? await paydayNeed((await appDb()), balance) : null;
 
   const waiting =
-    approveItems.length > 0 || nairaDue.length > 0 || (need && need.short > 0n) ? (
+    approveItems.length > 0 || ownerItems.length > 0 || nairaDue.length > 0 || (need && need.short > 0n) ? (
       <div className="space-y-2">
         {approveItems.map((n) => (
           <div key={n.itemId} className="flex items-center justify-between gap-3 rounded-xl border border-line bg-paper-2 px-3 py-2 text-sm">
@@ -75,6 +78,16 @@ export default async function AgentPage() {
             <ActionForm action={approveItemAction} submit="Approve" inline>
               <input type="hidden" name="itemId" value={n.itemId} />
             </ActionForm>
+          </div>
+        ))}
+        {ownerItems.map((n) => (
+          <div key={n.itemId} className="space-y-2 rounded-xl border border-hold/30 bg-paper-2 px-3 py-2 text-sm">
+            <div className="flex items-baseline justify-between gap-3">
+              <p className="truncate font-semibold">{n.payeeName}</p>
+              <span className="num shrink-0 font-semibold">{formatUsd(n.amountUsd)}</span>
+            </div>
+            <p className="text-xs text-muted">{n.reason}</p>
+            <SuiOwnerPay itemId={n.itemId} payKind={n.ownerPay!.payKind} canRelease={n.ownerPay!.canRelease} compact />
           </div>
         ))}
         {nairaDue.length > 0 && <NairaPayouts due={nairaDue} max={NAIRA_BATCH_MAX} withPasskey={withPasskey} compact />}
@@ -99,7 +112,7 @@ export default async function AgentPage() {
         <p className="mt-1 text-muted">Ask it anything. Payments always need your confirm.</p>
       </div>
       <AgentStatus autopilot={r.autopilot} frozen={r.frozen} nextPayday={nextPayday(new Date(), r.timeZone, r.paydayWeekday)} />
-      <NeedsYouList items={needs.filter((n) => n.kind !== "approve" && n.kind !== "naira")} />
+      <NeedsYouList items={needs.filter((n) => n.kind !== "approve" && n.kind !== "naira" && !(n.kind === "owner" && n.ownerPay))} />
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <AgentChat
           businessName={business.name}

@@ -16,7 +16,7 @@ import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
-import { isSuiOwnerCode } from "./sui-route";
+import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
 
 // Everything that changes the owner's rules or payees. Each function needs an
@@ -373,6 +373,67 @@ export async function cancelPayment(db: PrismaClient, owner: OwnerSession, itemI
       await audit(db, owner, "payee_removed", `${payee.name} came off your list (a one-time payment you cancelled)`, { id: payee.id });
     }
   }
+}
+
+// --- Sui: a payment the agent handed to the owner (lib/sui-route.ts "owner:<kind>") -------------
+// Besides "Pay it yourself" (lib/sui-owner.ts), the owner can close it or hand it back. Each change is conditional
+// on the item still being parked as it was read, so it can't race the owner's own payment or the agent.
+
+const NOT_PARKED = "This payment isn't waiting for you any more.";
+
+async function parkedForOwner(db: PrismaClient, owner: OwnerSession, itemId: string) {
+  await assertOwner(db, owner);
+  if (!isSuiBackend((await getAccountRecord(db))?.backend)) throw new Error("This is part of Bursr on Sui.");
+  const item = await db.planItem.findUnique({ where: { id: itemId }, include: { plan: true } });
+  if (!item || item.placement !== "in") throw new Error(NOT_PARKED);
+  if (isSuiOwnerPayingCode(item.payCode)) throw new Error("This payment is being paid from your Bursr wallet right now. Wait a moment, then refresh.");
+  if (item.payStatus !== "waiting" || !isSuiOwnerCode(item.payCode)) throw new Error(NOT_PARKED);
+  const still = { id: item.id, placement: "in", payStatus: "waiting", payCode: item.payCode };
+  return { item, still };
+}
+
+/** "I paid this another way": recorded as paid outside Bursr, so neither the agent nor the owner's wallet pays it again. */
+export async function markPaidOutside(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()) {
+  const { item, still } = await parkedForOwner(db, owner, itemId);
+  const { count } = await db.planItem.updateMany({
+    where: still,
+    data: { payStatus: "delivered", payReason: "Paid outside Bursr", payCode: SUI_OWNER_OUTSIDE, retryAt: null, neededUsd: null, sentAt: now, references: "[]" },
+  });
+  if (count === 0) throw new Error(NOT_PARKED);
+  await audit(db, owner, "owner_paid_outside", `You paid ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))} (${item.forWhat}) outside Bursr.`, { itemId });
+}
+
+/** "Not this time": taken out of the run, and its pay date or invoice counts as handled (lib/plans.ts), so it doesn't come back. */
+export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string) {
+  const { item, still } = await parkedForOwner(db, owner, itemId);
+  const { count } = await db.planItem.updateMany({
+    where: still,
+    data: { placement: "removed", reason: "You chose not to pay this one.", payCode: SUI_OWNER_SKIPPED, payReason: null, retryAt: null, neededUsd: null },
+  });
+  if (count === 0) throw new Error(NOT_PARKED);
+  await audit(db, owner, "plan_item_removed", `You chose not to pay ${item.payeeName} (${item.forWhat}) this time.`, { itemId });
+}
+
+/**
+ * "Let the agent try again": only when the wallet now lets the agent pay it (e.g. the person was confirmed onto the
+ * approved list, or the change it waited for was confirmed). Never a week or month that has passed: only the owner
+ * can pay that. Otherwise refused with the reason the agent still can't.
+ */
+export async function letAgentTryAgain(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()) {
+  const { item, still } = await parkedForOwner(db, owner, itemId);
+  const every = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  const passed = `This ${every} has passed, so only you can pay it. Pay it yourself, or tell Bursr you paid it another way.`;
+  if (item.payCode === suiOwnerCode("past")) throw new Error(passed);
+  // Loaded here: lib/pay.ts reaches back into this file through lib/plans.ts and lib/store.ts.
+  const [{ suiAgentRoute }, { getPlan }] = await Promise.all([import("./pay"), import("./plans")]);
+  const view = (await getPlan(db, item.planId))?.items.find((i) => i.id === item.id);
+  const route = view ? await suiAgentRoute(db, view, now) : null;
+  if (!route) throw new Error("Their details changed since this payment was set up, so the agent can't pay it as it is.");
+  if (route.via === "owner") throw new Error(route.kind === "past" ? passed : `The agent still can't pay this. ${route.reason}`);
+  const { count } = await db.planItem.updateMany({ where: still, data: { payStatus: "planned", payCode: null, payReason: null, retryAt: null, neededUsd: null } });
+  if (count === 0) throw new Error(NOT_PARKED);
+  if (item.plan.status === "done") await db.plan.update({ where: { id: item.planId }, data: { status: "approved" } });
+  await audit(db, owner, "plan_item_approved", `You asked the agent to pay ${item.payeeName} (${item.forWhat})`, { itemId });
 }
 
 export async function removePayee(db: PrismaClient, owner: OwnerSession, id: string) {

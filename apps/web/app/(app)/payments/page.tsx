@@ -11,7 +11,10 @@ import { listInvoices } from "@/lib/invoices";
 import { formatUsd, rescale } from "@/lib/money";
 import { refreshPayments } from "@/lib/pay";
 import { getLatestPlan, type PlanItemView } from "@/lib/plans";
-import { isSuiOwnerCode, SUI_NOT_YET } from "@/lib/sui-route";
+import { isSuiOwnerCode, isSuiOwnerPayingCode, suiOwnerCode, SUI_NOT_YET, SUI_OWNER_OUTSIDE } from "@/lib/sui-route";
+import { ownerPayKindFor } from "@/lib/sui-owner-pay";
+import { suiUsdcToken } from "@/lib/sui-network";
+import { SuiOwnerPay } from "@/components/sui-owner-pay";
 import { getBusiness } from "@/lib/store";
 import { chainName } from "@/lib/tokens";
 import { NairaPayouts } from "@/components/naira-payouts";
@@ -145,7 +148,17 @@ export default async function PlanPage() {
                       <p className="font-medium">{i.payeeName}</p>
                       <p className="text-muted">{i.forWhat}</p>
                       {i.ownTapReason && !i.ownTapAt && <p className="text-hold">{i.ownTapReason}</p>}
-                      {i.payReason && <p className="text-refuse">{i.payReason}</p>}
+                      {i.payReason && <p className={i.payCode === SUI_OWNER_OUTSIDE ? "text-muted" : "text-refuse"}>{i.payReason}</p>}
+                      {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && (
+                        <div className="mt-2">
+                          <SuiOwnerPay
+                            itemId={i.id}
+                            payKind={i.payout?.token.chain === "sui" && i.payout.token.assetId === suiUsdcToken().assetId ? ownerPayKindFor(i) : null}
+                            canRelease={i.payCode !== suiOwnerCode("past") && i.payCode !== suiOwnerCode("cross_chain_testnet")}
+                            compact
+                          />
+                        </div>
+                      )}
                       {!i.quote && i.quoteError && plan.status === "draft" && <p className="text-xs text-muted">No price right now; it is worked out again when paying.</p>}
                     </td>
                     <td className="px-3 py-3 text-muted">{i.payout ? `gets ${i.payout.token.symbol} on ${chainName(i.payout.token.chain)}` : "Not set"}</td>
@@ -173,7 +186,15 @@ export default async function PlanPage() {
                             {i.kind !== "fee" && <ItemButton action={removeItemAction} itemId={i.id} label="Not this week" />}
                           </>
                         ) : (
-                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) ? "Pay it yourself" : i.payStatus === "waiting" && i.payCode === SUI_NOT_YET ? "Not due yet" : PAY_STATUS[i.payStatus].label}</Badge>
+                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{i.payStatus === "waiting" && isSuiOwnerCode(i.payCode)
+                            ? "Needs you"
+                            : i.payStatus === "paying" && isSuiOwnerPayingCode(i.payCode)
+                              ? i.references.length > 0
+                                ? "Checking…"
+                                : "Waiting for your passkey"
+                              : i.payStatus === "waiting" && i.payCode === SUI_NOT_YET
+                                ? "Not due yet"
+                                : PAY_STATUS[i.payStatus].label}</Badge>
                         )}
                       </div>
                     </td>

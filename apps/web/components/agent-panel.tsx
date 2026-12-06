@@ -12,6 +12,7 @@ import {
 import Link from "next/link";
 import { approveItemAction, cancelPaymentAction, retryPaymentAction, runPaydayNowAction } from "@/app/actions";
 import { ActionForm } from "@/components/forms";
+import { SuiOwnerPay } from "@/components/sui-owner-pay";
 import type { FeedEntry, NeedsYou, Upcoming } from "@/lib/agent/view";
 import { formatUsd } from "@/lib/money";
 import { chainName } from "@/lib/tokens";
@@ -135,6 +136,11 @@ export function NeedsYouList({ items, limit }: { items: NeedsYou[]; limit?: numb
               <Link href="/payments" className="rounded-xl bg-ledger px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo">
                 Pay in naira
               </Link>
+            )}
+            {n.kind === "owner" && n.ownerPay && (
+              <div className="w-full sm:pl-14">
+                <SuiOwnerPay itemId={n.itemId} payKind={n.ownerPay.payKind} canRelease={n.ownerPay.canRelease} />
+              </div>
             )}
             {n.kind === "funds" && (
               <Link href="/add-money" className="rounded-xl bg-ledger px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo">

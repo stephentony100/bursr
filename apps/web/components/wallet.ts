@@ -415,7 +415,10 @@ export async function prepareIntent(kind: OwnerIntentKind): Promise<PreparedInte
 
 // --- Sui edition: the owner's passkey signs; Bursr pays the network fee (lib/sui-owner.ts) ---
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw";
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | "pay_order_owner" | "pay_owner";
+
+/** "Pay it yourself" (lib/sui-owner-pay.ts): the owner pays a payment the agent may not make. */
+export const isSuiPayKind = (kind: SuiOwnerKind) => kind === "pay_order_owner" || kind === "pay_owner";
 
 /** lib/sui-owner.ts PreparedSuiTx: the bytes to sign and which passkey. */
 export interface PreparedSui {
@@ -438,9 +441,23 @@ const SUI_KINDS: Partial<Record<OwnerIntentKind, SuiOwnerKind>> = {
   agent_unfreeze: "agent_unfreeze",
 };
 
-/** Bursr prepares a Sui owner action (nothing signed yet). Withdraw amounts are Sui USDC units (6 decimals). */
-export function prepareSui(kind: SuiOwnerKind, amount?: bigint): Promise<PreparedSui> {
-  return post<PreparedSui>("/api/owner/intent", { chain: "sui", step: "prepare", kind, ...(amount === undefined ? {} : { amount: amount.toString() }) });
+/**
+ * Bursr prepares a Sui owner action (nothing signed yet). Withdraw amounts are Sui USDC units (6 decimals). "Pay it
+ * yourself" sends only the payment's id: the amount, the person and the week are Bursr's record.
+ */
+export function prepareSui(kind: SuiOwnerKind, amount?: bigint, itemId?: string): Promise<PreparedSui> {
+  return post<PreparedSui>("/api/owner/intent", {
+    chain: "sui",
+    step: "prepare",
+    kind,
+    ...(amount === undefined ? {} : { amount: amount.toString() }),
+    ...(itemId === undefined ? {} : { itemId }),
+  });
+}
+
+/** The owner closed the approval card: a payment it held goes back to them at once. */
+export async function cancelSui(correlationId: string): Promise<void> {
+  await post<{ ok: true }>("/api/owner/intent", { chain: "sui", step: "cancel", correlationId });
 }
 
 /** The passkey signs the prepared bytes (one prompt); only the signature goes back to Bursr, which sends it. */

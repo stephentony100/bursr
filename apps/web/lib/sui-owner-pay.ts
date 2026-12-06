@@ -1,0 +1,162 @@
+import { PayoutSchema } from "./domain";
+import type { PrismaClient } from "./generated/prisma/client";
+import { formatUsd, rescale, USD_DECIMALS } from "./money";
+import { getBusiness } from "./store";
+import { transactionStatus, type SuiTxStatus } from "./sui";
+import { SUI_OWNER_CODE, SUI_OWNER_PAYING } from "./sui-route";
+import { SUI_VAULT_ERRORS, suiPaymentKey } from "./sui-vault";
+
+// Sui edition: the state of a payment the owner pays from the Bursr wallet
+// ("Pay it yourself", lib/sui-owner.ts). No owner-only imports, so the agent's
+// loop (lib/agent/engine.ts) can settle these too (lib/boundaries.test.ts).
+//
+//   parked (waiting, "owner:<kind>")
+//     -> claimOwnerPay: the approval was prepared ("paying", "owner_paying:<kind>", retryAt = when the claim lapses)
+//          -> markOwnerPaySending: about to send; its `<digest>@<maxEpoch>` goes on the item first
+//               -> recordOwnerPaid: confirmed ("sent", references [digest]), with one audit row
+//               -> the network can't say: stays "paying" with its digest; settleOwnerPays asks again
+//               -> refused, failed, or never ran: releaseOwnerPay, back to parked
+//          -> cancelled, or the claim lapsed unsent: releaseOwnerPay, back to parked
+//
+// Every change is a conditional update from the state before it, so two
+// approvals can't both claim a payment, and the agent (which only takes
+// "planned" and "waiting" items) never pays one the owner is paying.
+
+export type SuiOwnerPayKind = "pay_order_owner" | "pay_owner";
+
+/** Regular pay for a week or month marks that period on the person's standing order (owner_pay_order); anything else is a one-off (owner_pay). */
+export function ownerPayKindFor(item: { kind: string; payPeriod: string | null }): SuiOwnerPayKind {
+  return item.kind === "wages" && item.payPeriod ? "pay_order_owner" : "pay_owner";
+}
+
+/** The owner's idempotency key for an item: never one of the agent's (`<id>:withdraw[:n]`, lib/pay.ts stepKey). */
+export const ownerPayKey = (itemId: string, attempts: number) => `${itemId}:owner:${attempts}`;
+export const payingCodeOf = (parkedCode: string) => `${SUI_OWNER_PAYING}${parkedCode.slice(SUI_OWNER_CODE.length)}`;
+export const parkedCodeOf = (payingCode: string) => `${SUI_OWNER_CODE}${payingCode.slice(SUI_OWNER_PAYING.length)}`;
+
+/** After the approval card runs out, how long its claim is kept: a submit already under way writes its digest well within it. */
+export const OWNER_CLAIM_GRACE_MS = 60_000;
+
+const ALREADY_PAID = "already-paid:";
+
+/** Claims a parked payment for the owner's approval. Only from parked, so only one approval can hold it. */
+export async function claimOwnerPay(db: PrismaClient, itemId: string, parkedCode: string, until: Date): Promise<boolean> {
+  const { count } = await db.planItem.updateMany({
+    where: { id: itemId, placement: "in", payStatus: "waiting", payCode: parkedCode },
+    data: { payStatus: "paying", payCode: payingCodeOf(parkedCode), retryAt: until, references: "[]" },
+  });
+  return count === 1;
+}
+
+/** Right before sending: the transaction's reference goes on the claim, so from now on only the network decides. False when the claim was lost. */
+export async function markOwnerPaySending(db: PrismaClient, itemId: string, payingCode: string, ref: string): Promise<boolean> {
+  const { count } = await db.planItem.updateMany({
+    where: { id: itemId, payStatus: "paying", payCode: payingCode, references: "[]" },
+    data: { references: JSON.stringify([ref]), retryAt: null },
+  });
+  return count === 1;
+}
+
+/** Back with the owner, parked as before. `unsentOnly`: only while nothing was sent for it. */
+export async function releaseOwnerPay(db: PrismaClient, itemId: string, payingCode: string, { unsentOnly = false }: { unsentOnly?: boolean } = {}): Promise<boolean> {
+  const { count } = await db.planItem.updateMany({
+    where: { id: itemId, payStatus: "paying", payCode: payingCode, ...(unsentOnly ? { references: "[]" } : {}) },
+    data: { payStatus: "waiting", payCode: parkedCodeOf(payingCode), retryAt: null, references: "[]" },
+  });
+  return count === 1;
+}
+
+/**
+ * The owner's payment went through: sent, with its reference (followed to "delivered" like any other,
+ * lib/pay.ts refreshLivePayments), and one audit row. Only from the claim, so it is recorded once.
+ */
+export async function recordOwnerPaid(
+  db: PrismaClient,
+  itemId: string,
+  payingCode: string,
+  ref: string,
+  { actor, digest, now = new Date() }: { actor: string; digest: string; now?: Date },
+): Promise<boolean> {
+  const row = await db.planItem.findUnique({ where: { id: itemId } });
+  if (!row) return false;
+  const token = PayoutSchema.nullable().parse(JSON.parse(row.payout))?.token;
+  const amountOut = rescale(BigInt(row.amountUsd), USD_DECIMALS, token?.decimals ?? USD_DECIMALS).toString();
+  const { count } = await db.planItem.updateMany({
+    where: { id: itemId, payStatus: "paying", payCode: payingCode },
+    data: {
+      payStatus: "sent",
+      payCode: null,
+      payReason: null,
+      retryAt: null,
+      neededUsd: null,
+      sentAt: now,
+      amountSent: amountOut,
+      amountReceived: amountOut,
+      networkFee: "0",
+      references: JSON.stringify([ref]),
+    },
+  });
+  if (count === 0) return false;
+  await db.auditEvent.create({
+    data: {
+      kind: `owner_${ownerPayKindFor(row)}`,
+      actor,
+      message: `You paid ${row.payeeName} ${formatUsd(BigInt(row.amountUsd))} (${row.forWhat}) from your Bursr wallet.`,
+      data: JSON.stringify({ itemId, digest, references: [ref] }),
+    },
+  });
+  return true;
+}
+
+/** The reference for "an earlier try with this key went through" (lib/agent-account/sui.ts reads it as paid). */
+export const ownerAlreadyPaidRef = (itemId: string, attempts: number) => `${ALREADY_PAID}${Buffer.from(suiPaymentKey(ownerPayKey(itemId, attempts))).toString("hex")}`;
+
+/**
+ * Settles the owner's payments that aren't finished (all, or one item): a claim that lapsed with nothing sent goes
+ * back to the owner; one that was sent is asked of the network (never blocking): through, or refused because its key
+ * was already used (an earlier send with the same key went through), is recorded as paid; failed, or past its last
+ * epoch and unknown to the network, goes back to the owner; anything less certain is left for the next check.
+ */
+export async function settleOwnerPays(
+  db: PrismaClient,
+  { now = new Date(), itemId, status = transactionStatus }: { now?: Date; itemId?: string; status?: typeof transactionStatus } = {},
+): Promise<void> {
+  const rows = await db.planItem.findMany({ where: { payStatus: "paying", payCode: { startsWith: SUI_OWNER_PAYING }, ...(itemId ? { id: itemId } : {}) } });
+  if (rows.length === 0) return;
+  const actor = (await getBusiness(db))?.ownerAccountId ?? "owner";
+  for (const row of rows) {
+    const code = row.payCode!;
+    const refs = JSON.parse(row.references) as string[];
+    if (refs.length === 0) {
+      if (row.retryAt && row.retryAt.getTime() < now.getTime()) {
+        await db.planItem.updateMany({
+          where: { id: row.id, payStatus: "paying", payCode: code, references: "[]", retryAt: { lt: now } },
+          data: { payStatus: "waiting", payCode: parkedCodeOf(code), retryAt: null },
+        });
+      }
+      continue;
+    }
+    const [digest, maxEpoch] = refs[0].split("@");
+    let s: SuiTxStatus;
+    try {
+      s = await status(digest, maxEpoch ? { maxEpoch } : {});
+    } catch {
+      continue; // the network can't say now: asked again on the next check
+    }
+    if (s.state === "pending") continue;
+    if (s.state === "done") {
+      await recordOwnerPaid(db, row.id, code, digest, { actor, digest, now });
+    } else if (s.abortCode === SUI_VAULT_ERRORS.EAlreadyPaid) {
+      await recordOwnerPaid(db, row.id, code, ownerAlreadyPaidRef(row.id, row.attempts), { actor, digest, now });
+    } else if (await releaseOwnerPay(db, row.id, code)) {
+      await db.auditEvent.create({
+        data: {
+          kind: "owner_pay_failed",
+          actor,
+          message: `Your payment to ${row.payeeName} (${row.forWhat}) didn't go through, so nothing was sent. It's waiting for you again.`,
+          data: JSON.stringify({ itemId: row.id, digest }),
+        },
+      });
+    }
+  }
+}

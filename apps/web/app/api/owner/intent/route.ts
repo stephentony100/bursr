@@ -4,7 +4,7 @@ import { prepareOwnerIntent, submitOwnerIntent } from "@/lib/owner-intents";
 import { isStellarEdition, prepareStellarOwnerTx, submitStellarOwnerTx } from "@/lib/stellar-owner";
 import { getOwner, appDb } from "@/lib/session";
 import { isSuiEdition } from "@/lib/sui-network";
-import { prepareSuiOwnerTx, submitSuiOwnerTx } from "@/lib/sui-owner";
+import { cancelSuiOwnerTx, prepareSuiOwnerTx, submitSuiOwnerTx } from "@/lib/sui-owner";
 import { friendlyError } from "@/lib/errors";
 
 // Live mode owner actions: prepare an intent for the wallet, then submit the
@@ -49,9 +49,16 @@ const SuiBody = z.discriminatedUnion("step", [
   z.object({
     chain: z.literal("sui"),
     step: z.literal("prepare"),
-    kind: z.enum(["vault_create", "rules_update", "agent_freeze", "agent_unfreeze", "withdraw"]),
+    kind: z.enum(["vault_create", "rules_update", "agent_freeze", "agent_unfreeze", "withdraw", "pay_order_owner", "pay_owner"]),
     /** withdraw: USDC in its smallest units (6 decimals), as a string. */
     amount: z.string().regex(/^\d{1,20}$/).optional(),
+    /** pay_order_owner / pay_owner: the plan item only. What is paid, to whom and for which week is Bursr's record. */
+    itemId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+  }),
+  z.object({
+    chain: z.literal("sui"),
+    step: z.literal("cancel"),
+    correlationId: z.string().regex(/^[0-9a-f]{32}$/),
   }),
   z.object({
     chain: z.literal("sui"),
@@ -71,8 +78,13 @@ export async function POST(req: Request) {
       const body = SuiBody.safeParse(raw);
       if (!body.success) return NextResponse.json({ error: "Bad request." }, { status: 400 });
       if (body.data.step === "prepare") {
-        const { kind, amount } = body.data;
-        return NextResponse.json(await prepareSuiOwnerTx(await appDb(), owner, kind, { amount: amount ? BigInt(amount) : undefined }));
+        const { kind, amount, itemId } = body.data;
+        const pay = kind === "pay_order_owner" || kind === "pay_owner";
+        return NextResponse.json(await prepareSuiOwnerTx(await appDb(), owner, kind, pay ? { itemId } : { amount: amount ? BigInt(amount) : undefined }));
+      }
+      if (body.data.step === "cancel") {
+        await cancelSuiOwnerTx(await appDb(), owner, body.data.correlationId);
+        return NextResponse.json({ ok: true });
       }
       return NextResponse.json(await submitSuiOwnerTx(await appDb(), owner, { correlationId: body.data.correlationId, signature: body.data.signature }));
     }

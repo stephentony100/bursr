@@ -33,6 +33,7 @@ import {
   executeSigned,
   readVault,
   readVaultOrders,
+  readVaultOrderRecords,
   vaultKeyUsed,
   sponsorKeypair,
   SUI_MAX_SPONSORED_GAS,
@@ -754,6 +755,20 @@ describe("readVaultOrders", () => {
     const { client, calls } = fakeClient();
     expect(await readVaultOrders(TABLE, [], { client })).toEqual({});
     expect(calls).toHaveLength(0);
+  });
+
+  it("readVaultOrderRecords: the whole record, with whether a period was paid and which was last", async () => {
+    const full = (id: string, rec: { kind: number; max_amount: bigint; paid: boolean; last_period: number; paid_through_day: number }) =>
+      new Uint8Array([...bcs.Address.serialize(fieldId(id)).toBytes(), ...key(id), ...Order.serialize(rec).toBytes()]);
+    const objects = {
+      [fieldId("ada")]: full("ada", { kind: 0, max_amount: 50_000_000n, paid: true, last_period: 2973, paid_through_day: 20_809 }),
+      [fieldId("old")]: full("old", { kind: 1, max_amount: 0n, paid: false, last_period: 0, paid_through_day: 0 }),
+    };
+    const { client } = fakeClient({ objects });
+    expect(await readVaultOrderRecords(TABLE, ["ada", "old", "never"], { client })).toEqual({
+      ada: { kind: 0, max: 50_000_000n, paid: true, lastPeriod: 2973, paidThroughDay: 20_809 },
+      old: { kind: 1, max: 0n, paid: false, lastPeriod: 0, paidThroughDay: 0 },
+    });
   });
 });
 

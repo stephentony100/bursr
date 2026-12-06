@@ -6,7 +6,9 @@ import { listInvoices } from "../invoices";
 import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
 import { isSuiBackend } from "../sui-state";
-import { isSuiOwnerCode, SUI_OWNER_CODE } from "../sui-route";
+import { isSuiOwnerCode, SUI_OWNER_CODE, SUI_OWNER_SKIPPED, suiOwnerCode } from "../sui-route";
+import { suiUsdcToken } from "../sui-network";
+import { ownerPayKindFor, type SuiOwnerPayKind } from "../sui-owner-pay";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
 // and what it will pay next. Read-only.
@@ -30,6 +32,8 @@ export interface NeedsYou {
   forWhat: string;
   amountUsd: bigint;
   reason: string;
+  /** Sui, kind "owner": which "Pay it yourself" approval pays it (null: the wallet can't, e.g. paid on another chain), and whether "Let the agent try again" may help. */
+  ownerPay?: { payKind: SuiOwnerPayKind | null; canRelease: boolean };
 }
 
 export interface Upcoming {
@@ -123,7 +127,9 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
         return { itemId: r.id, payeeId: r.payeeId, kind: "naira" as const, payeeName: r.payeeName, forWhat: r.forWhat, amountUsd: BigInt(r.amountUsd), reason: nairaWords };
       }
       const waitsForWallet = r.payStatus === "planned" && unconfirmed.has(r.payeeId);
+      const owner = sui && r.payStatus === "waiting" && isSuiOwnerCode(r.payCode);
       return {
+        ...(owner ? { ownerPay: ownerPayFor(r) } : {}),
         itemId: r.id,
         payeeId: r.payeeId,
         kind: waitsForWallet ? "wallet" : r.payStatus === "failed" ? "failed" : r.payStatus === "waiting" ? (isSuiOwnerCode(r.payCode) ? "owner" : (r.payCode as "funds" | "payee")) : "approve",
@@ -136,6 +142,14 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
   );
 }
 
+/** Sui: "Pay it yourself" only for USDC to a Sui address; the agent may be let try again unless the week or month has passed or the person is paid on another chain. */
+function ownerPayFor(r: { kind: string; payPeriod: string | null; payout: string; payCode: string | null }): NonNullable<NeedsYou["ownerPay"]> {
+  const token = (JSON.parse(r.payout) as Payout | null)?.token;
+  const usdcOnSui = token?.chain === "sui" && token.assetId === suiUsdcToken().assetId;
+  const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet");
+  return { payKind: usdcOnSui ? ownerPayKindFor(r) : null, canRelease: !stuck };
+}
+
 /** The next payments the agent will make by itself, over the coming two weeks. */
 export async function comingUp(db: PrismaClient, now = new Date(), days = 14): Promise<Upcoming[]> {
   const business = await getBusiness(db);
@@ -146,7 +160,10 @@ export async function comingUp(db: PrismaClient, now = new Date(), days = 14): P
   const [payees, invoices, handled] = await Promise.all([
     listPayees(db),
     listInvoices(db),
-    db.planItem.findMany({ where: { dueKey: { not: null }, placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, select: { dueKey: true, payPeriod: true } }),
+    db.planItem.findMany({
+      where: { dueKey: { not: null }, OR: [{ placement: "in", payStatus: { notIn: ["failed", "refunded"] } }, { placement: "removed", payCode: SUI_OWNER_SKIPPED }] },
+      select: { dueKey: true, payPeriod: true },
+    }),
   ]);
   const done = new Set(handled.map((h) => h.dueKey!));
   // As the plan does (lib/plan.ts): after a payday change, nothing on or before the last pay, and once per week or month.

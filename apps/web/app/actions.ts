@@ -24,7 +24,10 @@ import {
   approvePlan,
   approvePlanItem,
   cancelPayment,
+  letAgentTryAgain,
+  markPaidOutside,
   payOnce,
+  skipOwnerPayment,
   retryPayment,
   setupBusiness,
   changePayout,
@@ -52,6 +55,7 @@ import { pendingChanges } from "@/lib/pending-changes";
 import { moveMoneyHome } from "@/lib/move-home";
 import { trustSignedPayees } from "@/lib/trust";
 import { paymentStatus, type PaymentStatus } from "@/lib/payment-status";
+import { isSuiEdition } from "@/lib/sui-network";
 
 // Every action is an untrusted entry point: each one resolves the owner from
 // the session itself and validates its input. Owner-only changes go through
@@ -863,5 +867,36 @@ export async function cancelPaymentAction(_prev: FormResult, f: FormData): Promi
   return run(async () => {
     await cancelPayment(await appDb(), await requireOwner(), text(f, "itemId"));
     return "Cancelled. Nothing was paid.";
+  });
+}
+
+// --- Sui: a payment the agent handed to the owner (lib/sui-route.ts) -----------------------------
+
+function suiOnly() {
+  if (!isSuiEdition()) throw new Error("This is part of Bursr on Sui.");
+}
+
+export async function paidOutsideAction(_prev: FormResult, f: FormData): Promise<FormResult> {
+  return run(async () => {
+    suiOnly();
+    await markPaidOutside(await appDb(), await requireOwner(), text(f, "itemId"));
+    return "Marked as paid outside Bursr. It won't be paid again.";
+  });
+}
+
+export async function skipOwnerPaymentAction(_prev: FormResult, f: FormData): Promise<FormResult> {
+  return run(async () => {
+    suiOnly();
+    await skipOwnerPayment(await appDb(), await requireOwner(), text(f, "itemId"));
+    return "Skipped. Nothing was paid, and it won't come back.";
+  });
+}
+
+export async function letAgentTryAgainAction(_prev: FormResult, f: FormData): Promise<FormResult> {
+  return run(async () => {
+    suiOnly();
+    await letAgentTryAgain(await appDb(), await requireOwner(), text(f, "itemId"));
+    kickAgent();
+    return "The agent will pay it now. Watch the feed.";
   });
 }
