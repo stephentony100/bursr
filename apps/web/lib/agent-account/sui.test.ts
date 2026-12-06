@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   sweepIntoVault: vi.fn(),
   transactionStatus: vi.fn(),
   vaultKeyUsed: vi.fn(),
+  getStatus: vi.fn(),
 }));
 vi.mock("../sui", async (importOriginal) => {
   const real = await importOriginal<typeof import("../sui")>();
@@ -24,6 +25,12 @@ vi.mock("../sui", async (importOriginal) => {
     transactionStatus: h.transactionStatus,
     vaultKeyUsed: h.vaultKeyUsed,
   };
+});
+
+// 1Click's status is faked too: no network.
+vi.mock("../oneclick", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../oneclick")>();
+  return { ...real, getStatus: h.getStatus };
 });
 
 import { suiNetwork, suiUsdcToken } from "../sui-network";
@@ -90,6 +97,7 @@ beforeEach(() => {
   h.sweepIntoVault.mockReset();
   h.transactionStatus.mockReset();
   h.vaultKeyUsed.mockReset();
+  h.getStatus.mockReset();
 });
 
 describe("SuiVaultAccount.status", () => {
@@ -618,6 +626,88 @@ describe("SuiVaultAccount.outcome", () => {
   it("propagates an unexpected read error (so the caller's own retry/backoff handles it), rather than swallowing it", async () => {
     h.transactionStatus.mockRejectedValue(new Error("The network couldn't be reached."));
     await expect(account().outcome(DIGEST)).rejects.toThrow("The network couldn't be reached.");
+  });
+});
+
+describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit address>)", () => {
+  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
+  const DEPOSIT = "0x" + "de".repeat(32);
+  const TRON = "TXYZ1234567890abcdefghijklmnopqrst";
+  const ASSET = "nep141:tron-d28a265909efecdcee7c5028585214ea0b96f015.omft.near";
+  const status = (s: string, swapDetails: Record<string, unknown> = {}) => ({
+    correlationId: "c0ffee",
+    status: s,
+    updatedAt: "2026-12-09T10:05:00.000Z",
+    quoteResponse: { quoteRequest: { recipient: TRON, destinationAsset: ASSET } },
+    swapDetails: { intentHashes: [], nearTxHashes: [], originChainTxHashes: [], destinationChainTxHashes: [], ...swapDetails },
+  });
+  const deliveredTo = { recipient: TRON, asset: ASSET };
+
+  it("asks 1Click by the deposit address, never the Sui network", async () => {
+    h.getStatus.mockResolvedValue(status("PROCESSING"));
+    await account().outcome(`1click:${DEPOSIT}`);
+    expect(h.getStatus).toHaveBeenCalledWith(DEPOSIT);
+    expect(h.transactionStatus).not.toHaveBeenCalled();
+  });
+
+  it("SUCCESS is delivered, with the destination chain's transaction and the amount that arrived", async () => {
+    h.getStatus.mockResolvedValue(status("SUCCESS", { amountOut: "50000000", destinationChainTxHashes: [{ hash: "tronhash", explorerUrl: "https://tronscan.org" }] }));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "done", txHash: "tronhash", amountOut: 50_000_000n, deliveredTo });
+  });
+
+  it("REFUNDED is refunded: the money comes back to the vault (the sweep pulls it in)", async () => {
+    h.getStatus.mockResolvedValue(status("REFUNDED", { refundedAmount: "50650000" }));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", deliveredTo });
+  });
+
+  it.each([
+    ["FAILED", "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet."],
+    ["INCOMPLETE_DEPOSIT", "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet."],
+  ])("%s is failed, plainly", async (s, reason) => {
+    h.getStatus.mockResolvedValue(status(s));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "failed", reason, deliveredTo });
+  });
+
+  it.each(["PENDING_DEPOSIT", "KNOWN_DEPOSIT_TX", "PROCESSING"])("%s is still on its way", async (s) => {
+    h.getStatus.mockResolvedValue(status(s));
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "pending", reason: s, deliveredTo });
+  });
+
+  it("says nothing about where it went when 1Click doesn't", async () => {
+    h.getStatus.mockResolvedValue({ ...status("PROCESSING"), quoteResponse: undefined });
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "pending", reason: "PROCESSING" });
+  });
+
+  it("propagates a read error, like the Sui digest path", async () => {
+    h.getStatus.mockRejectedValue(new Error("timed out"));
+    await expect(account().outcome(`1click:${DEPOSIT}`)).rejects.toThrow("timed out");
+  });
+});
+
+describe("SuiVaultAccount.freezePayments: the agent pauses the wallet (it can never unpause)", () => {
+  beforeEach(seedBusiness);
+
+  it("sends vault::freeze_payments(vault) with the agent as sender and Bursr's sponsor paying the fee", async () => {
+    const { client, calls } = fakeClient();
+    await payingAccount({ client }).freezePayments();
+    const { data, call, input, signatures, bytes } = sentCall(calls);
+    expect(`${call.module}::${call.function}`).toBe("vault::freeze_payments");
+    expect(normalizeSuiAddress(call.package)).toBe(normalizeSuiAddress(suiNetwork().packageId));
+    expect(call.typeArguments.map((t) => normalizeStructTag(t))).toEqual([normalizeStructTag(suiNetwork().usdcType)]);
+    expect(call.arguments).toHaveLength(1);
+    expect(input(0).Object.SharedObject).toMatchObject({ objectId: VAULT_ID, mutable: true });
+    expect(data.sender).toBe(agentKey.toSuiAddress());
+    expect(data.gasData.owner).toBe(sponsorKey.toSuiAddress());
+    expect(await agentKey.getPublicKey().verifyTransaction(bytes, signatures[0])).toBe(true);
+    expect(await sponsorKey.getPublicKey().verifyTransaction(bytes, signatures[1])).toBe(true);
+    // The fee counts against the business's allowance like any agent transaction.
+    expect(await sponsorSpentToday(BIZ())).toBe(2_500_000n);
+  });
+
+  it("throws when it can't, so the caller says so (and still stops paying on its own side)", async () => {
+    const { client } = fakeClient({ executeThrows: Object.assign(new Error("rejected"), { cause: { code: "rejected" } }) });
+    await expect(payingAccount({ client }).freezePayments()).rejects.toThrow();
+    await expect(payingAccount({ db: undefined }).freezePayments()).rejects.toThrow("Can't pay without the business's records.");
   });
 });
 

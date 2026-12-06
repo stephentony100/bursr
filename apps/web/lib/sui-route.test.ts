@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Payee, Payout } from "./domain";
 import type { PlanItemView } from "./plans";
-import { effectiveSuiRoute, isSuiOwnerCode, suiOwnerCode, suiRoute, type SuiRouteInput } from "./sui-route";
+import { checkSuiCrossQuote, effectiveSuiRoute, isSuiOwnerCode, suiOwnerCode, suiRoute, type SuiCrossQuoteInput, type SuiRouteInput } from "./sui-route";
+import { SUI_USDC_ONECLICK } from "./oneclick";
 import { suiUsdcToken } from "./sui-network";
 import type { SuiChainState } from "./sui-state";
 import { suiTzShifted } from "./sui-vault";
@@ -189,11 +190,14 @@ describe("other chains", () => {
     expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet", signed: { payees: [], state: orders({}) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
   });
 
-  it("until paying on other chains is built, the agent treats a cross-chain route as the owner's (the one place both the engine and payItem ask)", () => {
+  it("on mainnet a cross-chain route is the agent's; on testnet it stays the owner's (the one place both the engine and payItem ask)", () => {
     const crossChain = route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet" });
-    expect(effectiveSuiRoute(crossChain)).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
-    for (const r of [route({ item: oneOff() }), route({ item: wages("2026-12-07") }), route({ item: wages("2026-11-30") }), route({ item: wages("2026-12-21") })]) {
-      expect(effectiveSuiRoute(r)).toBe(r);
+    expect(effectiveSuiRoute(crossChain, "mainnet")).toBe(crossChain);
+    expect(effectiveSuiRoute(crossChain, "testnet")).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
+    for (const network of ["testnet", "mainnet"] as const) {
+      for (const r of [route({ item: oneOff() }), route({ item: wages("2026-12-07") }), route({ item: wages("2026-11-30") }), route({ item: wages("2026-12-21") })]) {
+        expect(effectiveSuiRoute(r, network)).toBe(r);
+      }
     }
   });
 
@@ -223,5 +227,76 @@ describe("the code a payment handed to the owner carries", () => {
     expect(suiOwnerCode("past")).toBe("owner:past");
     expect(isSuiOwnerCode("owner:unsigned")).toBe(true);
     for (const other of [null, undefined, "owner", "funds", "transient", "not_yet"]) expect(isSuiOwnerCode(other)).toBe(false);
+  });
+});
+
+describe("checking a live 1Click quote before the vault pays it (never pay a mismatched quote)", () => {
+  const VAULT = `0x${"77".repeat(32)}`;
+  const DEPOSIT = `0x${"de".repeat(32)}`;
+  const BASE_ADDR = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+  const NOW = new Date("2026-12-09T10:00:00Z");
+  const quote = (over: Partial<SuiCrossQuoteInput["quote"]> = {}, echo: Record<string, string> = {}): SuiCrossQuoteInput["quote"] => ({
+    depositAddress: DEPOSIT,
+    depositMemo: null,
+    amountIn: 51_000_000n,
+    amountOut: 50_000_000n,
+    deadline: "2026-12-09T10:20:00.000Z",
+    echo: { recipient: onTron.address, destinationAsset: USDT_TRON.assetId, originAsset: SUI_USDC_ONECLICK, refundTo: VAULT, ...echo },
+    ...over,
+  });
+  const check = (q: SuiCrossQuoteInput["quote"], over: Partial<SuiCrossQuoteInput> = {}) =>
+    checkSuiCrossQuote({ quote: q, payout: onTron, amountOut: 50n * M, max: (515n * M) / 10n, capUnits: 400n * M, refundTo: VAULT, now: NOW, ...over });
+
+  it("a quote that delivers what they're owed, to their saved details, within the order and the cap, passes", () => {
+    expect(check(quote())).toEqual({ ok: true });
+  });
+
+  it("refuses a quote for a different recipient", () => {
+    expect(check(quote({}, { recipient: "TOtherAddress000000000000000000000" }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("compares addresses the way their chain does: an EVM address in another case is the same address", () => {
+    const base = { token: { ...USDT_TRON, chain: "base", assetId: "nep141:base-usdc" }, address: BASE_ADDR, memo: null };
+    const q = quote({}, { recipient: BASE_ADDR.toLowerCase(), destinationAsset: "nep141:base-usdc" });
+    expect(check(q, { payout: base })).toEqual({ ok: true });
+  });
+
+  it("refuses a quote whose answer doesn't say where it delivers", () => {
+    expect(check(quote({ echo: null }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("refuses a quote in another token", () => {
+    expect(check(quote({}, { destinationAsset: "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.omft.near" }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("refuses a quote whose refunds wouldn't come back to the vault, or that isn't from Sui USDC", () => {
+    expect(check(quote({}, { refundTo: `0x${"99".repeat(32)}` }))).toMatchObject({ ok: false, kind: "mismatch" });
+    expect(check(quote({}, { originAsset: "nep141:sui.omft.near" }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("refuses a quote that delivers less than they're owed", () => {
+    expect(check(quote({ amountOut: 49_999_999n }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("refuses when the quote costs more than their standing order allows", () => {
+    expect(check(quote({ amountIn: 51_500_001n }))).toMatchObject({ ok: false, kind: "over_max" });
+    expect(check(quote({ amountIn: 51_500_000n }))).toEqual({ ok: true });
+  });
+
+  it("refuses when the quote costs more than the largest single payment", () => {
+    expect(check(quote(), { capUnits: 50_000_000n })).toMatchObject({ ok: false, kind: "over_cap" });
+  });
+
+  it("refuses a deposit address that isn't a Sui address, or that needs a memo the vault can't send", () => {
+    expect(check(quote({ depositAddress: "TDepositOnTron0000000000000000000" }))).toMatchObject({ ok: false, kind: "mismatch" });
+    expect(check(quote({ depositMemo: "123456" }))).toMatchObject({ ok: false, kind: "mismatch" });
+  });
+
+  it("refuses a quote about to run out: its address would stop taking money", () => {
+    expect(check(quote({ deadline: "2026-12-09T10:01:00.000Z" }))).toMatchObject({ ok: false, kind: "expired" });
+  });
+
+  it("refuses nothing to pay", () => {
+    expect(check(quote({ amountIn: 0n }))).toMatchObject({ ok: false, kind: "mismatch" });
   });
 });

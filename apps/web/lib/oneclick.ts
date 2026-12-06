@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { readEnv } from "./env";
 import { fetchJson } from "./http";
+import { suiNetwork } from "./sui-network";
 
 // NEAR Intents 1Click API client. Endpoints and fields per
 // https://docs.near-intents.org/integration/distribution-channels/1click-api
@@ -37,13 +38,32 @@ export const QuoteRequestSchema = z.object({
   quoteWaitingTimeMs: z.number().int().optional(),
   appFees: z.array(z.object({ recipient: z.string(), fee: z.number().int() })).optional(),
   confidentiality: z.enum(["public", "basic", "advanced"]).optional(),
+  // OpenAPI QuoteRequest.depositMode: "`SIMPLE` - usual deposit with only deposit address. `MEMO` - some chains will
+  // **REQUIRE** the `memo` together with `depositAddress`" (default SIMPLE).
+  depositMode: z.enum(["SIMPLE", "MEMO"]).optional(),
 });
 export type QuoteRequest = z.infer<typeof QuoteRequestSchema>;
+
+/** The request as 1Click echoes it back (QuoteResponse.quoteRequest): where the swap really delivers, and refunds. */
+export const QuoteRequestEchoSchema = z.looseObject({
+  recipient: z.string().optional(),
+  recipientType: z.string().optional(),
+  destinationAsset: z.string().optional(),
+  originAsset: z.string().optional(),
+  refundTo: z.string().optional(),
+  refundType: z.string().optional(),
+  depositType: z.string().optional(),
+  depositMode: z.string().optional(),
+  swapType: z.string().optional(),
+  amount: z.string().optional(),
+});
+export type QuoteRequestEcho = z.infer<typeof QuoteRequestEchoSchema>;
 
 export const QuoteResponseSchema = z.looseObject({
   correlationId: z.string().optional(),
   timestamp: z.string().optional(),
   signature: z.string().optional(),
+  quoteRequest: QuoteRequestEchoSchema.optional(),
   quote: z.looseObject({
     depositAddress: z.string().optional(),
     depositMemo: z.string().nullable().optional(),
@@ -79,15 +99,23 @@ export const TERMINAL_STATUSES: ReadonlySet<SwapStatus> = new Set([
   "FAILED",
 ]);
 
+const TxHashSchema = z.looseObject({ hash: z.string(), explorerUrl: z.string().optional() });
+
 export const StatusResponseSchema = z.looseObject({
   correlationId: z.string().optional(),
   status: SwapStatus,
   updatedAt: z.string().optional(),
+  // OpenAPI GetExecutionStatusResponse.quoteResponse: "Quote response from the original request".
+  quoteResponse: z.looseObject({ quoteRequest: QuoteRequestEchoSchema.optional() }).optional(),
   swapDetails: z
     .looseObject({
       nearTxHashes: z.array(z.string()).optional(),
-      destinationChainTxHashes: z.array(z.object({ hash: z.string(), explorerUrl: z.string() })).optional(),
+      amountOut: z.string().optional(),
+      originChainTxHashes: z.array(TxHashSchema).optional(),
+      destinationChainTxHashes: z.array(TxHashSchema).optional(),
+      refundedAmount: z.string().optional(),
       refundReason: z.string().optional(),
+      depositedAmount: z.string().optional(),
     })
     .optional(),
 });
@@ -133,4 +161,116 @@ export async function getStatus(depositAddress: string, depositMemo?: string): P
   const q = new URLSearchParams({ depositAddress });
   if (depositMemo) q.set("depositMemo", depositMemo);
   return fetchJson(`${base()}/v0/status?${q}`, StatusResponseSchema, { headers: headers() });
+}
+
+// --- Sui edition: paying people on other chains (mainnet only) ------------------------------------------------------
+
+/**
+ * Circle's USDC on Sui as 1Click names it (live GET /v0/tokens, 6 Dec 2026: blockchain "sui", symbol "USDC",
+ * decimals 6, contractAddress 0xdba34672…::usdc::USDC, the mainnet coin type in lib/sui-network.ts).
+ */
+export const SUI_USDC_ONECLICK = "nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near";
+
+/** A payment's reference to its 1Click delivery: `1click:<deposit address>` (lib/pay.ts, lib/agent-account/sui.ts). */
+export const ONECLICK_REF = "1click:";
+
+export const ONECLICK_MAINNET_ONLY = "Paying people on other chains starts when Bursr on Sui goes live.";
+
+/** How long a live quote's deposit address takes money (our request's `deadline`). */
+export const SUI_QUOTE_DEADLINE_MS = 20 * 60_000;
+
+/** A live (non-dry) quote from the Sui vault to someone on another chain: where to pay and how much, as 1Click said. */
+export interface LiveSuiQuote {
+  /** The Sui address the vault pays (depositType ORIGIN_CHAIN). */
+  depositAddress: string;
+  /** SIMPLE mode has none; a memo the vault can't send would lose the money. */
+  depositMemo: string | null;
+  /** Sui USDC the vault pays (smallest units): the input with its slippage buffer; any excess is refunded to the vault. */
+  amountIn: bigint;
+  minAmountIn: bigint;
+  /** What the person receives, in their token's smallest units (EXACT_OUTPUT). */
+  amountOut: bigint;
+  /** The quote's own deadline (or ours): after it the deposit address stops taking money. */
+  deadline: string;
+  /** The request as 1Click echoed it: where the money really goes, and where refunds go. Null if it didn't say. */
+  echo: QuoteRequestEcho | null;
+  correlationId: string | null;
+  timeEstimateSec: number;
+}
+
+export type LiveSuiQuoteResult = { ok: true; quote: LiveSuiQuote } | { ok: false; reason: string };
+
+/** suiNetwork() refuses mainnet today (it throws), so this is false on every network this build can run on. */
+function onSuiMainnet(): boolean {
+  try {
+    return suiNetwork().network === "mainnet";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A live 1Click quote that pays `payout` exactly `amountOut` from the Sui vault, with refunds going back to the vault
+ * (`refundTo`, its object address). Refused unless the Sui edition runs on mainnet: 1Click has no testnet, and a live
+ * quote hands out a real deposit address. Nothing here pays: lib/pay.ts checks the quote, then the vault pays it.
+ */
+export async function liveQuoteFromSui(
+  { payout, amountOut, refundTo }: { payout: { token: { assetId: string }; address: string }; amountOut: bigint; refundTo: string },
+  now = new Date(),
+): Promise<LiveSuiQuoteResult> {
+  if (!onSuiMainnet()) return { ok: false, reason: ONECLICK_MAINNET_ONLY };
+  if (amountOut <= 0n) return { ok: false, reason: "Nothing to pay." };
+  const deadline = new Date(now.getTime() + SUI_QUOTE_DEADLINE_MS).toISOString();
+  let res: QuoteResponse;
+  try {
+    res = await getQuote({
+      dry: false,
+      swapType: "EXACT_OUTPUT",
+      slippageTolerance: readEnv().ONECLICK_SLIPPAGE_BPS,
+      originAsset: SUI_USDC_ONECLICK,
+      depositType: "ORIGIN_CHAIN",
+      destinationAsset: payout.token.assetId,
+      amount: amountOut.toString(),
+      refundTo,
+      refundType: "ORIGIN_CHAIN",
+      recipient: payout.address,
+      recipientType: "DESTINATION_CHAIN",
+      deadline,
+      depositMode: "SIMPLE",
+      quoteWaitingTimeMs: 3000,
+    });
+  } catch (e) {
+    return { ok: false, reason: `No price quote: ${oneClickErrorMessage(e)}` };
+  }
+  const q = res.quote;
+  const int = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? BigInt(v) : null);
+  const amountIn = int(q.amountIn);
+  const out = int(q.amountOut);
+  if (!q.depositAddress || amountIn === null || out === null) return { ok: false, reason: "The exchange service's answer didn't say where or how much to pay." };
+  return {
+    ok: true,
+    quote: {
+      depositAddress: q.depositAddress,
+      depositMemo: q.depositMemo ?? null,
+      amountIn,
+      minAmountIn: int(q.minAmountIn) ?? amountIn,
+      amountOut: out,
+      deadline: q.deadline ?? deadline,
+      echo: res.quoteRequest ?? null,
+      correlationId: res.correlationId ?? null,
+      timeEstimateSec: q.timeEstimate ?? 60,
+    },
+  };
+}
+
+/** The 1Click error's own message when it sent one, else the HTTP one. */
+export function oneClickErrorMessage(e: unknown): string {
+  const body = (e as { body?: string }).body;
+  let message = e instanceof Error ? e.message : String(e);
+  try {
+    message = (JSON.parse(body ?? "") as { message?: string }).message ?? message;
+  } catch {
+    /* keep the HTTP message */
+  }
+  return message;
 }

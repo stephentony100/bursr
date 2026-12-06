@@ -1,12 +1,14 @@
 import { isLiveBackend } from "./agent-account/types";
 import { hasUsdcTrustline } from "./stellar";
 import { agentAccount, type ActionOutcome, type AgentAccount } from "./agent-account";
+import type { Outcome } from "./agent-account/types";
 import { readEnv } from "./env";
 import { isOnPayoutHold, samePayout, type Payee, type Payout, type Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { canReceiveOnNear, notRegisteredText } from "./near-storage";
 import { getPlan, type PlanItemView } from "./plans";
-import { amountOutFor, quotePayout } from "./quotes";
+import { liveQuoteFromSui, ONECLICK_REF, type LiveSuiQuote } from "./oneclick";
+import { amountOutFor, quotePayout, type PayoutQuote } from "./quotes";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { chainName } from "./tokens";
@@ -14,11 +16,13 @@ import { friendlyError } from "./errors";
 import { isNairaPayout } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import {
+  checkSuiCrossQuote,
   effectiveSuiRoute,
   isSuiOwnerCode,
   isSuiOwnerPayingCode,
   SUI_NOT_YET,
   SUI_OWNER_PAYING,
+  sameAddressOn,
   suiOwnerCode,
   suiPastReason,
   suiRoute,
@@ -96,9 +100,10 @@ function problemOf(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date 
 
 type RoutePayee = { id?: string; payout: Payout; recurring?: Payee["recurring"] };
 
-/** The route the agent takes now (lib/sui-route.ts effectiveSuiRoute: other chains are the owner's until Task 5). */
+/** The route the agent takes now (lib/sui-route.ts effectiveSuiRoute: other chains are the agent's on mainnet only). */
 async function routeFor(db: PrismaClient, item: PlanItemView, payee: RoutePayee, rules: Rules, now: Date): Promise<SuiRoute> {
   const [record, state, maybeSigned] = await Promise.all([getAccountRecord(db), signedSuiState(db), maybeSignedSuiState(db)]);
+  const network = suiNetwork().network;
   return effectiveSuiRoute(suiRoute({
     item,
     payee,
@@ -107,9 +112,9 @@ async function routeFor(db: PrismaClient, item: PlanItemView, payee: RoutePayee,
     maybeSigned,
     today: now,
     timeZone: rules.timeZone,
-    network: suiNetwork().network,
+    network,
     usdc: suiUsdcToken(),
-  }));
+  }), network);
 }
 
 /**
@@ -176,6 +181,67 @@ async function waitForItsPeriod(db: PrismaClient, item: ItemWords, reason: strin
 /** The idempotency key of a payment step: it changes only after a try that certainly sent nothing (payItem). */
 export const stepKey = (itemId: string, attempts: number, step: string) => (attempts === 0 ? `${itemId}:${step}` : `${itemId}:${step}:${attempts}`);
 
+/** Sui: the step that pays 1Click's deposit address for someone on another chain (mainnet only). */
+export const CROSS_CHAIN_STEP = "oneclick";
+
+/**
+ * Sui, other chains: the live 1Click quote a try is about to pay, saved on the item (PlanItem.quote, `live`) BEFORE the
+ * vault pays it, with the key it is paid under. A try under the same key reuses it and never asks for a new one: if the
+ * earlier try's payment went through, its money is at THIS deposit address, and following any other would lose track of
+ * it (the vault's used key already stops a second payment). A new key (after a try that certainly paid nothing) gets a
+ * new quote.
+ */
+interface SavedLiveQuote {
+  key: string;
+  depositAddress: string;
+  depositMemo: string | null;
+  amountIn: string;
+  minAmountIn: string;
+  amountOut: string;
+  deadline: string;
+  echo: LiveSuiQuote["echo"];
+  correlationId: string | null;
+  timeEstimateSec: number;
+}
+
+function savedLiveQuote(quoteJson: string | null | undefined, key: string): LiveSuiQuote | null {
+  if (!quoteJson) return null;
+  let saved: SavedLiveQuote | undefined;
+  try {
+    saved = (JSON.parse(quoteJson) as { live?: SavedLiveQuote }).live;
+  } catch {
+    return null;
+  }
+  if (!saved || saved.key !== key) return null;
+  return { ...saved, amountIn: BigInt(saved.amountIn), minAmountIn: BigInt(saved.minAmountIn), amountOut: BigInt(saved.amountOut) };
+}
+
+function withLiveQuote(quoteJson: string | null | undefined, q: LiveSuiQuote, key: string, now: Date): string {
+  let shown: Partial<PayoutQuote> = {};
+  try {
+    shown = quoteJson ? (JSON.parse(quoteJson) as PayoutQuote) : {};
+  } catch {
+    /* the plan's price is only for show */
+  }
+  const live: SavedLiveQuote = { ...q, key, amountIn: q.amountIn.toString(), minAmountIn: q.minAmountIn.toString(), amountOut: q.amountOut.toString() };
+  return JSON.stringify({
+    ...shown,
+    amountIn: live.amountIn,
+    minAmountIn: live.minAmountIn,
+    amountOut: live.amountOut,
+    withdrawFee: shown.withdrawFee ?? "0",
+    timeEstimateSec: q.timeEstimateSec,
+    at: now.toISOString(),
+    live,
+  });
+}
+
+/** What a payment through 1Click cost: the Sui USDC the vault paid, and the fee on top in the payee's token. */
+function crossChainAmounts(q: Pick<LiveSuiQuote, "amountIn">, token: Payout["token"], amountOut: bigint) {
+  const fee = rescale(q.amountIn, suiUsdcToken().decimals, token.decimals) - amountOut;
+  return { amountSent: q.amountIn.toString(), networkFee: (fee > 0n ? fee : 0n).toString() };
+}
+
 const UNSURE = "I couldn't check with your Bursr wallet whether my last try went through, so I'm waiting before doing anything else. I'll check again shortly.";
 
 /**
@@ -192,19 +258,28 @@ export async function settleLandedTry(
   { always = false }: { always?: boolean } = {},
 ): Promise<"sent" | "unsure" | null> {
   if (!account.alreadyPaid) return null;
-  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, attempts: true } });
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, attempts: true, quote: true } });
   if (!row) return null;
   const mayHaveLanded = always || (row.payStatus === "waiting" && row.payCode !== null && row.payCode !== "funds" && row.payCode !== SUI_NOT_YET && !isSuiOwnerCode(row.payCode));
   if (!mayHaveLanded) return null;
-  let paid: string | null;
-  try {
-    paid = await account.alreadyPaid(stepKey(item.id, row.attempts, "withdraw"));
-  } catch {
-    return "unsure";
+  // Every step that pays from the vault: the payment itself, and, for someone on another chain, the payment to 1Click's
+  // deposit address. That key can only have been used if its quote was saved first (payItem saves before paying).
+  const crossKey = stepKey(item.id, row.attempts, CROSS_CHAIN_STEP);
+  const live = savedLiveQuote(row.quote, crossKey);
+  const steps: { key: string; live: LiveSuiQuote | null }[] = [{ key: stepKey(item.id, row.attempts, "withdraw"), live: null }];
+  if (live) steps.push({ key: crossKey, live });
+  for (const step of steps) {
+    let paid: string | null;
+    try {
+      paid = await account.alreadyPaid(step.key);
+    } catch {
+      return "unsure";
+    }
+    if (!paid) continue;
+    await markPaidEarlier(db, item, step.live ? [paid, `${ONECLICK_REF}${step.live.depositAddress}`] : [paid], now, step.live);
+    return "sent";
   }
-  if (!paid) return null;
-  await markPaidEarlier(db, item, paid, now);
-  return "sent";
+  return null;
 }
 
 /**
@@ -229,9 +304,24 @@ export async function holdSuiItem(
   return route.via === "owner" ? waitForOwner(db, item, route.kind, route.reason) : waitForItsPeriod(db, item, route.reason);
 }
 
-/** An earlier try that looked unclear went through: recorded as sent, and followed like any other (refreshLivePayments). */
-async function markPaidEarlier(db: PrismaClient, item: ItemWords & Pick<PlanItemView, "payout">, correlationId: string, now: Date): Promise<"sent"> {
+/**
+ * An earlier try that looked unclear went through: recorded as sent, and followed like any other (refreshLivePayments).
+ * Through 1Click, `references` ends with its deposit address, so the delivery is followed, not just the vault's payment.
+ */
+async function markPaidEarlier(
+  db: PrismaClient,
+  item: ItemWords & Pick<PlanItemView, "payout">,
+  references: string[],
+  now: Date,
+  live: LiveSuiQuote | null = null,
+): Promise<"sent"> {
   const amountOut = item.payout ? amountOutFor(item.amountUsd, item.payout.token) : null;
+  const amounts =
+    amountOut === null
+      ? {}
+      : live && item.payout
+        ? { ...crossChainAmounts(live, item.payout.token, amountOut), amountReceived: amountOut.toString() }
+        : { amountSent: amountOut.toString(), amountReceived: amountOut.toString(), networkFee: "0" };
   await db.planItem.update({
     where: { id: item.id },
     data: {
@@ -241,8 +331,8 @@ async function markPaidEarlier(db: PrismaClient, item: ItemWords & Pick<PlanItem
       retryAt: null,
       neededUsd: null,
       sentAt: now,
-      ...(amountOut !== null ? { amountSent: amountOut.toString(), amountReceived: amountOut.toString(), networkFee: "0" } : {}),
-      references: JSON.stringify([correlationId]),
+      ...amounts,
+      references: JSON.stringify(references),
     },
   });
   await db.auditEvent.create({
@@ -250,7 +340,7 @@ async function markPaidEarlier(db: PrismaClient, item: ItemWords & Pick<PlanItem
       kind: "payment_sent",
       actor: "agent",
       message: `Sent ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}): my earlier try had gone through.`,
-      data: JSON.stringify({ itemId: item.id, references: [correlationId] }),
+      data: JSON.stringify({ itemId: item.id, references }),
     },
   });
   return "sent";
@@ -322,6 +412,112 @@ export async function payItem(
     await db.auditEvent.create({ data: { kind, actor: "agent", message, data: JSON.stringify({ itemId: item.id }) } });
   };
 
+  /**
+   * Sui, someone on another chain (mainnet only): a live 1Click quote, checked against their saved details, saved on
+   * the item, then the vault pays its deposit address under their standing order (vault::pay_order). 1Click delivers
+   * their stablecoin on their chain; refunds come back to the vault. refreshLivePayments follows the delivery.
+   */
+  const payAcrossChains = async (route: Extract<SuiRoute, { via: "cross-chain" }>): Promise<PlanItemView["payStatus"]> => {
+    const rules = (await getBusiness(db))!.rules;
+    const payout = route.payout;
+    const token = payout.token;
+    const usdc = suiUsdcToken();
+    const amountOut = amountOutFor(item.amountUsd, token);
+    const k = key(CROSS_CHAIN_STEP);
+    const record = await getAccountRecord(db);
+    if (!record?.agentId) return stop({ kind: "final", message: "There's no Bursr wallet to pay from." });
+    const vaultId = record.agentId;
+
+    // A quote saved under this key: an earlier try may have paid it. Ask the vault (whatever the item's last state),
+    // and reuse that quote, never a new one, so the same key can only ever pay, and be followed at, one address.
+    const saved = await db.planItem.findUnique({ where: { id: item.id }, select: { quote: true } });
+    let live = savedLiveQuote(saved?.quote, k);
+    const reused = live !== null;
+    if (live) {
+      let paid: string | null = null;
+      try {
+        paid = account.alreadyPaid ? await account.alreadyPaid(k) : null;
+      } catch {
+        return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+      }
+      if (paid) return markPaidEarlier(db, item, [paid, `${ONECLICK_REF}${live.depositAddress}`], now, live);
+    } else {
+      const q = await liveQuoteFromSui({ payout, amountOut, refundTo: vaultId }, now);
+      if (!q.ok) return stop({ kind: "transient", message: QUOTE_FAILED, definite: true, soon: true });
+      live = q.quote;
+    }
+
+    // Never pay a quote that doesn't match: their saved address and token, the full amount, refunds to the vault, and a
+    // cost within their order and the largest single payment.
+    const verdict = checkSuiCrossQuote({
+      quote: live,
+      payout,
+      amountOut,
+      max: route.max,
+      capUnits: rescale(BigInt(rules.perPaymentCapUsd), USD_DECIMALS, usdc.decimals),
+      refundTo: vaultId,
+      now,
+    });
+    if (!verdict.ok) {
+      // A price that ran out paid nothing (the vault just said its key is unused): the next try gets a new key and price.
+      if (verdict.kind === "expired") return stop({ kind: "transient", message: `${verdict.reason} I'll get a new price and try again.`, definite: true, soon: !reused });
+      return stop({ kind: "final", message: verdict.reason });
+    }
+    const costUsd = rescale(live.amountIn, usdc.decimals, USD_DECIMALS);
+    const usage = await account.status();
+    if (usage.spentThisWeekUsd + costUsd > BigInt(rules.weeklyCapUsd)) {
+      return stop({ kind: "budget", message: "Your weekly limit is used up. I'll pay it when the limit refills.", until: usage.weekResetsAt });
+    }
+
+    // Taken for this try, and the quote saved with its key, in one step, before anything is paid.
+    const taken = await db.planItem.updateMany({
+      where: { id: item.id, ...AGENT_MAY_CHANGE },
+      data: { payStatus: "paying", ...(reused ? {} : { quote: withLiveQuote(saved?.quote, live, k, now) }) },
+    });
+    if (taken.count === 0) return statusNow(db, item.id);
+
+    const feeUsd = costUsd > item.amountUsd ? costUsd - item.amountUsd : 0n;
+    await step(
+      "payment_sending",
+      `Sending ${formatUsd(item.amountUsd)} to ${item.payeeName} in ${token.symbol} on ${chainName(token.chain)} through NEAR Intents${feeUsd > 0n ? `, plus up to ${formatUsd(feeUsd)} exchange fee from your wallet so they get the full amount` : ""}…`,
+    );
+    needed = costUsd;
+    const paid = await account.execute(
+      { kind: "withdraw", asset: usdc.assetId, amount: live.amountIn, chain: "sui", recipient: live.depositAddress, memo: null, order: { person: route.person, period: route.period } },
+      k,
+    );
+    if (paid.status === "refused" && paid.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, item);
+    if (paid.status === "refused" && paid.refusal.code === "period_past") {
+      return waitForOwner(db, item, "past", suiPastReason(item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week"));
+    }
+    if (paid.status === "refused") return stop(problemFromRefusal(paid, usage.weekResetsAt));
+
+    const references = [paid.correlationId, `${ONECLICK_REF}${live.depositAddress}`];
+    await db.planItem.update({
+      where: { id: item.id },
+      data: {
+        payStatus: "sent",
+        payReason: null,
+        payCode: null,
+        retryAt: null,
+        neededUsd: null,
+        sentAt: now,
+        ...crossChainAmounts(live, token, amountOut),
+        amountReceived: amountOut.toString(),
+        references: JSON.stringify(references),
+      },
+    });
+    await db.auditEvent.create({
+      data: {
+        kind: "payment_sent",
+        actor: "agent",
+        message: `Sent ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}) in ${token.symbol} on ${chainName(token.chain)}, through NEAR Intents.`,
+        data: JSON.stringify({ itemId: item.id, references }),
+      },
+    });
+    return "sent";
+  };
+
   try {
     const business = (await getBusiness(db))!;
     const planned = item.payout;
@@ -351,14 +547,14 @@ export async function payItem(
     if (account.backend === "sui") {
       const route = await routeFor(db, item, "id" in payee ? { id: payee.id, payout: payee.payout, recurring: payee.recurring } : { payout: payee.payout }, rules, now);
       if (route.via === "owner" || route.via === "not-yet") return holdSuiItem(db, account, item, route, now);
-      // effectiveSuiRoute keeps other chains with the owner until Task 5 builds them.
-      if (route.via === "cross-chain") throw new Error("Paying people on other chains isn't built yet.");
-      sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
       // An unclear last try may have gone through: its payment is already in the vault's week, so Bursr's own limit
       // checks below would refuse it, count a try and move to a new key that pays again. Ask the vault first.
       const landed = await settleLandedTry(db, account, item, now);
       if (landed === "sent") return "sent";
       if (landed === "unsure") return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+      // Someone on another chain (mainnet only: effectiveSuiRoute): the vault pays 1Click's deposit address.
+      if (route.via === "cross-chain") return await payAcrossChains(route);
+      sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
     }
 
     // The business pays the network fee, so they receive the full amount: send what they're owed plus
@@ -532,9 +728,25 @@ export async function refreshLivePayments(db: PrismaClient, account: AgentAccoun
   const sent = await db.planItem.findMany({ where: { payStatus: "sent" } });
   for (const i of sent) {
     const refs = JSON.parse(i.references) as string[];
-    const last = [...refs].reverse().find((r) => !r.startsWith("sim_") && !r.startsWith("tx:"));
+    const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith("tx:"));
+    const last = ids.at(-1);
     if (!last) continue;
-    const o = await account.outcome(last);
+    let o: Outcome;
+    if (last.startsWith(ONECLICK_REF)) {
+      // Through 1Click (Sui, other chains): the vault's payment to the deposit address first (if it failed, nothing was
+      // sent), then 1Click's delivery.
+      const vaultPaid = ids.length > 1 ? await account.outcome(ids[ids.length - 2]) : null;
+      if (vaultPaid?.state === "pending") continue;
+      o = vaultPaid && vaultPaid.state !== "done" ? vaultPaid : await account.outcome(last);
+      // Spec §5: a delivery that doesn't match the saved details freezes the agent and tells the owner.
+      const payout = JSON.parse(i.payout) as Payout;
+      if (o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
+        await stopForDeliveryMismatch(db, account, i, refs, o);
+        continue;
+      }
+    } else {
+      o = await account.outcome(last);
+    }
     if (o.state === "pending") continue;
     const next = o.state === "done" ? "delivered" : o.state === "refunded" ? "refunded" : "failed";
     // What actually arrived settles the real network fee; if the estimate was low, say so plainly.
@@ -562,6 +774,62 @@ export async function refreshLivePayments(db: PrismaClient, account: AgentAccoun
     });
   }
   await closeFinishedPlans(db);
+}
+
+/** PlanItem.payCode of a payment 1Click delivered somewhere other than the saved details (lib/agent/engine.ts says it its own way). */
+export const DELIVERY_MISMATCH = "delivery_mismatch";
+
+/**
+ * Spec §5, "A delivery doesn't match the saved details": the agent freezes the wallet (vault::freeze_payments; only the
+ * owner can unfreeze), Bursr's own rules are paused too (so nothing more is tried even if the wallet couldn't be
+ * reached), the payment is marked failed and never retried, and the owner is told plainly.
+ */
+async function stopForDeliveryMismatch(
+  db: PrismaClient,
+  account: AgentAccount,
+  item: { id: string; payeeName: string; forWhat: string },
+  refs: string[],
+  o: Outcome,
+): Promise<void> {
+  await db.planItem.update({
+    where: { id: item.id },
+    data: {
+      payStatus: "failed",
+      payCode: DELIVERY_MISMATCH,
+      payReason: `The exchange service sent this to different details than the ones saved for ${item.payeeName}. I paused all payments.`,
+      retryAt: null,
+      references: JSON.stringify(o.txHash ? [...refs, `tx:${o.txHash}`] : refs),
+    },
+  });
+  let walletFrozen = false;
+  if (account.freezePayments) {
+    try {
+      await account.freezePayments();
+      walletFrozen = true;
+    } catch (e) {
+      console.error("[bursar] the agent couldn't pause the wallet:", e instanceof Error ? e.message : String(e));
+    }
+  }
+  const business = await getBusiness(db);
+  if (business && !business.rules.frozen) {
+    await db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...business.rules, frozen: true }) } });
+  }
+  // The wallet is paused now: its signed record says so too, so the owner isn't asked to confirm a pause.
+  const record = walletFrozen ? await getAccountRecord(db) : null;
+  if (record && !record.policy.frozen) {
+    await db.agentAccount.update({ where: { id: "main" }, data: { policy: JSON.stringify({ ...record.policy, frozen: true }) } });
+  }
+  await db.auditEvent.create({
+    data: {
+      kind: "account_frozen",
+      actor: "agent",
+      message:
+        `I paused all payments: the payment to ${item.payeeName} (${item.forWhat}) went to different details than the ones you saved for them. ` +
+        (walletFrozen ? "" : "I couldn't pause your Bursr wallet itself just now, but I won't pay anyone. ") +
+        `Check ${item.payeeName}'s details, then turn payments back on on the Limits page.`,
+      data: JSON.stringify({ itemId: item.id, deliveredTo: o.deliveredTo ?? null }),
+    },
+  });
 }
 
 export async function closeFinishedPlans(db: PrismaClient) {

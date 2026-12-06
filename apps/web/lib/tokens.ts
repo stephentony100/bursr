@@ -4,7 +4,7 @@ import { getTokens, type Token } from "./oneclick";
 import { readEnv } from "./env";
 import { NAIRA_BANK } from "./naira-payee";
 import { STELLAR_USDC } from "./stellar-vault";
-import { isSuiEdition, suiUsdcToken } from "./sui-network";
+import { isSuiEdition, suiNetwork, suiUsdcToken } from "./sui-network";
 
 // Payout tokens come from 1Click's GET /v0/tokens. If it cannot be reached,
 // dry-run falls back to fixtures/tokens.snapshot.json (saved from the same
@@ -30,9 +30,20 @@ export async function payoutTokens(): Promise<PayoutToken[]> {
   // The Stellar edition pays in one token: Circle's USDC on Stellar.
   // People can also be paid naira to a Nigerian bank (lib/naira-payee.ts).
   if (readEnv().BURSAR_MODE === "live" && readEnv().BURSR_CHAIN === "stellar") return [STELLAR_USDC, NAIRA_BANK];
-  // The Sui edition (testnet) pays in Circle's USDC on Sui, named by its coin
-  // type (not 1Click's id). No naira: the naira provider is Stellar-only.
-  if (isSuiEdition()) return [suiUsdcToken()];
+  // The Sui edition pays in Circle's USDC on Sui, named by its coin type (not
+  // 1Click's id). On mainnet it also pays the other chains' stablecoins through
+  // NEAR Intents 1Click (lib/pay.ts), which has no testnet, so on testnet it is
+  // USDC on Sui only. No naira: the naira provider is Stellar-only.
+  if (isSuiEdition()) {
+    const usdc = suiUsdcToken();
+    if (suiNetwork().network !== "mainnet") return [usdc];
+    return [usdc, ...(await oneClickStablecoins()).filter((t) => t.chain !== "sui")];
+  }
+  return oneClickStablecoins();
+}
+
+/** The stablecoins 1Click pays out, one per symbol and chain (the NEAR edition's list), cached for 10 minutes. */
+async function oneClickStablecoins(): Promise<PayoutToken[]> {
   if (cache && Date.now() - cache.at < 10 * 60 * 1000) return cache.tokens;
   let tokens: PayoutToken[];
   try {

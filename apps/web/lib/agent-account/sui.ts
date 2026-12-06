@@ -4,6 +4,7 @@ import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
 import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import { friendlyError } from "../errors";
+import { getStatus, ONECLICK_REF, type StatusResponse } from "../oneclick";
 import type { PrismaClient } from "../generated/prisma/client";
 import { rescale, USD_DECIMALS } from "../money";
 import { addDays, localDay } from "../schedule";
@@ -45,7 +46,9 @@ import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./type
 // Correlation ids: `<digest>@<maxEpoch>` for a payment that was sent (or may
 // have been), so outcome() can tell one that can never run any more from one
 // still on its way; `already-paid:<key hex>` when the vault had already paid
-// that key (an earlier try went through).
+// that key (an earlier try went through); `1click:<deposit address>` for the
+// delivery of a payment to someone on another chain (mainnet only): the vault
+// paid 1Click's deposit address, and 1Click's status says how it ended.
 
 export interface SuiVaultConfig {
   vaultId: string;
@@ -137,6 +140,37 @@ export function startOfTomorrow(now: Date, timeZone: string): Date {
   const offsetAt = (at: number) => suiTzShifted(timeZone, new Date(at)) - 840;
   const guess = midnightUtc - offsetAt(midnightUtc) * 60_000;
   return new Date(midnightUtc - offsetAt(guess) * 60_000 + 60_000);
+}
+
+/**
+ * 1Click's status of a payment the vault made to its deposit address (docs.near-intents.org check-swap-execution-status):
+ * SUCCESS is delivered; REFUNDED came back to the vault (refundTo; shieldArrivals pulls it into the balance); FAILED and
+ * INCOMPLETE_DEPOSIT are failed; PENDING_DEPOSIT, KNOWN_DEPOSIT_TX and PROCESSING are still on their way. Where it
+ * delivers comes from 1Click's copy of the original request, for lib/pay.ts to compare with the saved details.
+ */
+export function oneClickOutcome(s: StatusResponse): Outcome {
+  const req = s.quoteResponse?.quoteRequest;
+  const deliveredTo = req?.recipient && req.destinationAsset ? { deliveredTo: { recipient: req.recipient, asset: req.destinationAsset } } : {};
+  switch (s.status) {
+    case "SUCCESS": {
+      const hash = s.swapDetails?.destinationChainTxHashes?.[0]?.hash;
+      const out = s.swapDetails?.amountOut;
+      return {
+        state: "done",
+        ...(hash ? { txHash: hash } : {}),
+        ...(out !== undefined && /^\d+$/.test(out) ? { amountOut: BigInt(out) } : {}),
+        ...deliveredTo,
+      };
+    }
+    case "REFUNDED":
+      return { state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", ...deliveredTo };
+    case "FAILED":
+      return { state: "failed", reason: "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet.", ...deliveredTo };
+    case "INCOMPLETE_DEPOSIT":
+      return { state: "failed", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...deliveredTo };
+    default:
+      return { state: "pending", reason: s.status, ...deliveredTo };
+  }
 }
 
 export class SuiVaultAccount implements AgentAccount {
@@ -239,6 +273,34 @@ export class SuiVaultAccount implements AgentAccount {
     }
   }
 
+  /**
+   * The agent's emergency stop: vault::freeze_payments<USDC>(vault), sent by the agent with Bursr's sponsor paying the
+   * fee (the agent may freeze, never unfreeze: vault.move). Throws when it can't, or when the network didn't confirm it.
+   */
+  async freezePayments(): Promise<void> {
+    const db = this.cfg.db;
+    if (!db) throw new Error(NO_RECORDS);
+    const agent = this.agentKeypair();
+    if (!agent) throw new Error(KEY_UNUSABLE);
+    const { packageId, usdcType } = suiNetwork();
+    const tx = new Transaction();
+    tx.moveCall({ target: `${packageId}::vault::freeze_payments`, typeArguments: [usdcType], arguments: [tx.object(this.cfg.vaultId)] });
+    const built = await buildAgentSponsored(tx, agent.toSuiAddress(), db, { client: this.cfg.client, sponsor: this.cfg.sponsor });
+    let sending = false;
+    let result: unknown = undefined;
+    try {
+      const { signature } = await agent.signTransaction(built.bytes);
+      sending = true;
+      result = await executeSigned(built.bytes, [signature, built.sponsorSignature], { client: this.cfg.client });
+    } catch (e) {
+      result = e;
+      throw e;
+    } finally {
+      if (sending) await this.countFee(db, sponsorChargeOf(result, built.bytes), built.hold);
+      else built.hold.release();
+    }
+  }
+
   async execute(req: ActionRequest, idempotencyKey: string): Promise<ActionOutcome> {
     const bad = this.unpayable(req);
     if (bad) return bad;
@@ -332,6 +394,8 @@ export class SuiVaultAccount implements AgentAccount {
   async outcome(correlationId: string): Promise<Outcome> {
     // The vault had already paid this key: an earlier attempt went through.
     if (correlationId.startsWith(ALREADY_PAID)) return { state: "done" };
+    // A payment to someone on another chain: 1Click's status for the deposit address the vault paid.
+    if (correlationId.startsWith(ONECLICK_REF)) return oneClickOutcome(await getStatus(correlationId.slice(ONECLICK_REF.length)));
     // `<digest>@<maxEpoch>`: past its last epoch and unknown to the network, it can never run (failed, nothing sent).
     const [digest, maxEpoch] = correlationId.split("@");
     const options: { client?: SuiGrpcClient; maxEpoch?: string } = {};

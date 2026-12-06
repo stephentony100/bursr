@@ -28,6 +28,11 @@ export interface Outcome {
   /** Transaction on the payee's chain (or the NEAR tx), when known. */
   txHash?: string;
   reason?: string;
+  /**
+   * Sui, through 1Click: where the swap delivers, as 1Click reports the original request (status quoteResponse). lib/pay.ts
+   * compares it with the payee's saved details; any difference freezes the agent (spec §5).
+   */
+  deliveredTo?: { recipient: string; asset: string };
 }
 
 /**
@@ -49,6 +54,11 @@ export interface AgentAccount {
    * as the correlation id outcome() reads as paid; null when no payment used it. Throws when it can't tell.
    */
   alreadyPaid?(idempotencyKey: string): Promise<string | null>;
+  /**
+   * Sui only: the agent pauses all payments in the wallet itself (vault::freeze_payments; only the owner can turn them
+   * back on). Throws when it can't.
+   */
+  freezePayments?(): Promise<void>;
   /** Live only: moves money that arrived in the legacy public pool into the balance payments spend from. */
   shieldArrivals?(): Promise<{ asset: string; amount: bigint }[]>;
 }

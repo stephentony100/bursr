@@ -4,7 +4,7 @@ import { PayoutSchema, type Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
-import { AGENT_MAY_CHANGE, closeFinishedPlans, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
+import { AGENT_MAY_CHANGE, closeFinishedPlans, DELIVERY_MISMATCH, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
@@ -140,7 +140,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       if (i.payStatus === "delivered") {
         report.delivered++;
         await say(db, "payment_delivered", `${i.payeeName} received ${formatUsd(BigInt(i.amountUsd))} (${i.forWhat}) in ${where}.`, { itemId: i.id });
-      } else if (i.payStatus === "refunded" || i.payStatus === "failed") {
+      } else if ((i.payStatus === "refunded" || i.payStatus === "failed") && i.payCode !== DELIVERY_MISMATCH) {
+        // (A delivery to the wrong details was already told to the owner, with the pause: lib/pay.ts.)
         await say(db, "payment_failed", `The payment to ${i.payeeName} (${i.forWhat}) didn't arrive and the money came back to your Bursr wallet. This one needs you.`, { itemId: i.id });
       }
     }
@@ -194,8 +195,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     );
   }
 
-  // 3. Paused by the owner: do nothing else.
-  if (rules.frozen) {
+  // 3. Paused by the owner (or by the agent in step 1, after a delivery to the wrong details: lib/pay.ts): do nothing else.
+  if (rules.frozen || (await getBusiness(db))?.rules.frozen) {
     await sayOnce(db, "paused", 12 * HOUR, "agent_paused", "Payments are paused, so I'm not paying anyone. Turn them back on on the Limits page when you're ready.");
     return report;
   }

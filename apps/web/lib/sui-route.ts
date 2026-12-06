@@ -1,6 +1,7 @@
-import { normalizeSuiAddress } from "@mysten/sui/utils";
-import type { Payee, Payout, PayoutToken } from "./domain";
+import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
+import { normaliseAddress, type Payee, type Payout, type PayoutToken } from "./domain";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
+import { SUI_USDC_ONECLICK, type LiveSuiQuote } from "./oneclick";
 import type { PlanItemView } from "./plans";
 import type { SuiNetworkName } from "./sui-network";
 import type { SuiChainState, SuiMaybeSigned } from "./sui-state";
@@ -126,10 +127,72 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
 }
 
 /**
- * The route the agent takes today: paying people on other chains comes with mainnet (M4 Task 5), so until then a
- * cross-chain route is the owner's, parked like any other. The one place lib/pay.ts and lib/agent/engine.ts ask;
- * Task 5 replaces it.
+ * The route the agent takes on this network: paying people on other chains goes through NEAR Intents 1Click, which has
+ * no testnet, so a cross-chain route is the agent's on mainnet only; anywhere else it is the owner's, parked like any
+ * other. The one place lib/pay.ts and lib/agent/engine.ts ask. (suiRoute already hands other chains to the owner off
+ * mainnet; this keeps the switch in one helper.)
  */
-export function effectiveSuiRoute(route: SuiRoute): SuiRoute {
-  return route.via === "cross-chain" ? owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER) : route;
+export function effectiveSuiRoute(route: SuiRoute, network: SuiNetworkName): SuiRoute {
+  return route.via === "cross-chain" && network !== "mainnet" ? owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER) : route;
+}
+
+/** What the vault is about to pay 1Click, and what it must deliver: every field the quote has to match. */
+export interface SuiCrossQuoteInput {
+  quote: Pick<LiveSuiQuote, "depositAddress" | "depositMemo" | "amountIn" | "amountOut" | "deadline" | "echo">;
+  /** The payee's saved payout (never the plan's copy). */
+  payout: Payout;
+  /** What they're owed, in their token's smallest units. */
+  amountOut: bigint;
+  /** Their standing order's max, in USDC units: the vault refuses more anyway. */
+  max: bigint;
+  /** The owner's largest single payment, in USDC units. */
+  capUnits: bigint;
+  /** The vault: refunds must come back to it. */
+  refundTo: string;
+  now: Date;
+}
+
+export type SuiCrossQuoteVerdict = { ok: true } | { ok: false; kind: "mismatch" | "over_max" | "over_cap" | "expired"; reason: string };
+
+/** A quote is used only while its deposit address has at least this long left to take the vault's payment. */
+export const SUI_QUOTE_MARGIN_MS = 2 * 60_000;
+
+/** The same address the way its chain compares them: Sui by its normal form, EVM without case, the rest exactly. */
+export function sameAddressOn(chain: string, a: string, b: string): boolean {
+  if (chain === "sui") return isValidSuiAddress(normalizeSuiAddress(a)) && normalizeSuiAddress(a) === normalizeSuiAddress(b);
+  return normaliseAddress(a) === normaliseAddress(b);
+}
+
+/**
+ * Checks a live 1Click quote before the vault pays its deposit address (spec §3: "Before sending, the server checks that
+ * the quote's final recipient is the destination saved for that person"). The vault can't tell where a deposit address
+ * leads, so nothing is paid unless 1Click's own echo of the request names the saved address and token, delivers at least
+ * what they're owed, refunds to the vault, and the cost fits their order and the largest single payment.
+ */
+export function checkSuiCrossQuote(input: SuiCrossQuoteInput): SuiCrossQuoteVerdict {
+  const { quote, payout, amountOut, max, capUnits, refundTo, now } = input;
+  const no = (kind: Exclude<SuiCrossQuoteVerdict, { ok: true }>["kind"], reason: string): SuiCrossQuoteVerdict => ({ ok: false, kind, reason });
+  const NOT_THEIRS = "The exchange service's price wasn't for their saved payment details, so nothing was sent.";
+  const echo = quote.echo;
+  if (!echo?.recipient || !echo.destinationAsset || !echo.refundTo) return no("mismatch", "The exchange service didn't confirm where this payment goes, so nothing was sent.");
+  if (!sameAddressOn(payout.token.chain, echo.recipient, payout.address)) return no("mismatch", NOT_THEIRS);
+  if (echo.destinationAsset !== payout.token.assetId) return no("mismatch", NOT_THEIRS);
+  if (echo.originAsset !== undefined && echo.originAsset !== SUI_USDC_ONECLICK) return no("mismatch", "The exchange service's price wasn't for USDC on Sui, so nothing was sent.");
+  if (!sameAddressOn("sui", echo.refundTo, refundTo)) return no("mismatch", "The exchange service wouldn't send a refund back to your Bursr wallet, so nothing was sent.");
+  if (quote.amountOut < amountOut) return no("mismatch", "The exchange service's price wouldn't deliver the full amount, so nothing was sent.");
+  if (!isValidSuiAddress(quote.depositAddress) || (quote.depositMemo ?? "") !== "") {
+    return no("mismatch", "The exchange service gave a payment address your Bursr wallet can't pay, so nothing was sent.");
+  }
+  if (quote.amountIn <= 0n) return no("mismatch", "The exchange service's price had nothing to pay, so nothing was sent.");
+  // USDC on Sui has 6 decimals (lib/sui-network.ts suiUsdcToken).
+  const usd = (units: bigint) => formatUsd(rescale(units, 6, USD_DECIMALS));
+  if (quote.amountIn > max) {
+    return no("over_max", `With the exchange fee this costs ${usd(quote.amountIn)}, more than the ${usd(max)} your wallet lets the agent pay them each time, so nothing was sent.`);
+  }
+  if (quote.amountIn > capUnits) {
+    return no("over_cap", `With the exchange fee this costs ${usd(quote.amountIn)}, more than your largest single payment (${usd(capUnits)}), so nothing was sent. Raise the limit on the Limits page.`);
+  }
+  const deadline = Date.parse(quote.deadline);
+  if (!Number.isFinite(deadline) || deadline - now.getTime() < SUI_QUOTE_MARGIN_MS) return no("expired", "The exchange service's price ran out before it was paid, so nothing was sent.");
+  return { ok: true };
 }
