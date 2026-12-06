@@ -373,8 +373,9 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
     ...(item.dueKey && !item.dueKey.startsWith("oneoff:") ? [{ dueKey: item.dueKey }] : []),
   ];
   const onItsWay = { OR: [{ payStatus: { in: ["sent", "delivered", "paying"] } }, { payStatus: "waiting", references: { not: "[]" } }] };
-  const twin = same.length ? await db.planItem.findFirst({ where: { id: { not: item.id }, OR: same, AND: [onItsWay] }, select: { id: true } }) : null;
-  if (twin) throw new Error(kind === "pay_order_owner" ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
+  const twins = same.length ? await db.planItem.findMany({ where: { id: { not: item.id }, OR: same, AND: [onItsWay] }, select: { payStatus: true } }) : [];
+  if (twins.some((x) => x.payStatus === "sent" || x.payStatus === "delivered")) throw new Error(kind === "pay_order_owner" ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
+  if (twins.length) throw new Error(kind === "pay_order_owner" ? `The agent is already paying this ${every}. Check back in a few minutes.` : "The agent is already paying this. Check back in a few minutes.");
 
   const amount = rescale(BigInt(item.amountUsd), USD_DECIMALS, suiUsdcToken().decimals);
   if (amount <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
@@ -398,7 +399,7 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   }
   // Only a period that has started, in the vault's own time zone. The vault would take the next one too, but an owner
   // paying ahead moves the order's last period past this one, and the agent could no longer pay the current period.
-  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted)) throw new Error(`The agent will pay this when that ${every} starts.`);
+  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted)) throw new Error(`That ${every} hasn't started yet. You can pay it once it starts.`);
   if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
   const order = (await readVaultOrderRecords(chain.ordersTable, [item.payeeId]))[item.payeeId];
   if (!order) throw new Error(`Your wallet doesn't have ${item.payeeName}'s regular pay yet. Confirm your changes first, then pay it.`);

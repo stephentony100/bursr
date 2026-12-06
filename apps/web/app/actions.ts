@@ -888,7 +888,9 @@ export async function skipOwnerPaymentAction(_prev: FormResult, f: FormData): Pr
   return run(async () => {
     suiOnly();
     const kind = await skipOwnerPayment(await appDb(), await requireOwner(), text(f, "itemId"));
-    return kind === "period" ? "Skipped this week." : kind === "invoice" ? "Skipped for now. It comes back next payday." : "Skipped for now.";
+    if (kind === "week") return "Skipped this week.";
+    if (kind === "month") return "Skipped this month.";
+    return kind === "invoice" ? "Skipped for now. It comes back next payday." : "Skipped for now.";
   });
 }
 

@@ -132,13 +132,13 @@ type ItemWords = Pick<PlanItemView, "id" | "payeeName" | "amountUsd" | "forWhat"
  * yourself" claims it as "paying", "owner_paying:…", lib/sui-owner-pay.ts). Every agent write that could cross the
  * owner's claim is conditional on this, so a stale copy of an item can't overwrite it.
  */
-const AGENT_MAY_CHANGE = {
+export const AGENT_MAY_CHANGE = {
   payStatus: { in: ["planned", "waiting"] },
   OR: [{ payCode: null }, { NOT: { payCode: { startsWith: SUI_OWNER_PAYING } } }],
 };
 
 /** The agent's own try ("paying" with no owner claim) may also be handed to the owner, e.g. after the vault refused it. */
-const AGENT_MAY_HAND_OVER = { ...AGENT_MAY_CHANGE, payStatus: { in: ["planned", "waiting", "paying"] } };
+export const AGENT_MAY_HAND_OVER = { ...AGENT_MAY_CHANGE, payStatus: { in: ["planned", "waiting", "paying"] } };
 
 async function statusNow(db: PrismaClient, id: string): Promise<PlanItemView["payStatus"]> {
   const row = await db.planItem.findUnique({ where: { id }, select: { payStatus: true } });
@@ -297,10 +297,12 @@ export async function payItem(
             : new Date(now.getTime() + (p.kind === "funds" ? 2 : 10) * MINUTE);
     const status = giveUp ? ("failed" as const) : ("waiting" as const);
     const message = giveUp && p.kind === "transient" ? `I tried ${nextAttempts} times and it still didn't go through. ${p.message}` : p.message;
-    await db.planItem.update({
-      where: { id: item.id },
+    // The agent's own try (planned, waiting, or its own "paying"), never a claim the owner made meanwhile.
+    const { count } = await db.planItem.updateMany({
+      where: { id: item.id, ...AGENT_MAY_HAND_OVER },
       data: { payStatus: status, payReason: message, payCode: p.kind, attempts: nextAttempts, retryAt: giveUp ? null : retryAt, neededUsd: p.kind === "funds" && needed !== null ? needed.toString() : null },
     });
+    if (count === 0) return statusNow(db, item.id);
     await db.auditEvent.create({
       data: {
         kind: giveUp ? "payment_failed" : "payment_waiting",

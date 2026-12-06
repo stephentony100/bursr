@@ -410,7 +410,7 @@ export async function markPaidOutside(db: PrismaClient, owner: OwnerSession, ite
  * - An invoice: taken out of this run but left unpaid; from the next payday the plan picks it up again (handledItemWhere).
  * - A one-off (no plan brings it back): it stays with the owner, out of "Needs you" until the next payday.
  */
-export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()): Promise<"period" | "invoice" | "one_off"> {
+export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()): Promise<"week" | "month" | "invoice" | "one_off"> {
   const { item, still } = await parkedForOwner(db, owner, itemId);
   const rules = (await getBusiness(db))!.rules;
   const payday = paydayOnOrAfter(addDays(localDay(now, rules.timeZone), 1), rules.paydayWeekday);
@@ -430,7 +430,8 @@ export async function skipOwnerPayment(db: PrismaClient, owner: OwnerSession, it
     regular ? `You chose not to pay ${item.payeeName} (${item.forWhat}) this time.` : `You chose not to pay ${item.payeeName} (${item.forWhat}) now. It comes back on the next payday.`,
     { itemId },
   );
-  return regular ? "period" : item.invoiceId ? "invoice" : "one_off";
+  if (regular) return item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  return item.invoiceId ? "invoice" : "one_off";
 }
 
 /** The moment `day` (YYYY-MM-DD) starts in `timeZone`: the business's own midnight. */

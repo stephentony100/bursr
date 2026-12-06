@@ -95,12 +95,18 @@ describe("a payment handed to the owner, Sui edition", () => {
 
   it("'Not this time' on regular pay: that week is skipped for good, so it doesn't come back", async () => {
     const item = await parkedAdaPast();
-    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("period");
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("week");
     expect(await row(item.id)).toMatchObject({ placement: "removed", payCode: "owner_skipped", reason: "You chose not to pay this one.", retryAt: null });
     expect(await t.db.auditEvent.findFirst({ where: { kind: "plan_item_removed" } })).toMatchObject({ message: "You chose not to pay Ada (Weekly pay) this time." });
     const muchLater = new Date("2027-06-01T00:00:00Z");
     expect((await handledDueKeys(t.db, muchLater)).has("p_ada@2026-12-04")).toBe(true);
     expect(await dueKeyTaken(t.db, "p_ada@2026-12-04", muchLater)).toBe(true);
+  });
+
+  it("'Not this time' on monthly pay says month", async () => {
+    const item = await parkedAdaPast();
+    await t.db.planItem.update({ where: { id: item.id }, data: { payPeriod: "2026-11" } });
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("month");
   });
 
   it("'Not this time' on an invoice: it stays unpaid, and the next payday plans it again", async () => {

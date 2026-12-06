@@ -209,4 +209,40 @@ describe("the agent's pay loop, Sui edition", () => {
     expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", retryAt: null, payReason: "Pay it yourself." });
     expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === CY)).toBe(false);
   });
+
+  describe("a claim the owner makes while the agent runs survives every agent write", () => {
+    const CLAIM = "owner_paying:unlisted|c1|";
+    const claim = (id: string) => t.db.planItem.update({ where: { id }, data: { payStatus: "paying", payCode: CLAIM } });
+
+    it("waiting for money: not written over the owner's claim", async () => {
+      // Cy is on the list now, so the agent would pay Cy straight, but Ben's payment leaves too little.
+      await t.db.agentAccount.update({ where: { id: "main" }, data: { policy: signedList([BEN, CY]) } });
+      let balance = 25n * M;
+      fake.account!.status = async () => ({ backend: "sui", agentId: "vault", frozen: false, policy: {} as never, policyRevision: 1, spentThisWeekUsd: 0n, weekResetsAt: null, balances: { [USDC.assetId]: balance } });
+      const cyItem = await cy();
+      execute.mockImplementationOnce(async () => {
+        // While Ben is being paid, the owner presses "Pay it yourself" for Cy.
+        await claim(cyItem.id);
+        balance = 5n * M;
+        return { status: "accepted", correlationId: "digest1@900", simulated: false };
+      });
+      await runAgent(t.db, { now: NOW });
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await cy()).toMatchObject({ payStatus: "paying", payCode: CLAIM });
+    });
+
+    it("a payday twin set aside: not written over the owner's claim", async () => {
+      const plan = await t.db.plan.findFirstOrThrow();
+      const twin = (over: Record<string, unknown>) =>
+        t.db.planItem.create({ data: { planId: plan.id, kind: "wages", payeeId: "p_cy", payeeName: "Cy", forWhat: "Weekly pay", amountUsd: (10n * M).toString(), payout: JSON.stringify(sui(CY)), placement: "in", dueKey: "p_cy@2026-12-04", ...over } });
+      await twin({ payStatus: "sent" });
+      const second = await twin({});
+      execute.mockImplementationOnce(async () => {
+        await claim(second.id);
+        return { status: "accepted", correlationId: "digest1@900", simulated: false };
+      });
+      await runAgent(t.db, { now: NOW });
+      expect(await t.db.planItem.findUniqueOrThrow({ where: { id: second.id } })).toMatchObject({ placement: "in", payStatus: "paying", payCode: CLAIM });
+    });
+  });
 });

@@ -1190,7 +1190,7 @@ describe("pay it yourself", () => {
   it("a week that hasn't started (next week, or later) is refused: paying ahead would push the agent's week into the past", async () => {
     for (const payPeriod of ["2026-12-14", "2026-12-21"]) {
       const item = await parked({ payPeriod, payCode: "owner:mismatch" });
-      await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("The agent will pay this when that week starts.");
+      await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("That week hasn't started yet. You can pay it once it starts.");
       expect((await row(item.id)).payStatus).toBe("waiting");
     }
   });
@@ -1206,9 +1206,10 @@ describe("pay it yourself", () => {
     const item = await parked();
     const base = { planId: item.planId, kind: "wages", payeeId: ids.ada, payeeName: "Ada", forWhat: "Weekly pay", amountUsd: usd(50), payout: payout(ADA_SUI), placement: "in", payPeriod: LAST_WEEK };
     const twin = await t.db.planItem.create({ data: { ...base, payStatus: "paying" } });
-    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
+    const busy = "The agent is already paying this week. Check back in a few minutes.";
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(busy);
     await t.db.planItem.update({ where: { id: twin.id }, data: { payStatus: "waiting", payCode: "transient", references: JSON.stringify(["d@1"]) } });
-    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(busy);
     // One that only waits (nothing sent) doesn't stop it.
     await t.db.planItem.update({ where: { id: twin.id }, data: { references: "[]" } });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).resolves.toMatchObject({ kind: "pay_order_owner" });

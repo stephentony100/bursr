@@ -4,7 +4,7 @@ import { PayoutSchema, type Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
-import { closeFinishedPlans, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
+import { AGENT_MAY_CHANGE, closeFinishedPlans, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
@@ -289,7 +289,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
         });
         if (already) {
           const paid = already.payStatus === "sent" || already.payStatus === "delivered";
-          await db.planItem.update({ where: { id: row.id }, data: { placement: "held", reason: paid ? "Already paid for this payday" : "Already being paid for this payday" } });
+          // Only while the agent may still change it: never over the owner's own payment of it.
+          await db.planItem.updateMany({ where: { id: row.id, ...AGENT_MAY_CHANGE }, data: { placement: "held", reason: paid ? "Already paid for this payday" : "Already being paid for this payday" } });
           continue;
         }
       }
@@ -311,7 +312,11 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       // handles a shortfall itself.
       const fresh = row.payStatus === "planned" || row.payCode === "funds" || row.payCode === SUI_NOT_YET;
       if (fresh && BigInt(row.amountUsd) > left) {
-        await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
+        // Only while the agent may still change it (`row` was read before this run's payments): never over a claim.
+        await db.planItem.updateMany({
+          where: { id: row.id, ...AGENT_MAY_CHANGE },
+          data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) },
+        });
         continue;
       }
       report.attempted++;

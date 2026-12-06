@@ -399,6 +399,18 @@ describe("the agent never touches a payment the owner is making", () => {
     expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: CLAIM, references: "[]" });
   });
 
+  it("a refusal recorded after a try never overwrites a claim made meanwhile", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_ben", payeeName: "Ben", payout: sui(BEN), amountUsd: 20n * M });
+    const { account, execute } = fakeAccount();
+    execute.mockImplementationOnce(async () => {
+      await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: CLAIM } });
+      return { status: "refused", refusal: { code: "insufficient_balance", layer: "balance", message: "Not enough money." } };
+    });
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("paying");
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: CLAIM, attempts: 0 });
+    expect(await t.db.auditEvent.count({ where: { kind: { in: ["payment_waiting", "payment_failed"] } } })).toBe(0);
+  });
+
   it("handing to the owner doesn't overwrite a claim either", async () => {
     const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
     await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: CLAIM } });
