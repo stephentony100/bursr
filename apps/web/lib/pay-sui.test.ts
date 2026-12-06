@@ -2,6 +2,8 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAccount, ActionOutcome, ActionRequest } from "./agent-account";
 import type { Payout } from "./domain";
 import { payItem } from "./pay";
+import { telegramOwnerSession } from "./owner";
+import { retryPayment } from "./owner-actions";
 import { getPlan, type PlanItemView } from "./plans";
 import type { quotePayout } from "./quotes";
 import { suiUsdcToken } from "./sui-network";
@@ -73,12 +75,12 @@ async function planItem(over: { kind: string; payeeId: string; payeeName: string
   return (await getPlan(t.db, plan.id))!.items[0];
 }
 
-function fakeAccount(answer: (req: ActionRequest) => ActionOutcome = () => ({ status: "accepted", correlationId: `${DIGEST}@812`, simulated: false })) {
+function fakeAccount(answer: (req: ActionRequest) => ActionOutcome = () => ({ status: "accepted", correlationId: `${DIGEST}@812`, simulated: false }), spentThisWeekUsd = 0n) {
   // The key is checked from the recorded calls.
   const execute = vi.fn<(req: ActionRequest, key: string) => Promise<ActionOutcome>>(async (req) => answer(req));
   const account: AgentAccount = {
     backend: "sui",
-    status: async () => ({ backend: "sui", agentId: "vault", frozen: false, policy: {} as never, policyRevision: 1, spentThisWeekUsd: 0n, weekResetsAt: null, balances: { [USDC.assetId]: 500n * M } }),
+    status: async () => ({ backend: "sui", agentId: "vault", frozen: false, policy: {} as never, policyRevision: 1, spentThisWeekUsd, weekResetsAt: null, balances: { [USDC.assetId]: 500n * M } }),
     execute,
     preview: async () => ({ status: "accepted", correlationId: "preview", simulated: false }),
     outcome: async () => ({ state: "pending" }),
@@ -279,5 +281,107 @@ describe("payItem, Sui edition", () => {
     const { account } = fakeAccount(() => ({ status: "refused", refusal: { code: "insufficient_balance", layer: "balance", message: "Not enough money in your Bursr wallet." } }));
     expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
     expect(await row(item.id)).toMatchObject({ payCode: "funds", neededUsd: (20n * M).toString() });
+  });
+
+  describe("after an unclear try, the wallet is asked first, so a payment that landed is never paid again", () => {
+    // The last try's result was unclear (no try counted, key kept), but it went through: the vault's spending for the
+    // week already includes it, so Bursr's own weekly-limit check would refuse, count a try and change the key.
+    async function unclear(over: { amountUsd?: bigint } = {}) {
+      const item = await planItem({ kind: "one_off", payeeId: "p_ben", payeeName: "Ben", payout: sui(BEN), amountUsd: over.amountUsd ?? 20n * M });
+      await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: "transient", attempts: 0 } });
+      return (await getPlan(t.db, (await row(item.id)).planId))!.items[0];
+    }
+
+    it("a landed try then a weekly-limit refusal: marked sent with the same key, and not paid again", async () => {
+      const item = await unclear();
+      const { account, execute } = fakeAccount(undefined, 1000n * M); // the week's limit is used up, including this payment
+      const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => "already-paid:k0");
+      account.alreadyPaid = alreadyPaid;
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("sent");
+      expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:withdraw`);
+      expect(execute).not.toHaveBeenCalled();
+      expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0, payCode: null, references: JSON.stringify(["already-paid:k0"]) });
+    });
+
+    it("the same before the largest-single-payment check", async () => {
+      const item = await unclear({ amountUsd: 450n * M }); // over the $400 cap since the owner lowered it
+      const { account, execute } = fakeAccount();
+      account.alreadyPaid = async () => "already-paid:k0";
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("sent");
+      expect(execute).not.toHaveBeenCalled();
+      expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0 });
+    });
+
+    it("a key not used: the usual checks run as before", async () => {
+      const item = await unclear();
+      const { account, execute } = fakeAccount(undefined, 1000n * M);
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+      expect(execute).not.toHaveBeenCalled();
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "budget", attempts: 1 });
+    });
+
+    it("the wallet can't be asked: it waits and keeps its key, never paying or refusing under a new one", async () => {
+      const item = await unclear();
+      const { account, execute } = fakeAccount(undefined, 1000n * M);
+      account.alreadyPaid = async () => {
+        throw new Error("timed out");
+      };
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+      expect(execute).not.toHaveBeenCalled();
+      const r = await row(item.id);
+      expect(r).toMatchObject({ payStatus: "waiting", payCode: "transient", attempts: 0 });
+      expect(r.retryAt!.getTime()).toBeGreaterThan(WED.getTime());
+    });
+
+    it("the owner's 'Try again' asks first too: a landed key is marked sent, and the try count (the key) stays", async () => {
+      const item = await unclear();
+      const { account } = fakeAccount();
+      const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => "already-paid:k0");
+      account.alreadyPaid = alreadyPaid;
+      await retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), item.id, undefined, { account });
+      expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:withdraw`);
+      expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0, references: JSON.stringify(["already-paid:k0"]) });
+    });
+
+    it("'Try again' with a key not used moves to a new key as before; unsure, it refuses rather than guess", async () => {
+      const item = await unclear();
+      const { account } = fakeAccount();
+      await retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), item.id, undefined, { account });
+      expect(await row(item.id)).toMatchObject({ payStatus: "planned", attempts: 1 });
+
+      const other = await unclear();
+      account.alreadyPaid = async () => {
+        throw new Error("timed out");
+      };
+      await expect(retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), other.id, undefined, { account })).rejects.toThrow(/couldn't check/);
+      expect(await row(other.id)).toMatchObject({ payStatus: "waiting", attempts: 0 });
+    });
+
+    it("'Try again' never releases a payment handed to the owner", async () => {
+      const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+      const { account } = fakeAccount();
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+      await expect(retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), item.id, undefined, { account })).rejects.toThrow("Use 'Pay it yourself' for this one.");
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", attempts: 0 });
+    });
+  });
+
+  describe("week boundaries the vault sees differently", () => {
+    it("code 20 (the week passed between choosing the route and paying): handed to the owner as a past week, not failed", async () => {
+      const item = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-07" });
+      const { account } = fakeAccount(() => ({ status: "refused", refusal: { code: "period_past", layer: "policy", message: "That week or month has passed." } }));
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past", payReason: "This week has passed, so the agent can't pay it. Pay it yourself.", attempts: 0 });
+      expect(await t.db.auditEvent.count({ where: { kind: "payment_failed" } })).toBe(0);
+    });
+
+    it("code 15 (the week hasn't started for the vault yet): waits until the vault says, keeping its key", async () => {
+      const item = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-14" });
+      const later = new Date(WED.getTime() + 60 * 60_000);
+      const message = "That week or month hasn't started yet. The agent will pay it when it does.";
+      const { account } = fakeAccount(() => ({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message, retryAt: later } }));
+      expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "transient", payReason: message, attempts: 0, retryAt: later });
+    });
   });
 });

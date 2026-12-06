@@ -768,6 +768,14 @@ describe("vaultKeyUsed", () => {
     expect((calls[0].args as any).objectIds).toEqual([fieldId]);
   });
 
+  it("asks for the field id Sui gives that key: blake2b-256(0xf0 || table || len(key) u64 LE || BCS key || type tag vector<u8>)", async () => {
+    // Worked out apart from the SDK (Python hashlib.blake2b over those bytes), per the Sui docs on dynamic field ids.
+    const KNOWN = "0xa281147a63edabfdb336186856b3f808308abd1d106a7ae6a33db44dee8962f0";
+    const { client, calls } = fakeClient({ objects: { [KNOWN]: new Uint8Array([1]) } });
+    expect(await vaultKeyUsed(TABLE, KEY, { client })).toBe(true);
+    expect((calls[0].args as any).objectIds).toEqual([KNOWN]);
+  });
+
   it("no record means no payment used it", async () => {
     expect(await vaultKeyUsed(TABLE, KEY, { client: fakeClient().client })).toBe(false);
   });

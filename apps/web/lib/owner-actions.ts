@@ -16,6 +16,8 @@ import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { localDay, mayPayOn, paidDatesByPayee, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
+import { isSuiOwnerCode } from "./sui-route";
+import type { AgentAccount } from "./agent-account/types";
 
 // Everything that changes the owner's rules or payees. Each function needs an
 // OwnerSession (lib/owner.ts), and the session must belong to the business's
@@ -311,12 +313,30 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
   return { hold: paidBefore };
 }
 
-/** Try a payment that didn't go through again, optionally with a new amount, to the person's current details. */
-export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId: string, amountUsd?: bigint) {
+/**
+ * Try a payment that didn't go through again, optionally with a new amount, to the person's current details.
+ * Sui: a payment handed to the owner isn't released here; and before moving to a new key, the vault is asked whether
+ * the current one was used (an unclear last try that went through), so it is never paid twice. `account` is for tests.
+ */
+export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId: string, amountUsd?: bigint, opts: { account?: AgentAccount } = {}) {
   await assertOwner(db, owner);
   const item = await db.planItem.findUnique({ where: { id: itemId }, include: { plan: true } });
   if (!item || item.placement !== "in" || !["failed", "refunded", "waiting"].includes(item.payStatus)) throw new Error("This payment can't be tried again.");
+  if (isSuiOwnerCode(item.payCode)) throw new Error("Use 'Pay it yourself' for this one.");
   if (amountUsd !== undefined && amountUsd <= 0n) throw new Error("The amount must be more than zero.");
+  // Only a set-up vault ("sui", not "sui-pending") can have paid anything.
+  if (item.payStatus !== "refunded" && (await getAccountRecord(db))?.backend === "sui") {
+    // Loaded here: lib/pay.ts and the account reach back into this file through lib/plans.ts and lib/store.ts.
+    const [{ settleLandedTry }, { agentAccount }] = await Promise.all([import("./pay"), import("./agent-account")]);
+    const account = opts.account ?? (await agentAccount(db));
+    const words = { id: item.id, payeeName: item.payeeName, forWhat: item.forWhat, amountUsd: BigInt(item.amountUsd), payout: PayoutSchema.nullable().parse(JSON.parse(item.payout)) };
+    const landed = await settleLandedTry(db, account, words, new Date(), { always: true });
+    if (landed === "sent") {
+      if (item.plan.status === "done") await db.plan.update({ where: { id: item.planId }, data: { status: "approved" } });
+      return;
+    }
+    if (landed === "unsure") throw new Error("Bursr couldn't check with your wallet whether the last try went through, so it wasn't tried again. Try again in a moment.");
+  }
   const payee = item.payeeId ? await getPayee(db, item.payeeId) : null;
   if (item.kind !== "fee" && !payee) throw new Error("This person isn't on your list any more. Add them again to pay them.");
   await db.planItem.update({

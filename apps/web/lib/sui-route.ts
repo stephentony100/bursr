@@ -63,6 +63,9 @@ const UNCLEAR_PERIOD = "This payment's week or month doesn't match their regular
 
 const owner = (kind: SuiOwnerKind, reason: string): SuiRoute => ({ via: "owner", kind, reason });
 
+/** Why the agent can't pay a week or month that has passed. */
+export const suiPastReason = (every: "week" | "month") => `This ${every} has passed, so the agent can't pay it. Pay it yourself.`;
+
 /** "YYYY-MM-DD" (a Monday) is a week, "YYYY-MM" a month (lib/schedule.ts payPeriodOf). */
 function periodKind(payPeriod: string): "week" | "month" | null {
   if (/^\d{4}-\d{2}-\d{2}$/.test(payPeriod)) return "week";
@@ -97,7 +100,7 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
   // The vault counts periods in the time zone signed into it.
   const tz = signed.state?.tzShifted ?? suiTzShifted(timeZone, today);
   const current = suiPeriodFor(every, today.getTime(), tz);
-  if (period < current) return owner("past", `This ${every} has passed, so the agent can't pay it. Pay it yourself.`);
+  if (period < current) return owner("past", suiPastReason(every));
   // The vault pays this period or the next one only: further ahead, it isn't due yet (the owner can't pay it either).
   if (period > current + 1) return { via: "not-yet", reason: `The agent will pay this when that ${every} starts.` };
 

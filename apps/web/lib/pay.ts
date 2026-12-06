@@ -13,7 +13,7 @@ import { chainName } from "./tokens";
 import { friendlyError } from "./errors";
 import { isNairaPayout } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { effectiveSuiRoute, isSuiOwnerCode, SUI_NOT_YET, suiOwnerCode, suiRoute, type SuiOwnerKind, type SuiRoute } from "./sui-route";
+import { effectiveSuiRoute, isSuiOwnerCode, SUI_NOT_YET, suiOwnerCode, suiPastReason, suiRoute, type SuiOwnerKind, type SuiRoute } from "./sui-route";
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 
 // Pays an approved plan, item by item, through the agent account
@@ -147,7 +147,38 @@ async function waitForItsPeriod(db: PrismaClient, item: ItemWords, reason: strin
 }
 
 /** The idempotency key of a payment step: it changes only after a try that certainly sent nothing (payItem). */
-const stepKey = (itemId: string, attempts: number, step: string) => (attempts === 0 ? `${itemId}:${step}` : `${itemId}:${step}:${attempts}`);
+export const stepKey = (itemId: string, attempts: number, step: string) => (attempts === 0 ? `${itemId}:${step}` : `${itemId}:${step}:${attempts}`);
+
+const UNSURE = "I couldn't check with your Bursr wallet whether my last try went through, so I'm waiting before doing anything else. I'll check again shortly.";
+
+/**
+ * Sui: did the item's last try go through after all? Asked when its result may have been unclear: it waits for
+ * something other than money, the owner or its week (or `always`, for the owner's "Try again"). The vault is asked
+ * whether the CURRENT key was used; if it was, the item is marked sent (already paid) under that key. "unsure" when
+ * the vault can't say; null when the key wasn't used or there is nothing to ask.
+ */
+export async function settleLandedTry(
+  db: PrismaClient,
+  account: AgentAccount,
+  item: ItemWords & Pick<PlanItemView, "payout">,
+  now = new Date(),
+  { always = false }: { always?: boolean } = {},
+): Promise<"sent" | "unsure" | null> {
+  if (!account.alreadyPaid) return null;
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, attempts: true } });
+  if (!row) return null;
+  const mayHaveLanded = always || (row.payStatus === "waiting" && row.payCode !== null && row.payCode !== "funds" && row.payCode !== SUI_NOT_YET && !isSuiOwnerCode(row.payCode));
+  if (!mayHaveLanded) return null;
+  let paid: string | null;
+  try {
+    paid = await account.alreadyPaid(stepKey(item.id, row.attempts, "withdraw"));
+  } catch {
+    return "unsure";
+  }
+  if (!paid) return null;
+  await markPaidEarlier(db, item, paid, now);
+  return "sent";
+}
 
 /**
  * Sui: a payment the agent won't pay now, because the owner pays it or its week hasn't come. If its last try's result
@@ -162,17 +193,11 @@ export async function holdSuiItem(
   route: Extract<SuiRoute, { via: "owner" | "not-yet" }>,
   now = new Date(),
 ): Promise<PlanItemView["payStatus"]> {
-  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, attempts: true } });
-  const mayHaveLanded = row?.payStatus === "waiting" && row.payCode !== null && row.payCode !== "funds" && row.payCode !== SUI_NOT_YET && !isSuiOwnerCode(row.payCode);
-  if (row && mayHaveLanded && account.alreadyPaid) {
-    let paid: string | null;
-    try {
-      paid = await account.alreadyPaid(stepKey(item.id, row.attempts, "withdraw"));
-    } catch {
-      await db.planItem.update({ where: { id: item.id }, data: { retryAt: new Date(now.getTime() + 5 * MINUTE) } });
-      return "waiting";
-    }
-    if (paid) return markPaidEarlier(db, item, paid, now);
+  const landed = await settleLandedTry(db, account, item, now);
+  if (landed === "sent") return "sent";
+  if (landed === "unsure") {
+    await db.planItem.update({ where: { id: item.id }, data: { retryAt: new Date(now.getTime() + 5 * MINUTE) } });
+    return "waiting";
   }
   return route.via === "owner" ? waitForOwner(db, item, route.kind, route.reason) : waitForItsPeriod(db, item, route.reason);
 }
@@ -298,6 +323,11 @@ export async function payItem(
       // effectiveSuiRoute keeps other chains with the owner until Task 5 builds them.
       if (route.via === "cross-chain") throw new Error("Paying people on other chains isn't built yet.");
       sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
+      // An unclear last try may have gone through: its payment is already in the vault's week, so Bursr's own limit
+      // checks below would refuse it, count a try and move to a new key that pays again. Ask the vault first.
+      const landed = await settleLandedTry(db, account, item, now);
+      if (landed === "sent") return "sent";
+      if (landed === "unsure") return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
     }
 
     // The business pays the network fee, so they receive the full amount: send what they're owed plus
@@ -384,6 +414,10 @@ export async function payItem(
       key("withdraw"),
     );
     if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, item);
+    // The week or month ended between the route and the payment (a boundary): the owner pays it, like any past period.
+    if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_past") {
+      return waitForOwner(db, item, "past", suiPastReason(item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week"));
+    }
     if (withdraw.status === "refused") return stop(problemFromRefusal(withdraw, status?.weekResetsAt ?? null));
     references.push(withdraw.correlationId);
 

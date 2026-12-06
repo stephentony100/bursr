@@ -57,7 +57,9 @@ export type RefusalCode =
   /** Sui: Bursr's daily network-fee allowance for the business is used up; nothing was sent (retryAt says when). */
   | "network_fee_allowance_used_up"
   /** Sui: another payment already covered this standing order's week or month (vault EPeriodPaid); final, nothing was sent. */
-  | "period_already_paid";
+  | "period_already_paid"
+  /** Sui: the standing order's week or month has passed for the vault (EPeriodPast); the owner pays it. */
+  | "period_past";
 
 export interface Refusal {
   code: RefusalCode;

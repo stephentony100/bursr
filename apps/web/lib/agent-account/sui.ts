@@ -73,7 +73,8 @@ const NOT_USDC_ON_SUI = "Bursr on Sui pays in USDC on Sui only.";
 const ONLY_SENDS = "Your Bursr wallet on Sui only sends USDC; it doesn't exchange currencies.";
 const NOT_SUI_ADDRESS = "That isn't a Sui address, so nothing was sent.";
 const NO_PERIOD = "Bursr can't tell which week or month this pays for, so nothing was sent.";
-const TOO_FAR = "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait.";
+const NOT_STARTED = "That week or month hasn't started yet. The agent will pay it when it does.";
+const HOUR_MS = 60 * 60 * 1000;
 
 const refused = (code: Refusal["code"], layer: Refusal["layer"], message: string, retryAt?: Date): ActionOutcome => ({
   status: "refused",
@@ -89,7 +90,7 @@ const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
  * paused waits for payments to be turned back on; everything else is final and
  * goes to the owner, in the vault's own plain words.
  */
-export function refusalForSuiVaultCode(code: number): Refusal {
+export function refusalForSuiVaultCode(code: number, now = new Date()): Refusal {
   const reason = refusalForSuiVaultError(code).reason;
   switch (code) {
     case SUI_VAULT_ERRORS.ELowBalance:
@@ -117,9 +118,13 @@ export function refusalForSuiVaultCode(code: number): Refusal {
       // owner_pay_order can still pay an earlier period.
       return { code: "period_already_paid", layer: "policy", message: reason };
     case SUI_VAULT_ERRORS.EPeriodTooFar:
-      return { code: "policy_action_denied", layer: "policy", message: TOO_FAR };
+      // The vault's clock is a little ahead of Bursr's route at a week boundary: a wait, not a failure. retryAt makes it
+      // an uncounted try (lib/pay.ts), so the same key is replayed.
+      return { code: "policy_action_denied", layer: "policy", message: NOT_STARTED, retryAt: new Date(now.getTime() + HOUR_MS) };
+    case SUI_VAULT_ERRORS.EPeriodPast:
+      // The week or month ended between the route and the payment: the owner pays it (lib/pay.ts).
+      return { code: "period_past", layer: "policy", message: reason };
     default:
-      // EPeriodPast (the owner pays it), and the rest.
       return { code: "policy_action_denied", layer: "policy", message: reason };
   }
 }

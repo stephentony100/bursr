@@ -318,8 +318,7 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     [6, "policy_destination_denied", "policy", word(6)],
     [12, "policy_destination_denied", "policy", word(12)],
     [14, "period_already_paid", "policy", "Already paid for that week or month."],
-    [15, "policy_action_denied", "policy", "That week or month is too far ahead to pay yet. Pay it yourself from the chat if it can't wait."],
-    [20, "policy_action_denied", "policy", "That week or month has passed: pay it yourself from the chat."],
+    [20, "period_past", "policy", "That week or month has passed: pay it yourself from the chat."],
     [2, "policy_action_denied", "policy", word(2), true],
     [4, "policy_action_denied", "policy", word(4), true],
     [19, "policy_action_denied", "policy", word(19), true],
@@ -329,6 +328,16 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     // The vault checks its version, the agent, paused and the amount before the used key: a replay of a payment that
     // already landed can be refused for those, so the retry must reuse the key (keepKey), never pay under a new one.
     expect(out).toEqual({ status: "refused", refusal: keepKey ? { code: refusalCode, layer, message, keepKey: true } : { code: refusalCode, layer, message } });
+  });
+
+  it("maps 15 (not started yet for the vault) to a wait of an hour that keeps the key, never a failure", async () => {
+    const { client } = fakeClient({ executed: abort(15) });
+    const before = Date.now();
+    const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toMatchObject({ status: "refused", refusal: { code: "policy_action_denied", layer: "policy", message: "That week or month hasn't started yet. The agent will pay it when it does." } });
+    const at = (out as { refusal: { retryAt: Date } }).refusal.retryAt.getTime();
+    expect(at).toBeGreaterThanOrEqual(before + 60 * 60_000);
+    expect(at).toBeLessThanOrEqual(Date.now() + 60 * 60_000);
   });
 
   it("refuses the same way when the simulation already shows the vault's refusal, sending and holding nothing", async () => {
