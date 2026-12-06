@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   readVault: vi.fn(),
   sweepIntoVault: vi.fn(),
   transactionStatus: vi.fn(),
+  vaultKeyUsed: vi.fn(),
 }));
 vi.mock("../sui", async (importOriginal) => {
   const real = await importOriginal<typeof import("../sui")>();
@@ -21,6 +22,7 @@ vi.mock("../sui", async (importOriginal) => {
     readVault: h.readVault,
     sweepIntoVault: h.sweepIntoVault,
     transactionStatus: h.transactionStatus,
+    vaultKeyUsed: h.vaultKeyUsed,
   };
 });
 
@@ -78,6 +80,7 @@ function fixtureVault(over: Partial<Awaited<ReturnType<typeof h.readVault>>> = {
     payees: [],
     version: 1,
     ordersTable: null,
+    usedKeysTable: null,
     ...over,
   };
 }
@@ -86,6 +89,7 @@ beforeEach(() => {
   h.readVault.mockReset();
   h.sweepIntoVault.mockReset();
   h.transactionStatus.mockReset();
+  h.vaultKeyUsed.mockReset();
 });
 
 describe("SuiVaultAccount.status", () => {
@@ -605,6 +609,33 @@ describe("SuiVaultAccount.outcome", () => {
   it("propagates an unexpected read error (so the caller's own retry/backoff handles it), rather than swallowing it", async () => {
     h.transactionStatus.mockRejectedValue(new Error("The network couldn't be reached."));
     await expect(account().outcome(DIGEST)).rejects.toThrow("The network couldn't be reached.");
+  });
+});
+
+describe("SuiVaultAccount.alreadyPaid: did a payment already use this key?", () => {
+  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
+  const TABLE = "0x" + "6e".repeat(32);
+
+  it("reads the vault's used keys for the key the payment would carry: used is an earlier payment, reported as paid", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ usedKeysTable: TABLE }));
+    h.vaultKeyUsed.mockResolvedValue(true);
+    const key = suiPaymentKey("item1:withdraw:1");
+    expect(await account().alreadyPaid("item1:withdraw:1")).toBe(`already-paid:${Buffer.from(key).toString("hex")}`);
+    expect(h.vaultKeyUsed).toHaveBeenCalledWith(TABLE, key, {});
+    // outcome() reads that as paid, like any other replay of a key that went through.
+    expect(await account().outcome(`already-paid:${Buffer.from(key).toString("hex")}`)).toEqual({ state: "done" });
+  });
+
+  it("is null when no payment used it", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ usedKeysTable: TABLE }));
+    h.vaultKeyUsed.mockResolvedValue(false);
+    expect(await account().alreadyPaid("item1:withdraw")).toBeNull();
+  });
+
+  it("throws rather than guess when the vault's records can't be read", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ usedKeysTable: null }));
+    await expect(account().alreadyPaid("item1:withdraw")).rejects.toThrow(/payment records/);
+    expect(h.vaultKeyUsed).not.toHaveBeenCalled();
   });
 });
 

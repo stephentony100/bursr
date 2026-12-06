@@ -568,6 +568,24 @@ describe("rules_update", () => {
     expect(changes.onlyTighter).toBe(false);
   });
 
+  it("once confirmed, payments that waited only for the change to be confirmed go back to the agent; the rest stay with the owner", async () => {
+    await withVault();
+    const waiting = (payCode: string, payReason: string) => ({ kind: "wages", payeeId: ids.ada, payeeName: "Ada", forWhat: "Weekly pay", amountUsd: usd(250), payout: "{}", placement: "in", payStatus: "waiting", payCode, payReason });
+    const plan = await t.db.plan.create({
+      data: {
+        capLeftUsd: "0",
+        status: "approved",
+        items: { create: [waiting("owner:unsigned", "Confirm your changes first, or pay it yourself."), waiting("owner:past", "This week has passed, so the agent can't pay it. Pay it yourself.")] },
+      },
+      include: { items: { orderBy: { payCode: "asc" } } },
+    });
+    const [past, unsigned] = plan.items;
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+    await confirm("rules_update");
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: unsigned.id } })).toMatchObject({ payStatus: "planned", payCode: null, payReason: null });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: past.id } })).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+  });
+
   it("needs a wallet first", async () => {
     await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(/Set up your Bursr wallet first/);
   });

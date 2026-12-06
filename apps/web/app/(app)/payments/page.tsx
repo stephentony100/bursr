@@ -11,6 +11,7 @@ import { listInvoices } from "@/lib/invoices";
 import { formatUsd, rescale } from "@/lib/money";
 import { refreshPayments } from "@/lib/pay";
 import { getLatestPlan, type PlanItemView } from "@/lib/plans";
+import { isSuiOwnerCode, SUI_NOT_YET } from "@/lib/sui-route";
 import { getBusiness } from "@/lib/store";
 import { chainName } from "@/lib/tokens";
 import { NairaPayouts } from "@/components/naira-payouts";
@@ -172,7 +173,7 @@ export default async function PlanPage() {
                             {i.kind !== "fee" && <ItemButton action={removeItemAction} itemId={i.id} label="Not this week" />}
                           </>
                         ) : (
-                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{i.payStatus === "waiting" && i.payCode === "owner" ? "Pay it yourself" : PAY_STATUS[i.payStatus].label}</Badge>
+                          <Badge tone={PAY_STATUS[i.payStatus].tone}>{i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) ? "Pay it yourself" : i.payStatus === "waiting" && i.payCode === SUI_NOT_YET ? "Not due yet" : PAY_STATUS[i.payStatus].label}</Badge>
                         )}
                       </div>
                     </td>

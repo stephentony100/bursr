@@ -23,6 +23,7 @@ import {
   SuiVaultRefusal,
   sweepIntoVault,
   transactionStatus,
+  vaultKeyUsed,
   type SuiFeeHold,
   type SuiSponsored,
 } from "../sui";
@@ -110,8 +111,10 @@ export function refusalForSuiVaultCode(code: number): Refusal {
     case SUI_VAULT_ERRORS.ENoOrder:
       return { code: "policy_destination_denied", layer: "policy", message: reason };
     case SUI_VAULT_ERRORS.EPeriodPaid:
-      // Not this payment's own earlier try (agent_spend checks the used key first, and that comes back as paid):
-      // another payment covered the period, so this one is done without paying (lib/pay.ts).
+      // Not this payment's own earlier try (agent_spend checks the used key first, and that comes back as paid).
+      // The order's last paid period only moves up, so this means THIS period or a LATER one was paid: lib/pay.ts
+      // treats it as done only when Bursr has that period's payment, and otherwise hands it to the owner, whose
+      // owner_pay_order can still pay an earlier period.
       return { code: "period_already_paid", layer: "policy", message: reason };
     case SUI_VAULT_ERRORS.EPeriodTooFar:
       return { code: "policy_action_denied", layer: "policy", message: TOO_FAR };
@@ -300,6 +303,19 @@ export class SuiVaultAccount implements AgentAccount {
       throw e;
     }
     return accepted("preview");
+  }
+
+  /**
+   * Whether a payment already went out with this key (vault.move `used_keys`, read directly: no simulation, so a
+   * paused vault or a changed limit can't hide the answer). `already-paid:<key hex>` when one did, which outcome()
+   * reads as paid; null when none did. Throws when the vault's records can't be read.
+   */
+  async alreadyPaid(idempotencyKey: string): Promise<string | null> {
+    const key = suiPaymentKey(idempotencyKey);
+    const v = await readVault(this.cfg.vaultId, this.cfg.client ? { client: this.cfg.client } : {});
+    if (!v.usedKeysTable) throw new Error("Bursr couldn't read your wallet's payment records just now.");
+    const used = await vaultKeyUsed(v.usedKeysTable, key, this.cfg.client ? { client: this.cfg.client } : {});
+    return used ? `${ALREADY_PAID}${hex(key)}` : null;
   }
 
   /**

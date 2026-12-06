@@ -35,6 +35,7 @@ import {
   clearMaybeSigned,
   clearSuiSetup,
   maybeSignedSuiState,
+  releaseUnsignedWaits,
   pendingSetup,
   saveSignedSuiState,
   savePendingSetup,
@@ -596,6 +597,7 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
       await saveSignedSuiState(db, entry.state!);
       await clearMaybeSigned(db);
       await trustSignedPayees(db);
+      await releaseUnsignedWaits(db);
     }
     await audit(db, owner, entry.kind, { digest });
     return undefined;

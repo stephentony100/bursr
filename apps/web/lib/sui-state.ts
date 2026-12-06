@@ -4,6 +4,7 @@ import type { Payee, Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { suiUsdcToken } from "./sui-network";
+import { suiOwnerCode } from "./sui-route";
 import { suiTzShifted } from "./sui-vault";
 
 // What the Sui vault holds beyond a Policy (standing orders and the time zone),
@@ -92,6 +93,18 @@ export async function addMaybeSigned(db: PrismaClient, add: SuiMaybeSigned) {
 
 export async function clearMaybeSigned(db: PrismaClient) {
   await db.setting.deleteMany({ where: { key: MAYBE_KEY } });
+}
+
+/**
+ * The owner confirmed their changes: payments that waited only for that ("Confirm your changes first, or pay it
+ * yourself.") go back to the agent, which routes them again on its next run. Confirming in Bursr is choosing the
+ * agent's way. Everything else handed to the owner stays with them (lib/sui-route.ts SuiOwnerKind).
+ */
+export async function releaseUnsignedWaits(db: PrismaClient) {
+  await db.planItem.updateMany({
+    where: { placement: "in", payStatus: "waiting", payCode: suiOwnerCode("unsigned") },
+    data: { payStatus: "planned", payCode: null, payReason: null, retryAt: null },
+  });
 }
 
 export const pendingSetup = (db: PrismaClient) => readSetting<SuiPendingSetup>(db, PENDING_SETUP_KEY);

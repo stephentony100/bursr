@@ -6,6 +6,7 @@ import { listInvoices } from "../invoices";
 import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payWords } from "../schedule";
 import { getAccountRecord, getBusiness, listPayees } from "../store";
 import { isSuiBackend } from "../sui-state";
+import { isSuiOwnerCode, SUI_OWNER_CODE } from "../sui-route";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
 // and what it will pay next. Read-only.
@@ -80,7 +81,9 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       OR: [
         { needsOwnTap: true, ownTapAt: null, payStatus: "planned" },
         { payStatus: "failed" },
-        { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient", "owner"] } },
+        { payStatus: "waiting", payCode: { in: ["funds", "payee", "transient"] } },
+        // Sui: handed to the owner, "owner:<why>" (lib/sui-route.ts); the reason is in payReason.
+        { payStatus: "waiting", payCode: { startsWith: SUI_OWNER_CODE } },
       ],
     },
     orderBy: { id: "asc" },
@@ -123,7 +126,7 @@ export async function needsYou(db: PrismaClient): Promise<NeedsYou[]> {
       return {
         itemId: r.id,
         payeeId: r.payeeId,
-        kind: waitsForWallet ? "wallet" : r.payStatus === "failed" ? "failed" : r.payStatus === "waiting" ? (r.payCode as "funds" | "payee" | "owner") : "approve",
+        kind: waitsForWallet ? "wallet" : r.payStatus === "failed" ? "failed" : r.payStatus === "waiting" ? (isSuiOwnerCode(r.payCode) ? "owner" : (r.payCode as "funds" | "payee")) : "approve",
         payeeName: r.payeeName,
         forWhat: r.forWhat,
         amountUsd: BigInt(r.amountUsd),

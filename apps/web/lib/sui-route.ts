@@ -14,14 +14,32 @@ import { suiPeriodFor, suiPeriodIndex, suiTzShifted } from "./sui-vault";
 //   - direct:      vault::pay, to an address on the signed approved list (one-offs, invoices);
 //   - order:       vault::pay_order, a signed standing order, this period or the next;
 //   - cross-chain: the same order, paid through NEAR Intents (mainnet only; lib/pay.ts);
-//   - owner:       the agent may not; the owner pays it with their passkey.
+//   - owner:       the agent may not; the owner pays it with their passkey;
+//   - not-yet:     regular pay for a week or month that hasn't come close enough: it simply waits.
 // The address is always the payee's saved payout, never the plan's copy.
+
+/**
+ * Why the owner pays it. Each is parked with the owner for good (lib/pay.ts, lib/agent/engine.ts): the agent never
+ * routes it again, so it can't pay what the owner may already have paid another way; only the owner's own action
+ * releases it. "unsigned" alone is also handed back to the agent when the owner confirms their changes in Bursr
+ * (lib/sui-state.ts releaseUnsignedWaits): confirming is choosing the agent's way. "mismatch" (the period no longer
+ * matches their regular pay) is parked like the rest.
+ */
+export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch";
 
 export type SuiRoute =
   | { via: "direct"; to: string }
   | { via: "order"; to: string; person: string; period: number; max: bigint }
   | { via: "cross-chain"; payout: Payout; person: string; period: number; max: bigint }
-  | { via: "owner"; reason: string };
+  | { via: "owner"; kind: SuiOwnerKind; reason: string }
+  | { via: "not-yet"; reason: string };
+
+/** PlanItem.payCode for a payment parked with the owner: "owner:<kind>". */
+export const SUI_OWNER_CODE = "owner:";
+export const suiOwnerCode = (kind: SuiOwnerKind) => `${SUI_OWNER_CODE}${kind}`;
+export const isSuiOwnerCode = (code: string | null | undefined): boolean => !!code?.startsWith(SUI_OWNER_CODE);
+/** PlanItem.payCode for regular pay whose week or month hasn't come close enough yet: not the owner's, it just waits. */
+export const SUI_NOT_YET = "not_yet";
 
 export interface SuiRouteInput {
   item: Pick<PlanItemView, "kind" | "amountUsd" | "payPeriod" | "payeeName">;
@@ -43,7 +61,7 @@ export const SUI_OTHER_CHAINS_LATER = "Paying people on other chains starts when
 const ONLY_USDC = "Bursr on Sui pays in USDC on Sui only, so the agent can't pay this. Pay it yourself.";
 const UNCLEAR_PERIOD = "This payment's week or month doesn't match their regular pay any more, so the agent can't pay it. Pay it yourself.";
 
-const owner = (reason: string): SuiRoute => ({ via: "owner", reason });
+const owner = (kind: SuiOwnerKind, reason: string): SuiRoute => ({ via: "owner", kind, reason });
 
 /** "YYYY-MM-DD" (a Monday) is a week, "YYYY-MM" a month (lib/schedule.ts payPeriodOf). */
 function periodKind(payPeriod: string): "week" | "month" | null {
@@ -57,38 +75,48 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
   const payout = payee.payout;
   const onSui = payout.token.chain === "sui";
   // On testnet nobody on another chain can be paid from the vault, by the agent or by the owner.
-  if (!onSui && network !== "mainnet") return owner(SUI_OTHER_CHAINS_LATER);
-  if (onSui && payout.token.assetId !== usdc.assetId) return owner(ONLY_USDC);
+  if (!onSui && network !== "mainnet") return owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER);
+  if (onSui && payout.token.assetId !== usdc.assetId) return owner("unlisted", ONLY_USDC);
 
   // One-offs, invoices, Bursr's fee (and older pay rows with no saved period): only to an address on the signed list.
   if (item.kind !== "wages" || !item.payPeriod) {
     const to = onSui ? normalizeSuiAddress(payout.address) : null;
     if (to && signed.payees.includes(to)) return { via: "direct", to };
-    return owner(`${item.payeeName} isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.`);
+    return owner("unlisted", `${item.payeeName} isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.`);
   }
 
   // Regular pay: the standing order, for this period or the next one.
   const every = periodKind(item.payPeriod);
-  if (!every || !payee.recurring || payee.recurring.every !== every) return owner(UNCLEAR_PERIOD);
+  if (!every || !payee.recurring || payee.recurring.every !== every) return owner("mismatch", UNCLEAR_PERIOD);
   let period: number;
   try {
     period = suiPeriodIndex(every, item.payPeriod);
   } catch {
-    return owner(UNCLEAR_PERIOD);
+    return owner("mismatch", UNCLEAR_PERIOD);
   }
   // The vault counts periods in the time zone signed into it.
   const tz = signed.state?.tzShifted ?? suiTzShifted(timeZone, today);
   const current = suiPeriodFor(every, today.getTime(), tz);
-  if (period < current) return owner(`This ${every} has passed, so the agent can't pay it. Pay it yourself.`);
-  if (period > current + 1) return owner(`This is for a ${every} that hasn't started yet, so the agent can't pay it yet. Pay it yourself if it can't wait.`);
+  if (period < current) return owner("past", `This ${every} has passed, so the agent can't pay it. Pay it yourself.`);
+  // The vault pays this period or the next one only: further ahead, it isn't due yet (the owner can't pay it either).
+  if (period > current + 1) return { via: "not-yet", reason: `The agent will pay this when that ${every} starts.` };
 
   const order = payee.id ? signed.state?.orders[payee.id] : undefined;
-  if (!payee.id || !order || order.kind !== (every === "week" ? 0 : 1) || maybeSigned.orders.includes(payee.id)) return owner(CONFIRM_FIRST);
+  if (!payee.id || !order || order.kind !== (every === "week" ? 0 : 1) || maybeSigned.orders.includes(payee.id)) return owner("unsigned", CONFIRM_FIRST);
   // The order's max is in USDC units (lib/sui-state.ts suiOrdersFor).
   const max = BigInt(order.max);
   if (rescale(item.amountUsd, USD_DECIMALS, usdc.decimals) > max) {
-    return owner(`This is more than the ${formatUsd(rescale(max, usdc.decimals, USD_DECIMALS))} your wallet lets the agent pay ${item.payeeName} each ${every}. ${CONFIRM_FIRST}`);
+    return owner("over_max", `This is more than the ${formatUsd(rescale(max, usdc.decimals, USD_DECIMALS))} your wallet lets the agent pay ${item.payeeName} each ${every}. Pay it yourself.`);
   }
   if (!onSui) return { via: "cross-chain", payout, person: payee.id, period, max };
   return { via: "order", to: normalizeSuiAddress(payout.address), person: payee.id, period, max };
+}
+
+/**
+ * The route the agent takes today: paying people on other chains comes with mainnet (M4 Task 5), so until then a
+ * cross-chain route is the owner's, parked like any other. The one place lib/pay.ts and lib/agent/engine.ts ask;
+ * Task 5 replaces it.
+ */
+export function effectiveSuiRoute(route: SuiRoute): SuiRoute {
+  return route.via === "cross-chain" ? owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER) : route;
 }

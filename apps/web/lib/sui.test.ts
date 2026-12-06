@@ -33,6 +33,7 @@ import {
   executeSigned,
   readVault,
   readVaultOrders,
+  vaultKeyUsed,
   sponsorKeypair,
   SUI_MAX_SPONSORED_GAS,
   SuiFeeTooHigh,
@@ -588,6 +589,7 @@ describe("readVault", () => {
       payees: ["0xa4799310895904ab8f3ce43131b67454418ef7f892d533712e8cdb9917b46691"],
       version: 1,
       ordersTable: "0x7888361aac328ab75ba528b7b89f4c54320c15bbfae06936e32ac239396d63f5",
+      usedKeysTable: "0x6523116ec9694e7a3c7c5a8030455e7841149fa5329d2c51367d030e78a2c6d7",
     });
   });
 
@@ -752,6 +754,29 @@ describe("readVaultOrders", () => {
     const { client, calls } = fakeClient();
     expect(await readVaultOrders(TABLE, [], { client })).toEqual({});
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("vaultKeyUsed", () => {
+  const TABLE = "0x6523116ec9694e7a3c7c5a8030455e7841149fa5329d2c51367d030e78a2c6d7";
+  const KEY = new Uint8Array(32).fill(7);
+  const fieldId = deriveDynamicFieldID(TABLE, "vector<u8>", bcs.vector(bcs.u8()).serialize(Array.from(KEY)).toBytes());
+
+  it("reads the key's record in the vault's used-keys table: there means a payment used it", async () => {
+    const { client, calls } = fakeClient({ objects: { [fieldId]: new Uint8Array([1]) } });
+    expect(await vaultKeyUsed(TABLE, KEY, { client })).toBe(true);
+    expect((calls[0].args as any).objectIds).toEqual([fieldId]);
+  });
+
+  it("no record means no payment used it", async () => {
+    expect(await vaultKeyUsed(TABLE, KEY, { client: fakeClient().client })).toBe(false);
+  });
+
+  it("an unreadable answer is never taken as 'not used'", async () => {
+    const down = { getObjects: async () => { throw new Error("unavailable"); } } as unknown as SuiGrpcClient;
+    await expect(vaultKeyUsed(TABLE, KEY, { client: down })).rejects.toThrow(/couldn't check/);
+    const odd = { getObjects: async () => ({ objects: [new ObjectError("unknown" as never, "odd", { reason: "unknown" } as never)] }) } as unknown as SuiGrpcClient;
+    await expect(vaultKeyUsed(TABLE, KEY, { client: odd })).rejects.toThrow(/couldn't check/);
   });
 });
 

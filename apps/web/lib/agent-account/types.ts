@@ -44,6 +44,11 @@ export interface AgentAccount {
   preview(req: ActionRequest): Promise<ActionOutcome>;
   /** The current outcome of an accepted action. */
   outcome(correlationId: string): Promise<Outcome>;
+  /**
+   * Sui only: whether a payment already went out with this idempotency key (an earlier try whose result was unclear),
+   * as the correlation id outcome() reads as paid; null when no payment used it. Throws when it can't tell.
+   */
+  alreadyPaid?(idempotencyKey: string): Promise<string | null>;
   /** Live only: moves money that arrived in the legacy public pool into the balance payments spend from. */
   shieldArrivals?(): Promise<{ asset: string; amount: bigint }[]>;
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Payee, Payout } from "./domain";
 import type { PlanItemView } from "./plans";
-import { suiRoute, type SuiRouteInput } from "./sui-route";
+import { effectiveSuiRoute, isSuiOwnerCode, suiOwnerCode, suiRoute, type SuiRouteInput } from "./sui-route";
 import { suiUsdcToken } from "./sui-network";
 import type { SuiChainState } from "./sui-state";
 import { suiTzShifted } from "./sui-vault";
@@ -71,8 +71,7 @@ describe("direct: one-offs and invoices to an address on the signed list", () =>
   it("an address not on the signed list needs the owner, even if it may have been signed", () => {
     const stranger = { id: "p_x", payout: onSui(STRANGER), recurring: null };
     const r = route({ item: oneOff(), payee: stranger, maybeSigned: { payees: [STRANGER], orders: [] } });
-    expect(r.via).toBe("owner");
-    expect(r.via === "owner" && r.reason).toBe("Ada isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.");
+    expect(r).toEqual({ via: "owner", kind: "unlisted", reason: "Ada isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself." });
   });
 
   it("the address is matched and sent in its normal form", () => {
@@ -95,14 +94,14 @@ describe("order: regular pay through the standing order the owner signed", () =>
     expect(route({ item: wages("2026-12-14") })).toEqual({ via: "order", to: ADA, person: "p_ada", period: 2972, max: 50n * M });
   });
 
-  it("two weeks ahead is too far for the wallet: not now", () => {
-    const r = route({ item: wages("2026-12-21") });
-    expect(r.via).toBe("owner");
-    expect(r.via === "owner" && r.reason).toMatch(/hasn't started yet/);
+  it("two weeks ahead is too far for the wallet: not the owner's to pay, it just isn't due yet", () => {
+    expect(route({ item: wages("2026-12-21") })).toEqual({ via: "not-yet", reason: "The agent will pay this when that week starts." });
+    // The same item a week later is next week's pay: the order pays it.
+    expect(route({ item: wages("2026-12-21"), today: new Date("2026-12-14T00:00:00Z") })).toMatchObject({ via: "order", period: 2973 });
   });
 
   it("a past week needs the owner", () => {
-    expect(route({ item: wages("2026-11-30") })).toEqual({ via: "owner", reason: PAST_WEEK });
+    expect(route({ item: wages("2026-11-30") })).toEqual({ via: "owner", kind: "past", reason: PAST_WEEK });
   });
 
   it("an order person needn't be on the approved list (pay_order pays any address)", () => {
@@ -113,7 +112,7 @@ describe("order: regular pay through the standing order the owner signed", () =>
     // Sunday 13 Dec 23:30 UTC is already Monday 14 Dec in Lagos.
     const lateSunday = new Date("2026-12-13T23:30:00Z");
     expect(route({ item: wages("2026-12-07"), today: lateSunday, signed: { payees: [ADA], state: orders(weeklyOrder(), UTC) } })).toMatchObject({ via: "order", period: 2971 });
-    expect(route({ item: wages("2026-12-07"), today: lateSunday, signed: { payees: [ADA], state: orders(weeklyOrder(), LAGOS) } })).toEqual({ via: "owner", reason: PAST_WEEK });
+    expect(route({ item: wages("2026-12-07"), today: lateSunday, signed: { payees: [ADA], state: orders(weeklyOrder(), LAGOS) } })).toEqual({ via: "owner", kind: "past", reason: PAST_WEEK });
   });
 
   it("monthly: this month and next, never a past month", () => {
@@ -121,7 +120,7 @@ describe("order: regular pay through the standing order the owner signed", () =>
     const state = orders(monthlyOrder());
     expect(route({ item: wages("2026-12"), payee: monthlyAda, signed: { payees: [], state } })).toEqual({ via: "order", to: ADA, person: "p_ada", period: 2026 * 12 + 11, max: 50n * M });
     expect(route({ item: wages("2027-01"), payee: monthlyAda, signed: { payees: [], state } })).toMatchObject({ via: "order", period: 2027 * 12 });
-    expect(route({ item: wages("2026-11"), payee: monthlyAda, signed: { payees: [], state } })).toEqual({ via: "owner", reason: PAST_MONTH });
+    expect(route({ item: wages("2026-11"), payee: monthlyAda, signed: { payees: [], state } })).toEqual({ via: "owner", kind: "past", reason: PAST_MONTH });
   });
 
   it("a weekend-moved month: May 2027's pay, paid on Friday 30 April, is next month's period", () => {
@@ -132,41 +131,47 @@ describe("order: regular pay through the standing order the owner signed", () =>
       via: "order",
       period: 2027 * 12 + 4,
     });
+    // A month earlier it isn't due yet.
+    const march = new Date("2027-03-31T09:00:00Z");
+    expect(route({ item: wages("2027-05"), payee: monthlyAda, today: march, timeZone: "Africa/Lagos", signed: { payees: [], state } })).toEqual({
+      via: "not-yet",
+      reason: "The agent will pay this when that month starts.",
+    });
   });
 
   it("no signed order, or none yet signed at all: the owner confirms first", () => {
-    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders({}) } })).toEqual({ via: "owner", reason: CONFIRM });
-    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: null } })).toEqual({ via: "owner", reason: CONFIRM });
+    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders({}) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: null } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
   });
 
   it("an order that may or may not have been signed can't be relied on", () => {
-    expect(route({ item: wages("2026-12-07"), maybeSigned: { payees: [], orders: ["p_ada"] } })).toEqual({ via: "owner", reason: CONFIRM });
+    expect(route({ item: wages("2026-12-07"), maybeSigned: { payees: [], orders: ["p_ada"] } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
   });
 
   it("an order of the other kind (signed monthly, paid weekly) can't pay this week", () => {
-    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders(monthlyOrder()) } })).toEqual({ via: "owner", reason: CONFIRM });
+    expect(route({ item: wages("2026-12-07"), signed: { payees: [ADA], state: orders(monthlyOrder()) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
   });
 
   it("a period that doesn't match their pay any more (a month for someone now paid weekly) needs the owner", () => {
     const r = route({ item: wages("2026-12") });
-    expect(r.via).toBe("owner");
+    expect(r).toMatchObject({ via: "owner", kind: "mismatch" });
     expect(r.via === "owner" && r.reason).toMatch(/Pay it yourself/);
   });
 
   it("more than the signed order allows needs the owner", () => {
     const r = route({ item: wages("2026-12-07", 51n * M) });
-    expect(r).toEqual({ via: "owner", reason: "This is more than the $50.00 your wallet lets the agent pay Ada each week. Confirm your changes first, or pay it yourself." });
+    expect(r).toEqual({ via: "owner", kind: "over_max", reason: "This is more than the $50.00 your wallet lets the agent pay Ada each week. Pay it yourself." });
     expect(route({ item: wages("2026-12-07", 50n * M) }).via).toBe("order");
   });
 });
 
 describe("other chains", () => {
   it("on testnet, regular pay to another chain waits for mainnet", () => {
-    expect(route({ item: wages("2026-12-07"), payee: ada(onTron) })).toEqual({ via: "owner", reason: OTHER_CHAINS });
+    expect(route({ item: wages("2026-12-07"), payee: ada(onTron) })).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
   });
 
   it("on testnet, a one-off to another chain waits for mainnet too", () => {
-    expect(route({ item: oneOff(), payee: ada(onTron) })).toEqual({ via: "owner", reason: OTHER_CHAINS });
+    expect(route({ item: oneOff(), payee: ada(onTron) })).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
   });
 
   it("on mainnet, regular pay to another chain goes through the order, cross-chain, to their saved payout", () => {
@@ -180,12 +185,20 @@ describe("other chains", () => {
   });
 
   it("on mainnet, the order rules still apply: past week, no order", () => {
-    expect(route({ item: wages("2026-11-30"), payee: ada(onTron), network: "mainnet" })).toEqual({ via: "owner", reason: PAST_WEEK });
-    expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet", signed: { payees: [], state: orders({}) } })).toEqual({ via: "owner", reason: CONFIRM });
+    expect(route({ item: wages("2026-11-30"), payee: ada(onTron), network: "mainnet" })).toEqual({ via: "owner", kind: "past", reason: PAST_WEEK });
+    expect(route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet", signed: { payees: [], state: orders({}) } })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+  });
+
+  it("until paying on other chains is built, the agent treats a cross-chain route as the owner's (the one place both the engine and payItem ask)", () => {
+    const crossChain = route({ item: wages("2026-12-07"), payee: ada(onTron), network: "mainnet" });
+    expect(effectiveSuiRoute(crossChain)).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
+    for (const r of [route({ item: oneOff() }), route({ item: wages("2026-12-07") }), route({ item: wages("2026-11-30") }), route({ item: wages("2026-12-21") })]) {
+      expect(effectiveSuiRoute(r)).toBe(r);
+    }
   });
 
   it("on mainnet, a one-off to another chain isn't on the list: the owner pays it", () => {
-    expect(route({ item: oneOff(), payee: ada(onTron), network: "mainnet" }).via).toBe("owner");
+    expect(route({ item: oneOff(), payee: ada(onTron), network: "mainnet" })).toMatchObject({ via: "owner", kind: "unlisted" });
   });
 
   it("a Sui payout in anything but USDC can't be paid by the agent", () => {
@@ -202,5 +215,13 @@ describe("the address is always the payee's saved one", () => {
     expect(route({ item })).toEqual({ via: "direct", to: ADA });
     const regular = { ...wages("2026-12-07"), payout: onSui(STRANGER) } as Item & Pick<PlanItemView, "payout">;
     expect(route({ item: regular, signed: { payees: [STRANGER], state: orders(weeklyOrder()) } })).toMatchObject({ via: "order", to: ADA });
+  });
+});
+
+describe("the code a payment handed to the owner carries", () => {
+  it("is owner:<why>, and only those codes count as the owner's", () => {
+    expect(suiOwnerCode("past")).toBe("owner:past");
+    expect(isSuiOwnerCode("owner:unsigned")).toBe(true);
+    for (const other of [null, undefined, "owner", "funds", "transient", "not_yet"]) expect(isSuiOwnerCode(other)).toBe(false);
   });
 });

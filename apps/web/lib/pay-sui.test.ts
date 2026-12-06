@@ -82,6 +82,7 @@ function fakeAccount(answer: (req: ActionRequest) => ActionOutcome = () => ({ st
     execute,
     preview: async () => ({ status: "accepted", correlationId: "preview", simulated: false }),
     outcome: async () => ({ state: "pending" }),
+    alreadyPaid: async () => null,
   };
   return { account, execute };
 }
@@ -118,7 +119,7 @@ describe("payItem, Sui edition", () => {
     expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
     expect(execute).not.toHaveBeenCalled();
     const r = await row(item.id);
-    expect(r).toMatchObject({ payStatus: "waiting", payCode: "owner", attempts: 0, retryAt: null });
+    expect(r).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", attempts: 0, retryAt: null });
     expect(r.payReason).toBe("Cy isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.");
     const said = await t.db.auditEvent.findMany({ where: { kind: "needs_owner" } });
     expect(said).toHaveLength(1);
@@ -137,7 +138,7 @@ describe("payItem, Sui edition", () => {
     const { account, execute } = fakeAccount();
     expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
     expect(execute).not.toHaveBeenCalled();
-    expect(await row(item.id)).toMatchObject({ payCode: "owner", payReason: "This week has passed, so the agent can't pay it. Pay it yourself." });
+    expect(await row(item.id)).toMatchObject({ payCode: "owner:past", payReason: "This week has passed, so the agent can't pay it. Pay it yourself." });
   });
 
   it("owner: an order that may not have been signed isn't relied on", async () => {
@@ -146,7 +147,7 @@ describe("payItem, Sui edition", () => {
     const { account, execute } = fakeAccount();
     expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
     expect(execute).not.toHaveBeenCalled();
-    expect(await row(item.id)).toMatchObject({ payCode: "owner", payReason: "Confirm your changes first, or pay it yourself." });
+    expect(await row(item.id)).toMatchObject({ payCode: "owner:unsigned", payReason: "Confirm your changes first, or pay it yourself." });
   });
 
   it("owner: someone on another chain waits for Bursr on Sui to go live, and no quote is asked for", async () => {
@@ -155,20 +156,122 @@ describe("payItem, Sui edition", () => {
     expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
     expect(execute).not.toHaveBeenCalled();
     expect(noQuote).not.toHaveBeenCalled();
-    expect(await row(item.id)).toMatchObject({ payCode: "owner", payReason: "Paying people on other chains starts when Bursr on Sui goes live." });
+    expect(await row(item.id)).toMatchObject({ payCode: "owner:cross_chain_testnet", payReason: "Paying people on other chains starts when Bursr on Sui goes live." });
   });
 
-  it("code 14: a week another payment already covered is final, says so plainly, and never says it needs you", async () => {
+  const periodPaid = () => fakeAccount(() => ({ status: "refused", refusal: { code: "period_already_paid", layer: "policy", message: "Already paid for that week or month." } }));
+
+  it("code 14 with Bursr's own record of that week paid: set aside as already paid, plainly, never 'needs you'", async () => {
+    const twin = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-07" });
+    await t.db.planItem.update({ where: { id: twin.id }, data: { payStatus: "delivered" } });
     const item = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-07" });
-    const { account } = fakeAccount(() => ({ status: "refused", refusal: { code: "period_already_paid", layer: "policy", message: "Already paid for that week or month." } }));
-    const status = await payItem(t.db, account, item, noQuote, WED);
+    const status = await payItem(t.db, periodPaid().account, item, noQuote, WED);
     expect(status).not.toBe("waiting");
     const r = await row(item.id);
-    expect(r.payReason ?? r.reason).toBe("Already paid for that week.");
-    expect(r.retryAt).toBeNull();
+    expect(r).toMatchObject({ placement: "held", reason: "Already paid for that week.", retryAt: null });
     const log = await t.db.auditEvent.findMany();
     expect(log.some((e) => /needs you/i.test(e.message))).toBe(false);
     expect(log.some((e) => e.message.includes("already paid for that week"))).toBe(true);
+  });
+
+  it("code 14 with no record of that week paid (a later week was paid early): handed to the owner, who can still pay it", async () => {
+    const item = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-07" });
+    expect(await payItem(t.db, periodPaid().account, item, noQuote, WED)).toBe("waiting");
+    expect(await row(item.id)).toMatchObject({
+      placement: "in",
+      payStatus: "waiting",
+      payCode: "owner:past",
+      payReason: "The agent can't pay this week any more because a later week was already paid. Pay it yourself.",
+    });
+  });
+
+  it("a week not started yet just waits: no 'pay it yourself', nothing asked of the wallet", async () => {
+    const item = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-21" });
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "not_yet", payReason: "The agent will pay this when that week starts.", attempts: 0 });
+    expect(await t.db.auditEvent.count({ where: { kind: "needs_owner" } })).toBe(0);
+  });
+
+  it("before handing over a payment whose last try may have gone through, the wallet is asked whether its key was used", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    // The last try's result was unclear, so its key was kept.
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: "transient", attempts: 1 } });
+    const { account, execute } = fakeAccount();
+    const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => "already-paid:ab12");
+    account.alreadyPaid = alreadyPaid;
+    const view = (await getPlan(t.db, (await row(item.id)).planId))!.items[0];
+    expect(await payItem(t.db, account, view, noQuote, WED)).toBe("sent");
+    expect(execute).not.toHaveBeenCalled();
+    expect(alreadyPaid).toHaveBeenCalledTimes(1);
+    expect(alreadyPaid.mock.calls[0][0]).toBe(`${item.id}:withdraw:1`);
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", references: JSON.stringify(["already-paid:ab12"]), payCode: null, payReason: null });
+    expect(await t.db.auditEvent.count({ where: { kind: "needs_owner" } })).toBe(0);
+
+    // Key not used: handed to the owner as usual.
+    const other = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: other.id }, data: { payStatus: "waiting", payCode: "transient" } });
+    const second = fakeAccount();
+    expect(await payItem(t.db, second.account, (await getPlan(t.db, (await row(other.id)).planId))!.items[0], noQuote, WED)).toBe("waiting");
+    expect((await row(other.id)).payCode).toBe("owner:unlisted");
+
+    // The wallet can't be asked just now: it keeps waiting, never handed over while unsure.
+    const third = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: third.id }, data: { payStatus: "waiting", payCode: "transient" } });
+    const offline = fakeAccount();
+    offline.account.alreadyPaid = async () => {
+      throw new Error("timed out");
+    };
+    await payItem(t.db, offline.account, (await getPlan(t.db, (await row(third.id)).planId))!.items[0], noQuote, WED);
+    expect(await row(third.id)).toMatchObject({ payStatus: "waiting", payCode: "transient" });
+  });
+
+  it("only a try that may have gone through is checked: one never tried, or last refused for money, is handed over without asking", async () => {
+    const fresh = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    const funds = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: funds.id }, data: { payStatus: "waiting", payCode: "funds" } });
+    const { account } = fakeAccount();
+    const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => null);
+    account.alreadyPaid = alreadyPaid;
+    for (const it of [fresh, funds]) {
+      const view = (await getPlan(t.db, (await row(it.id)).planId))!.items[0];
+      expect(await payItem(t.db, account, view, noQuote, WED)).toBe("waiting");
+      expect((await row(it.id)).payCode).toBe("owner:unlisted");
+    }
+    expect(alreadyPaid).not.toHaveBeenCalled();
+  });
+
+  it("a payment parked with the owner is never routed again by the agent, even when the wallet would now allow it", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+    const policy = { frozen: false, destinations: { mode: "only", list: [ADA, BEN, CY, OWNER].map((address) => ({ action: "withdraw", chain: "sui", address, memo: null })) } };
+    await t.db.agentAccount.update({ where: { id: "main" }, data: { policy: JSON.stringify(policy) } });
+    const view = (await getPlan(t.db, (await row(item.id)).planId))!.items[0];
+    expect(await payItem(t.db, account, view, noQuote, WED)).toBe("waiting");
+    expect(execute).not.toHaveBeenCalled();
+    expect((await row(item.id)).payCode).toBe("owner:unlisted");
+  });
+
+  it("the usual re-checks come first: a removed payee, one on a payout hold, and changed details are never paid or handed over", async () => {
+    const { account, execute } = fakeAccount();
+    const removed = await planItem({ kind: "one_off", payeeId: "p_ben", payeeName: "Ben", payout: sui(BEN), amountUsd: 20n * M });
+    await t.db.payee.update({ where: { id: "p_ben" }, data: { removedAt: WED } });
+    expect(await payItem(t.db, account, removed, noQuote, WED)).toBe("failed");
+    expect((await row(removed.id)).payReason).toMatch(/You removed this person/);
+
+    const held = await planItem({ kind: "wages", payeeId: "p_ada", payeeName: "Ada", payout: sui(ADA), payPeriod: "2026-12-07" });
+    await t.db.payee.update({ where: { id: "p_ada" }, data: { payoutChangedAt: new Date(WED.getTime() - 60 * 60_000) } });
+    expect(await payItem(t.db, account, held, noQuote, WED)).toBe("failed");
+    expect((await row(held.id)).payReason).toMatch(/48-hour safety hold/);
+
+    const changed = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.payee.update({ where: { id: "p_cy" }, data: { payout: JSON.stringify(sui(BEN)) } });
+    expect(await payItem(t.db, account, changed, noQuote, WED)).toBe("failed");
+    expect((await row(changed.id)).payReason).toMatch(/payment details changed/);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await t.db.auditEvent.count({ where: { kind: "needs_owner" } })).toBe(0);
   });
 
   it("a refusal from the wallet still goes through the usual self-repair (money short waits for money)", async () => {

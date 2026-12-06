@@ -4,10 +4,10 @@ import { PayoutSchema, type Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
-import { closeFinishedPlans, OWNER_PAYS, payItem, refreshPayments, suiAgentRoute, waitForOwner } from "../pay";
+import { closeFinishedPlans, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
-import { SUI_OTHER_CHAINS_LATER } from "../sui-route";
+import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
 import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
@@ -254,28 +254,15 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
           continue;
         }
       }
-      // Sui: a payment the wallet won't let the agent make (lib/sui-route.ts) waits for the owner, who pays it: never
-      // tried, never retried. Asked again each run (no network, no try), so it goes out once the owner's wallet allows it.
-      if (account.backend === "sui") {
-        const view = (await getPlan(db, row.planId))?.items.find((i) => i.id === row.id);
-        const route = view ? await suiAgentRoute(db, view, now) : null;
-        if (view && route && route.via !== "direct" && route.via !== "order") {
-          // Other chains come with mainnet (Task 5): until then the owner decides.
-          await waitForOwner(db, view, route.via === "owner" ? route.reason : SUI_OTHER_CHAINS_LATER);
-          report.needsOwner++;
-          continue;
-        }
-      }
-      // Only payments not tried yet (or last refused for money, or just let through by the owner's wallet) need the
-      // wallet's money now. One already under way (e.g. its exchange ran) may send what it already holds: payItem
-      // decides, and handles a shortfall itself.
-      const fresh = row.payStatus === "planned" || row.payCode === "funds" || row.payCode === OWNER_PAYS;
-      if (fresh && BigInt(row.amountUsd) > left) {
-        await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
+      // Sui: handed to the owner (lib/sui-route.ts), it stays with them: never tried, retried or routed again, so the
+      // agent can't pay what the owner may already have paid another way. Only the owner's own action releases it.
+      if (isSuiOwnerCode(row.payCode)) {
+        report.needsOwner++;
         continue;
       }
       // Safety net: the check-then-insert that keeps a pay-date from being scheduled twice (lib/plans.ts
       // dueKeyTaken) isn't atomic, so check again here, right before paying, in case two slipped through.
+      // Before the Sui route: a twin already paid is set aside, never handed to the owner.
       if (row.dueKey && !row.dueKey.startsWith("oneoff:")) {
         const already = await db.planItem.findFirst({
           where: {
@@ -294,9 +281,27 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
           continue;
         }
       }
-      const plan = await getPlan(db, row.planId);
-      const item = plan?.items.find((i) => i.id === row.id);
+      const item = (await getPlan(db, row.planId))?.items.find((i) => i.id === row.id);
       if (!item) continue;
+      // Sui: a payment the wallet won't let the agent make now (lib/sui-route.ts) is handed to the owner, and one whose
+      // week or month hasn't come waits for it (checked again each run, no network). Neither is a try.
+      if (account.backend === "sui") {
+        const route = await suiAgentRoute(db, item, now);
+        if (route && (route.via === "owner" || route.via === "not-yet")) {
+          const status = await holdSuiItem(db, account, item, route, now);
+          if (status === "sent") report.sent++;
+          else if (route.via === "owner") report.needsOwner++;
+          continue;
+        }
+      }
+      // Only payments not tried yet (or last refused for money, or waiting for their week) need the wallet's money
+      // now. One already under way (e.g. its exchange ran) may send what it already holds: payItem decides, and
+      // handles a shortfall itself.
+      const fresh = row.payStatus === "planned" || row.payCode === "funds" || row.payCode === SUI_NOT_YET;
+      if (fresh && BigInt(row.amountUsd) > left) {
+        await db.planItem.update({ where: { id: row.id }, data: { payStatus: "waiting", payCode: "funds", payReason: "Waiting for money in your Bursr wallet", retryAt: new Date(now.getTime() + 2 * 60_000) } });
+        continue;
+      }
       report.attempted++;
       const where = item.payout ? ` in ${item.payout.token.symbol} on ${chainName(item.payout.token.chain)}` : "";
       await say(db, "payment_started", `${row.attempts > 0 ? "Started again: paying" : "Started paying"} ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat})${where}…`, { itemId: item.id });

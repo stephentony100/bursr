@@ -2,24 +2,28 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActionOutcome, ActionRequest, AgentAccount } from "../agent-account";
 import type { Payout } from "../domain";
 import { suiUsdcToken } from "../sui-network";
-import { saveSignedSuiState } from "../sui-state";
+import { releaseUnsignedWaits, saveSignedSuiState } from "../sui-state";
 import { createTestDb } from "../test-db";
 import { rules } from "../test-fixtures";
 
 // The agent's pay loop in the Sui edition: a payment only the owner may make
-// (lib/sui-route.ts) is never tried and never retried; it waits for the owner,
-// and goes out by itself once the owner's wallet allows the agent to pay it.
+// (lib/sui-route.ts) is never tried, retried or routed again: it stays with
+// the owner (only "confirm your changes first" goes back to the agent, once
+// the owner confirms). A week that hasn't started yet just waits for it.
 
 const fake = vi.hoisted(() => ({ account: null as AgentAccount | null }));
 vi.mock("../agent-account", async (orig) => ({ ...(await orig<typeof import("../agent-account")>()), agentAccount: async () => fake.account! }));
 
 import { runAgent } from "./engine";
+import { needsYou } from "./view";
+import { runToolForTest } from "./chat";
 
 const t = createTestDb();
 afterAll(() => t.close());
 
 const USDC = suiUsdcToken();
 const M = 1_000_000n;
+const ADA = `0x${"a1".repeat(32)}`;
 const BEN = `0x${"b2".repeat(32)}`;
 const CY = `0x${"c3".repeat(32)}`;
 const NOW = new Date("2026-12-09T10:00:00Z");
@@ -35,9 +39,12 @@ beforeEach(async () => {
   for (const [id, name, address] of [["p_ben", "Ben", BEN], ["p_cy", "Cy", CY]]) {
     await t.db.payee.create({ data: { id, name, category: "supplier", payout: JSON.stringify(sui(address)), trustedAt: trusted, addedAt: trusted } });
   }
+  await t.db.payee.create({
+    data: { id: "p_ada", name: "Ada", category: "staff", payout: JSON.stringify(sui(ADA)), recurring: JSON.stringify({ amountUsd: (50n * M).toString(), every: "week" }), trustedAt: trusted, addedAt: trusted },
+  });
   // Signed: Ben is on the wallet's list, Cy isn't.
   await t.db.agentAccount.create({ data: { backend: "sui", agentId: `0x${"5a".repeat(32)}`, policy: signedList([BEN]) } });
-  await saveSignedSuiState(t.db, { tzShifted: 840, orders: {} });
+  await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_ada: { kind: 0, max: (50n * M).toString() } } });
   await t.db.plan.create({
     data: {
       capLeftUsd: "0",
@@ -69,12 +76,12 @@ describe("the agent's pay loop, Sui edition", () => {
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute.mock.calls[0][0]).toMatchObject({ recipient: BEN });
     expect(first).toMatchObject({ attempted: 1, sent: 1, failed: 0, needsOwner: 1 });
-    expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner", attempts: 0, retryAt: null });
+    expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", attempts: 0, retryAt: null });
 
     const again = await runAgent(t.db, { now: new Date(NOW.getTime() + 60 * 60_000) });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(again).toMatchObject({ attempted: 0, failed: 0, needsOwner: 1 });
-    expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner", attempts: 0 });
+    expect(await cy()).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", attempts: 0 });
 
     const log = await t.db.auditEvent.findMany({ where: { actor: "agent" } });
     expect(log.filter((e) => e.kind === "needs_owner" && e.message.startsWith("I can't pay Cy"))).toHaveLength(1);
@@ -82,13 +89,101 @@ describe("the agent's pay loop, Sui edition", () => {
     expect(log.some((e) => e.kind === "payment_failed")).toBe(false);
   });
 
-  it("once the owner's wallet puts them on the list, the agent pays them itself", async () => {
+  it("what's handed to the owner stays with the owner: never routed again, even once the wallet would allow it", async () => {
     await runAgent(t.db, { now: NOW });
-    expect((await cy()).payCode).toBe("owner");
+    expect((await cy()).payCode).toBe("owner:unlisted");
     await t.db.agentAccount.update({ where: { id: "main" }, data: { policy: signedList([BEN, CY]) } });
     const r = await runAgent(t.db, { now: new Date(NOW.getTime() + 60_000) });
-    expect(r).toMatchObject({ attempted: 1, sent: 1 });
-    expect(execute.mock.calls.at(-1)![0]).toMatchObject({ recipient: CY });
-    expect(await cy()).toMatchObject({ payStatus: "sent", payCode: null, payReason: null });
+    expect(r).toMatchObject({ attempted: 0, needsOwner: 1 });
+    expect(execute).toHaveBeenCalledTimes(1); // Ben only, in the first run
+    expect((await cy()).payCode).toBe("owner:unlisted");
+  });
+
+  async function adaWeek(payPeriod: string, payCode: string | null = null) {
+    const plan = await t.db.plan.findFirstOrThrow();
+    return t.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "wages",
+        payeeId: "p_ada",
+        payeeName: "Ada",
+        forWhat: "Weekly pay",
+        amountUsd: (50n * M).toString(),
+        payout: JSON.stringify(sui(ADA)),
+        placement: "in",
+        dueKey: `p_ada@${payPeriod}`,
+        payPeriod,
+        ...(payCode ? { payStatus: "waiting", payCode, payReason: "This week has passed, so the agent can't pay it. Pay it yourself." } : {}),
+      },
+    });
+  }
+
+  it("a parked past week isn't routed again, even when its week would now allow it", async () => {
+    // Parked as past; this week's order would pay it if it were routed again (e.g. the owner moved the time zone).
+    const parked = await adaWeek("2026-12-07", "owner:past");
+    await runAgent(t.db, { now: NOW });
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === ADA)).toBe(false);
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: parked.id } })).toMatchObject({ payStatus: "waiting", payCode: "owner:past", attempts: 0 });
+  });
+
+  it("a week not started yet waits, and is paid by its order once the week before it starts (the period boundary)", async () => {
+    const later = await adaWeek("2026-12-21");
+    const ada = () => t.db.planItem.findUniqueOrThrow({ where: { id: later.id } });
+    const first = await runAgent(t.db, { now: NOW });
+    expect(first.needsOwner).toBe(1); // Cy only
+    expect(await ada()).toMatchObject({ payStatus: "waiting", payCode: "not_yet", payReason: "The agent will pay this when that week starts." });
+    // Sunday 13 Dec, a second before midnight (UTC): still two weeks ahead.
+    await runAgent(t.db, { now: new Date("2026-12-13T23:59:59Z") });
+    expect((await ada()).payCode).toBe("not_yet");
+    // Monday 14 Dec: the week of 21 Dec is next week's, which the order may pay.
+    await runAgent(t.db, { now: new Date("2026-12-14T00:00:01Z") });
+    expect(execute.mock.calls.at(-1)![0]).toMatchObject({ recipient: ADA, order: { person: "p_ada", period: 2973 } });
+    expect(await ada()).toMatchObject({ payStatus: "sent", payCode: null, payReason: null, attempts: 0 });
+    expect((await t.db.auditEvent.findMany({ where: { kind: "needs_owner" } })).some((e) => e.message.startsWith("I can't pay Ada"))).toBe(false);
+  });
+
+  it("one that waited only for the owner to confirm their changes is paid by the agent once they do", async () => {
+    const waiting = await adaWeek("2026-12-07", "owner:unsigned");
+    await runAgent(t.db, { now: NOW });
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === ADA)).toBe(false);
+    await releaseUnsignedWaits(t.db); // what a confirmed rules_update does (lib/sui-owner.ts)
+    await runAgent(t.db, { now: new Date(NOW.getTime() + 60_000) });
+    expect(execute.mock.calls.at(-1)![0]).toMatchObject({ recipient: ADA, order: { person: "p_ada", period: 2971 } });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: waiting.id } })).toMatchObject({ payStatus: "sent", payCode: null });
+  });
+
+  it("before handing one over, a last try that may have gone through is checked: if it did, it's recorded as sent", async () => {
+    // Cy's last try was unclear (its key was kept); the wallet says that key was used.
+    const item = await cy();
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: "transient", attempts: 1, retryAt: null } });
+    const alreadyPaid = vi.fn(async () => "already-paid:cc");
+    fake.account!.alreadyPaid = alreadyPaid;
+    const r = await runAgent(t.db, { now: NOW });
+    expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:withdraw:1`);
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === CY)).toBe(false);
+    expect(r).toMatchObject({ needsOwner: 0, failed: 0 });
+    expect(await cy()).toMatchObject({ payStatus: "sent", references: JSON.stringify(["already-paid:cc"]) });
+  });
+
+  it("a payday twin already paid is set aside before any route is asked", async () => {
+    // Two of Ada's pay for the same (past) week: the non-atomic dueKey check let both in, and the first was sent.
+    // Routed first, the twin would be handed to the owner as a past week.
+    const first = await adaWeek("2026-11-30");
+    await t.db.planItem.update({ where: { id: first.id }, data: { payStatus: "sent" } });
+    const twin = await adaWeek("2026-11-30");
+    await runAgent(t.db, { now: NOW });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: twin.id } })).toMatchObject({ placement: "held", reason: "Already paid for this payday", payCode: null });
+    expect(await t.db.auditEvent.count({ where: { kind: "needs_owner", message: { startsWith: "I can't pay Ada" } } })).toBe(0);
+    expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === ADA)).toBe(false);
+  });
+
+  it("the owner sees what's handed to them in plain words; a week not started yet isn't theirs to see", async () => {
+    await adaWeek("2026-12-21");
+    await runAgent(t.db, { now: NOW });
+    const mine = (await needsYou(t.db)).filter((n) => n.payeeName !== "");
+    expect(mine.map((n) => [n.payeeName, n.kind, n.reason])).toEqual([["Cy", "owner", "Cy isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself."]]);
+    // The chat's agent gets the plain reason, never a code.
+    const { out } = await runToolForTest(t.db, {} as never, "needs_you", {}, "What needs me?");
+    expect(out).toEqual([expect.objectContaining({ what: "Cy isn't on your wallet's approved list yet, so the agent can't pay this. Pay it yourself.", to: "Cy" })]);
   });
 });

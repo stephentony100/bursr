@@ -195,7 +195,8 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       }));
     }
     case "needs_you":
-      return (await needsYou(db)).map((n) => ({ what: n.kind, to: n.payeeName, for: n.forWhat, amount: formatUsd(n.amountUsd), why: n.reason }));
+      // A payment handed to the owner says why in plain words, not a code.
+      return (await needsYou(db)).map((n) => ({ what: n.kind === "owner" ? n.reason : n.kind, to: n.payeeName, for: n.forWhat, amount: formatUsd(n.amountUsd), why: n.reason }));
     case "propose_payment": {
       const amountText = String(args.amount_usd ?? "").replace(/[$,\s]/g, "");
       if (!/^\d+(\.\d{1,2})?$/.test(amountText)) return { error: "Ask the owner for the exact amount." };

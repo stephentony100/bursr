@@ -13,7 +13,7 @@ import { chainName } from "./tokens";
 import { friendlyError } from "./errors";
 import { isNairaPayout } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { SUI_OTHER_CHAINS_LATER, suiRoute, type SuiRoute } from "./sui-route";
+import { effectiveSuiRoute, isSuiOwnerCode, SUI_NOT_YET, suiOwnerCode, suiRoute, type SuiOwnerKind, type SuiRoute } from "./sui-route";
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 
 // Pays an approved plan, item by item, through the agent account
@@ -87,14 +87,12 @@ function problemOf(o: ActionOutcome & { status: "refused" }, weekResetsAt: Date 
   }
 }
 
-/** Waiting for the owner: the agent may not pay this one (Sui: lib/sui-route.ts), so it is never tried or retried. */
-export const OWNER_PAYS = "owner";
-
 type RoutePayee = { id?: string; payout: Payout; recurring?: Payee["recurring"] };
 
+/** The route the agent takes now (lib/sui-route.ts effectiveSuiRoute: other chains are the owner's until Task 5). */
 async function routeFor(db: PrismaClient, item: PlanItemView, payee: RoutePayee, rules: Rules, now: Date): Promise<SuiRoute> {
   const [record, state, maybeSigned] = await Promise.all([getAccountRecord(db), signedSuiState(db), maybeSignedSuiState(db)]);
-  return suiRoute({
+  return effectiveSuiRoute(suiRoute({
     item,
     payee,
     // What the owner last signed into the vault: the vault enforces that, not what they want next.
@@ -104,13 +102,13 @@ async function routeFor(db: PrismaClient, item: PlanItemView, payee: RoutePayee,
     timeZone: rules.timeZone,
     network: suiNetwork().network,
     usdc: suiUsdcToken(),
-  });
+  }));
 }
 
 /**
  * Sui edition: the way the agent may pay this item now, from what the owner last signed. Null when the item's payee
  * or details changed since it was planned (payItem says why). The engine asks this before trying an item, so one the
- * owner pays is never tried, and one that waited for the owner is paid once their wallet allows it.
+ * owner pays is never tried, and one whose week hasn't come yet just waits for it.
  */
 export async function suiAgentRoute(db: PrismaClient, item: PlanItemView, now = new Date()): Promise<SuiRoute | null> {
   const business = await getBusiness(db);
@@ -120,11 +118,17 @@ export async function suiAgentRoute(db: PrismaClient, item: PlanItemView, now = 
   return routeFor(db, item, payee, business.rules, now);
 }
 
-/** Hands a payment to the owner in plain words: not failed, not retried; said once (until the reason changes). */
-export async function waitForOwner(db: PrismaClient, item: Pick<PlanItemView, "id" | "payeeName" | "amountUsd" | "forWhat">, reason: string): Promise<"waiting"> {
+type ItemWords = Pick<PlanItemView, "id" | "payeeName" | "amountUsd" | "forWhat">;
+
+/**
+ * Hands a payment to the owner in plain words (Sui: lib/sui-route.ts), parked as `owner:<kind>`: not failed, never
+ * tried or routed again by the agent, so it can't pay what the owner may have paid another way. Said once.
+ */
+export async function waitForOwner(db: PrismaClient, item: ItemWords, kind: SuiOwnerKind, reason: string): Promise<"waiting"> {
+  const code = suiOwnerCode(kind);
   const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, payReason: true } });
-  if (row?.payStatus === "waiting" && row.payCode === OWNER_PAYS && row.payReason === reason) return "waiting";
-  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: OWNER_PAYS, payReason: reason, retryAt: null, neededUsd: null } });
+  if (row?.payStatus === "waiting" && row.payCode === code && row.payReason === reason) return "waiting";
+  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: code, payReason: reason, retryAt: null, neededUsd: null } });
   await db.auditEvent.create({
     data: {
       kind: "needs_owner",
@@ -134,6 +138,70 @@ export async function waitForOwner(db: PrismaClient, item: Pick<PlanItemView, "i
     },
   });
   return "waiting";
+}
+
+/** Regular pay for a week or month that hasn't come yet: not the owner's, nothing to say; the agent checks each run. */
+async function waitForItsPeriod(db: PrismaClient, item: ItemWords, reason: string): Promise<"waiting"> {
+  await db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: SUI_NOT_YET, payReason: reason, retryAt: null, neededUsd: null } });
+  return "waiting";
+}
+
+/** The idempotency key of a payment step: it changes only after a try that certainly sent nothing (payItem). */
+const stepKey = (itemId: string, attempts: number, step: string) => (attempts === 0 ? `${itemId}:${step}` : `${itemId}:${step}:${attempts}`);
+
+/**
+ * Sui: a payment the agent won't pay now, because the owner pays it or its week hasn't come. If its last try's result
+ * was unclear (it waits for something other than money, the owner or its week), the vault is asked first whether that
+ * try's key was used: if it was, it went through, and the payment is marked sent, not handed over. If the vault can't
+ * say, it keeps waiting and is asked again later: never handed to the owner while it may have been paid.
+ */
+export async function holdSuiItem(
+  db: PrismaClient,
+  account: AgentAccount,
+  item: ItemWords & Pick<PlanItemView, "payout">,
+  route: Extract<SuiRoute, { via: "owner" | "not-yet" }>,
+  now = new Date(),
+): Promise<PlanItemView["payStatus"]> {
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { payStatus: true, payCode: true, attempts: true } });
+  const mayHaveLanded = row?.payStatus === "waiting" && row.payCode !== null && row.payCode !== "funds" && row.payCode !== SUI_NOT_YET && !isSuiOwnerCode(row.payCode);
+  if (row && mayHaveLanded && account.alreadyPaid) {
+    let paid: string | null;
+    try {
+      paid = await account.alreadyPaid(stepKey(item.id, row.attempts, "withdraw"));
+    } catch {
+      await db.planItem.update({ where: { id: item.id }, data: { retryAt: new Date(now.getTime() + 5 * MINUTE) } });
+      return "waiting";
+    }
+    if (paid) return markPaidEarlier(db, item, paid, now);
+  }
+  return route.via === "owner" ? waitForOwner(db, item, route.kind, route.reason) : waitForItsPeriod(db, item, route.reason);
+}
+
+/** An earlier try that looked unclear went through: recorded as sent, and followed like any other (refreshLivePayments). */
+async function markPaidEarlier(db: PrismaClient, item: ItemWords & Pick<PlanItemView, "payout">, correlationId: string, now: Date): Promise<"sent"> {
+  const amountOut = item.payout ? amountOutFor(item.amountUsd, item.payout.token) : null;
+  await db.planItem.update({
+    where: { id: item.id },
+    data: {
+      payStatus: "sent",
+      payReason: null,
+      payCode: null,
+      retryAt: null,
+      neededUsd: null,
+      sentAt: now,
+      ...(amountOut !== null ? { amountSent: amountOut.toString(), amountReceived: amountOut.toString(), networkFee: "0" } : {}),
+      references: JSON.stringify([correlationId]),
+    },
+  });
+  await db.auditEvent.create({
+    data: {
+      kind: "payment_sent",
+      actor: "agent",
+      message: `Sent ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat}): my earlier try had gone through.`,
+      data: JSON.stringify({ itemId: item.id, references: [correlationId] }),
+    },
+  });
+  return "sent";
 }
 
 /** Where a payment stands after one try: paid, waiting for the agent's next try, or failed (the owner decides). */
@@ -146,10 +214,12 @@ export async function payItem(
 ): Promise<PlanItemView["payStatus"]> {
   // People paid in naira to a bank: only the owner pays them, all at once (lib/ramp-orders.ts startNairaPayouts).
   if (isNairaPayout(item.payout)) return item.payStatus;
-  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true } });
+  const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true, payCode: true } });
   const attempts = row?.attempts ?? 0;
   // Keys change only after a try that certainly sent nothing, so an unclear result is always replayed, never repeated.
-  const key = (step: string) => (attempts === 0 ? `${item.id}:${step}` : `${item.id}:${step}:${attempts}`);
+  const key = (step: string) => stepKey(item.id, attempts, step);
+  // Sui: handed to the owner, it stays theirs (lib/sui-route.ts SuiOwnerKind); only the owner's own action releases it.
+  if (account.backend === "sui" && isSuiOwnerCode(row?.payCode)) return "waiting";
 
   // What the current step needs from the Bursr wallet (USD, 6 decimals), kept when it is refused for money so the
   // agent's "add money" figure is the real cost. Null when the step spends another currency (an exchange already ran).
@@ -224,9 +294,9 @@ export async function payItem(
     let sui: { recipient: string; order?: { person: string; period: number } } | null = null;
     if (account.backend === "sui") {
       const route = await routeFor(db, item, "id" in payee ? { id: payee.id, payout: payee.payout, recurring: payee.recurring } : { payout: payee.payout }, rules, now);
-      if (route.via === "owner") return waitForOwner(db, item, route.reason);
-      // Paying people on other chains comes with mainnet (Task 5); until then the owner decides.
-      if (route.via === "cross-chain") return waitForOwner(db, item, SUI_OTHER_CHAINS_LATER);
+      if (route.via === "owner" || route.via === "not-yet") return holdSuiItem(db, account, item, route, now);
+      // effectiveSuiRoute keeps other chains with the owner until Task 5 builds them.
+      if (route.via === "cross-chain") throw new Error("Paying people on other chains isn't built yet.");
       sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
     }
 
@@ -348,12 +418,20 @@ export async function payItem(
 }
 
 /**
- * Sui: the vault says another payment already covered this standing order's week or month (EPeriodPaid; this item's own
- * earlier try would have come back as paid, lib/agent-account/sui.ts). Nothing was sent: the item is set aside as
- * done, like a twin for the same payday (lib/agent/engine.ts), with plain words and nothing for the owner to do.
+ * Sui: the vault refused with EPeriodPaid (code 14). Nothing was sent. Its record only moves up, so this means THIS
+ * week or month OR A LATER ONE was paid (this item's own earlier try would have come back as paid,
+ * lib/agent-account/sui.ts). Only when Bursr has this period's payment for them (sent or delivered) is the item set
+ * aside as done, like a twin for the same payday (lib/agent/engine.ts). Otherwise a later period was paid first and
+ * this one would be skipped silently: it goes to the owner, whose owner_pay_order can still pay it.
  */
 async function alreadyPaidForPeriod(db: PrismaClient, item: PlanItemView): Promise<PlanItemView["payStatus"]> {
   const period = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  const paid = item.payPeriod
+    ? await db.planItem.findFirst({ where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: { in: ["sent", "delivered"] } }, select: { id: true } })
+    : null;
+  if (!paid) {
+    return waitForOwner(db, item, "past", `The agent can't pay this ${period} any more because a later ${period} was already paid. Pay it yourself.`);
+  }
   const reason = `Already paid for that ${period}.`;
   await db.planItem.update({ where: { id: item.id }, data: { placement: "held", reason, payStatus: "planned", payReason: null, payCode: null, retryAt: null, neededUsd: null } });
   await db.auditEvent.create({

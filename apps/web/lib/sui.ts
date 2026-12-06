@@ -160,6 +160,8 @@ export interface SuiVaultState {
   version: number;
   /** The id of the vault's standing-order table (readVaultOrders), when readable. */
   ordersTable: string | null;
+  /** The id of the vault's table of used payment keys (vaultKeyUsed), when readable. */
+  usedKeysTable: string | null;
 }
 
 /** A Bursr vault holding `coinType`: `<original package>::vault::Vault<coinType>`. Look-alikes from other packages, or holding another coin, are refused. */
@@ -233,6 +235,7 @@ export async function readVault(
     payees: addressSet(f.payees, "payees"),
     version: Number(u64(f.version, "version")),
     ordersTable: tableId(f.orders),
+    usedKeysTable: tableId(f.used_keys),
   };
 }
 
@@ -283,6 +286,29 @@ export async function readVaultOrders(
     out[personIds[i]] = { kind: order.kind, max: BigInt(order.max_amount) };
   }
   return out;
+}
+
+/**
+ * Whether a payment already used this key (vault.move `used_keys`, the same
+ * record `key_used` reads): its entry is a dynamic field of the table, so one
+ * read. Throws when the answer isn't clear: an unreadable answer is never
+ * "not used".
+ */
+export async function vaultKeyUsed(usedKeysTable: string, key: Uint8Array, { client = suiClient() }: ClientOption = {}): Promise<boolean> {
+  const unclear = (cause?: unknown) => new Error("Bursr couldn't check your wallet's payment records just now.", { cause });
+  if (!isValidSuiObjectId(usedKeysTable)) throw unclear();
+  const id = deriveDynamicFieldID(usedKeysTable, "vector<u8>", PersonKeyBcs.serialize(Array.from(key)).toBytes());
+  let objects;
+  try {
+    ({ objects } = await client.getObjects({ objectIds: [id], signal: AbortSignal.timeout(READ_TIMEOUT_MS) }));
+  } catch (err) {
+    throw unclear(err);
+  }
+  const o = objects[0];
+  // The vault never removes a used key, so only "not found" means it was never used.
+  if (o instanceof ObjectError && o.reason === "notFound") return false;
+  if (!o || o instanceof Error) throw unclear(o);
+  return true;
 }
 
 const OUT_OF_GAS = /insufficient\s*gas|gas budget|out of gas/i;
