@@ -181,7 +181,7 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
   const handledInvoices = await handledInvoiceIds(db, now);
   const handledKeys = await handledDueKeys(db, now);
   // Today's naira rate, only when someone's pay is fixed in naira. A rate that can't be had leaves their pay waiting.
-  const koboPerUsd = payees.some((p) => paysInNaira(business.rules, p)) ? await (options.nairaRate ?? suiNairaRate)().catch(() => null) : null;
+  const koboPerUsd = payees.some((p) => paysInNaira(business.rules, p)) ? await (options.nairaRate ?? (() => suiNairaRate(db, now)))().catch(() => null) : null;
 
   const draft = buildPlan({
     invoices: [...invoices].reverse(), // oldest first

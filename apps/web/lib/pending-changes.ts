@@ -8,7 +8,7 @@ import { ownerHome } from "./home";
 import { NairaRateError } from "./naira-pay";
 import { buildPolicy, destinationFor, homeDestination } from "./policy";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
-import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateNow } from "./sui-state";
+import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiHeldWords, suiStateChanges, suiStateNow } from "./sui-state";
 
 // Live mode: what the owner changed in Bursr that their wallet hasn't signed
 // into the agent's wallet yet, in plain words. Removals and lower limits are
@@ -40,27 +40,30 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
     return short(d.address);
   };
   // Sui edition: standing orders and the time zone live in the vault too, beside the policy.
-  // Pay fixed in naira that has no signed ceiling yet is priced at today's rate; without one, the change is still shown.
+  // Pay fixed in naira that has no signed ceiling yet is priced at today's rate. Without a proper rate, only those
+  // people wait (on the order they have), with a line saying so; everyone else's changes are confirmed as usual.
   let rateProblem = "Bursr couldn't get today's naira rate. Try again in a moment.";
-  const state = isSuiBackend(record.backend)
+  const now = isSuiBackend(record.backend)
     ? await suiStateNow(db, business.rules, payees).catch((e) => {
         if (e instanceof NairaRateError) rateProblem = e.message;
         return null;
       })
     : null;
-  const sui = !isSuiBackend(record.backend)
+  const personName = (id: string) => all.find((p) => p.id === id)?.name ?? "someone you removed";
+  const changes = !isSuiBackend(record.backend)
     ? null
-    : !state
+    : !now
       ? { lines: [`Regular pay in naira: ${rateProblem}`], onlyTighter: false }
       : suiStateChanges(
-        { policy: want, state },
+        { policy: want, state: now.state },
         { policy: have, state: await signedSuiState(db) },
         await maybeSignedSuiState(db),
         {
-          person: (id) => all.find((p) => p.id === id)?.name ?? "someone you removed",
+          person: personName,
           address: (a) => all.find((p) => p.payout.token.chain === "sui" && normaliseAddress(p.payout.address) === a)?.name ?? short(a),
         },
       );
+  const sui = changes && { ...changes, lines: [...changes.lines, ...(now?.held ?? []).map((h) => suiHeldWords(personName(h.id), h))] };
   if (isDeepStrictEqual(want, have) && !sui?.lines.length) return null;
 
   const lines: string[] = [];

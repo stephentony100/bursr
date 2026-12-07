@@ -98,8 +98,9 @@ export function parseNairaAmount(text: string): bigint | null {
 }
 
 const NAIRA_FIGURE = new RegExp(
-  // ₦50,000 · N50,000 · NGN 50,000 · ₦50k · 50,000 naira · 50k naira · 50,000 NGN
-  String.raw`(?:₦\s?|\bN\s?(?=\d)|\bNGN\s?)${NUMBER}|(?<![\d.,₦])\b${NUMBER}\s?(?:naira|ngn)\b`,
+  // ₦50,000 · N50,000 · NGN 50,000 · ₦50k · 50,000 naira · 50k naira · 50,000 NGN. A figure followed by a spaced
+  // multiplier ("₦50 thousand", "₦50 k", "N50 million") isn't read at all: never as ₦50.
+  String.raw`(?:₦\s?|\bN\s?(?=\d)|\bNGN\s?)${NUMBER}(?!\s+(?:k|m|bn|thousand|million|billion)\b)|(?<![\d.,₦])\b${NUMBER}\s?(?:naira|ngn)\b`,
   "gi",
 );
 
@@ -124,23 +125,54 @@ export function ownerMarkedDollars(text: string, amount: string): boolean {
   return [...said.matchAll(marked)].some((m) => Number(m[1] ?? m[2]) === want);
 }
 
-/** The rates Bursr accepts at all, kobo per $1: ₦500 to ₦5,000 per $1. A rate outside it is a wrong answer, not a market. */
+/** The lowest rate Bursr accepts at all, kobo per $1: ₦500 per $1. A rate below it is a wrong answer, not a market. */
 export const NAIRA_RATE_MIN = 50_000n;
-export const NAIRA_RATE_MAX = 500_000n;
 
-/**
- * Refuses a rate Bursr won't price or sign at: outside ₦500–₦5,000 per $1, or, against the rate the owner last signed
- * for that person, below half or above double. No ceiling is signed at such a rate: everything waits for a sane one.
- */
-export function checkNairaRate(koboPerUsd: bigint, lastSigned?: bigint | null): void {
-  if (koboPerUsd < NAIRA_RATE_MIN || koboPerUsd > NAIRA_RATE_MAX) {
+/** The highest rate Bursr accepts, kobo per $1: NAIRA_RATE_MAX_PER_USD naira (default ₦5,000), raised in .env if the naira really falls that far. */
+export function nairaRateMax(): bigint {
+  return BigInt(readEnv().NAIRA_RATE_MAX_PER_USD) * 100n;
+}
+
+/** Refuses a rate outside the sane band (₦500 to NAIRA_RATE_MAX_PER_USD per $1): nothing is priced or signed at it. */
+export function checkNairaRate(koboPerUsd: bigint): void {
+  if (koboPerUsd < NAIRA_RATE_MIN || koboPerUsd > nairaRateMax()) {
     throw new NairaRateError(`Today's naira rate came back as ${formatNaira(koboPerUsd)} per $1, which can't be right. Bursr waits for a proper rate before paying in naira.`);
   }
-  if (lastSigned && (koboPerUsd * 2n < lastSigned || koboPerUsd > lastSigned * 2n)) {
-    throw new NairaRateError(
-      `Today's naira rate (${formatNaira(koboPerUsd)} per $1) is too far from the ${formatNaira(lastSigned)} per $1 you last approved, so Bursr won't set a new limit at it. Try again later.`,
-    );
+}
+
+/** How long the last good rate is compared against: a real move outlasts it, a glitch doesn't. */
+export const RATE_MEMORY_MS = 7 * 24 * 60 * 60 * 1000;
+const LAST_RATE_KEY = "naira_rate_last";
+
+/** Where the last good rate is kept (a Setting row, per business): the subset of the database it needs. */
+export interface RateStore {
+  setting: {
+    findUnique(a: { where: { key: string } }): Promise<{ value: string } | null>;
+    upsert(a: { where: { key: string }; create: { key: string; value: string }; update: { value: string } }): Promise<unknown>;
+  };
+}
+
+/**
+ * A fetched rate against the last good one Bursr fetched (kept with its date): refused if it is below half or above
+ * double that, while that one is under 7 days old. A rate that passes becomes the last good one. A genuine large move
+ * persists, so once the last good rate is a week old the new level is accepted (inside the absolute band); a one-off
+ * wrong answer doesn't last that long.
+ */
+export async function checkAgainstLastRate(db: RateStore, koboPerUsd: bigint, now = new Date()): Promise<void> {
+  checkNairaRate(koboPerUsd);
+  const row = await db.setting.findUnique({ where: { key: LAST_RATE_KEY } });
+  const last = row ? (JSON.parse(row.value) as { koboPerUsd: string; at: string }) : null;
+  if (last && now.getTime() - Date.parse(last.at) < RATE_MEMORY_MS) {
+    const before = BigInt(last.koboPerUsd);
+    if (koboPerUsd * 2n < before || koboPerUsd > before * 2n) {
+      const on = new Date(last.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+      throw new NairaRateError(
+        `Today's naira rate (${formatNaira(koboPerUsd)} per $1) is too far from ${formatNaira(before)} per $1 on ${on}, so Bursr waits before paying or setting limits at it. If the naira really moved that much, it's accepted once a week has passed.`,
+      );
+    }
   }
+  const value = JSON.stringify({ koboPerUsd: koboPerUsd.toString(), at: now.toISOString() });
+  await db.setting.upsert({ where: { key: LAST_RATE_KEY }, create: { key: LAST_RATE_KEY, value }, update: { value } });
 }
 
 /** The message with its naira figures taken out, so a naira figure is never read as dollars. */
@@ -175,9 +207,10 @@ export function nairaQuote(ngnKobo: bigint, koboPerUsd: bigint, usdcDecimals: nu
 
 /**
  * Today's naira rate for the Sui edition, in kobo per dollar. Linq's (GET /b2b/rate, cached: lib/linq.ts) only with
- * real money: LINQ_MODE=live on Sui mainnet. Anywhere else, the practice rate (lib/ramp.ts).
+ * real money: LINQ_MODE=live on Sui mainnet, checked against the sane band and, given `db`, the last good rate
+ * (checkAgainstLastRate). Anywhere else, the practice rate (lib/ramp.ts).
  */
-export async function suiNairaRate(): Promise<bigint> {
+export async function suiNairaRate(db?: RateStore, now = new Date()): Promise<bigint> {
   const env = readEnv();
   const linq = env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui" && env.SUI_NETWORK === "mainnet" && env.LINQ_MODE === "live";
   if (!linq) return PRACTICE_KOBO_PER_USD;
@@ -188,8 +221,9 @@ export async function suiNairaRate(): Promise<bigint> {
     if (e instanceof NairaRateError) throw e;
     throw new NairaRateError();
   }
-  // A rate outside the sane band is refused here, so nothing is priced or signed at it (callers wait).
-  checkNairaRate(koboPerUsd);
+  // A rate outside the sane band, or far from the last good one this week, is refused here: callers wait.
+  if (db) await checkAgainstLastRate(db, koboPerUsd, now);
+  else checkNairaRate(koboPerUsd);
   return koboPerUsd;
 }
 

@@ -295,7 +295,7 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
         if (!isNairaPayout(p.payout)) return { error: `${p.name} is paid in ${p.payout.token.symbol}, not naira. Ask the owner for the amount in dollars.` };
         let koboPerUsd: bigint;
         try {
-          koboPerUsd = await suiNairaRate();
+          koboPerUsd = await suiNairaRate(db);
         } catch {
           return { error: "Bursr couldn't get today's naira rate. Tell the owner to try again in a moment." };
         }

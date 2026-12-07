@@ -100,6 +100,8 @@ const EnvSchema = z.object({
 
   // Naira in and out (lib/ramp.ts). "practice": no real money, Stellar testnet only. "live": Linq's business API.
   LINQ_MODE: z.enum(["practice", "live"]).default("practice"),
+  // Sui edition, pay fixed in naira: the highest naira-per-dollar rate Bursr accepts (lib/naira-pay.ts). Raise it only if the naira really falls past it.
+  NAIRA_RATE_MAX_PER_USD: z.coerce.number().int().min(500).max(1_000_000).default(5000),
   LINQ_BASE_URL: optional,
   LINQ_API_KEY: optional,
   LINQ_WEBHOOK_SECRET: optional,

@@ -56,7 +56,7 @@ export async function desiredPolicy(db: PrismaClient): Promise<Policy | null> {
 }
 
 /** Live mode: true when rules or payees changed since the owner last signed (Sui: standing orders and the time zone too). */
-export async function policyNeedsSigning(db: PrismaClient, rate: () => Promise<bigint> = suiNairaRate): Promise<boolean> {
+export async function policyNeedsSigning(db: PrismaClient, rate: () => Promise<bigint> = () => suiNairaRate(db)): Promise<boolean> {
   const [want, have] = await Promise.all([desiredPolicy(db), getAccountRecord(db)]);
   if (!want || !have) return false;
   if (!isDeepStrictEqual(want, have.policy)) return true;
@@ -65,9 +65,10 @@ export async function policyNeedsSigning(db: PrismaClient, rate: () => Promise<b
   const names = { person: (id: string) => id, address: (a: string) => a };
   // Naira pay with no signed ceiling needs today's rate; without one there is certainly something to confirm, and the
   // screens that ask (onboarding, welcome, spending rules) must never break over it.
-  const state = await suiStateNow(db, business.rules, await listPayees(db), new Date(), rate).catch(() => null);
-  if (!state) return true;
-  return suiStateChanges({ policy: want, state }, { policy: have.policy, state: await signedSuiState(db) }, await maybeSignedSuiState(db), names).lines.length > 0;
+  const now = await suiStateNow(db, business.rules, await listPayees(db), new Date(), rate).catch(() => null);
+  if (!now) return true;
+  // People whose naira pay waits for a proper rate aren't something to confirm yet (they keep their signed order).
+  return suiStateChanges({ policy: want, state: now.state }, { policy: have.policy, state: await signedSuiState(db) }, await maybeSignedSuiState(db), names).lines.length > 0;
 }
 
 /**
@@ -155,7 +156,7 @@ function cleanPayout(rules: Rules, payout: Payout): Payout {
  * today's rate (an estimate for totals: each payday is priced at that day's rate). `before`: their pay as it was; if
  * the naira didn't change, its dollar figure stays as it was.
  */
-async function withNairaPay(rules: Rules, payout: Payout, recurring: Payee["recurring"], before?: Payee["recurring"]): Promise<Payee["recurring"]> {
+async function withNairaPay(db: PrismaClient, rules: Rules, payout: Payout, recurring: Payee["recurring"], before?: Payee["recurring"]): Promise<Payee["recurring"]> {
   // An older record of someone paid in naira with dollar pay: an edit that leaves the pay as it is (name, prices) keeps
   // it working. Only setting or changing the pay asks for it in naira.
   const samePay = before !== undefined && before !== null && recurring !== null && !before.amountNgn && !recurring.amountNgn &&
@@ -165,7 +166,7 @@ async function withNairaPay(rules: Rules, payout: Payout, recurring: Payee["recu
   if (problem) throw new Error(problem);
   if (!recurring?.amountNgn) return recurring;
   if (before?.amountNgn === recurring.amountNgn) return { ...recurring, amountUsd: before.amountUsd };
-  return { ...recurring, amountUsd: nairaToUsdMicros(BigInt(recurring.amountNgn), await suiNairaRate()).toString() };
+  return { ...recurring, amountUsd: nairaToUsdMicros(BigInt(recurring.amountNgn), await suiNairaRate(db)).toString() };
 }
 
 /** The agent's wallet holds at most 256 payout addresses ("The list holds up to 256 entries": Agent API policies-and-limits). */
@@ -186,7 +187,7 @@ export async function addPayee(db: PrismaClient, owner: OwnerSession, input: Pay
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   const business = await assertOwner(db, owner);
   const payout = cleanPayout(business.rules, input.payout);
-  const recurring = await withNairaPay(business.rules, payout, input.recurring);
+  const recurring = await withNairaPay(db, business.rules, payout, input.recurring);
   const count = await addressesWith(db, business.rules, [payout]);
   if (count > MAX_ADDRESSES) throw new Error(tooManyText(count));
   const row = await db.payee.create({
@@ -211,7 +212,7 @@ export async function addPayees(db: PrismaClient, owner: OwnerSession, inputs: P
   const clean: PayeeInput[] = [];
   for (const input of inputs) {
     const payout = cleanPayout(business.rules, input.payout);
-    clean.push({ ...input, name: input.name.trim(), payout, recurring: await withNairaPay(business.rules, payout, input.recurring) });
+    clean.push({ ...input, name: input.name.trim(), payout, recurring: await withNairaPay(db, business.rules, payout, input.recurring) });
   }
   const count = await addressesWith(db, business.rules, clean.map((c) => c.payout));
   if (count > MAX_ADDRESSES) throw new Error(tooManyText(count));
@@ -251,11 +252,11 @@ export async function updatePayeeDetails(
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   const business = await assertOwner(db, owner);
   const existing = await getPayee(db, id);
-  if (existing) input = { ...input, recurring: await withNairaPay(business.rules, existing.payout, input.recurring, existing.recurring) };
+  if (existing) input = { ...input, recurring: await withNairaPay(db, business.rules, existing.payout, input.recurring, existing.recurring) };
   // Pay fixed in naira (Sui): waiting pay is priced again only when the naira changed, at today's rate.
   const naira = existing && input.recurring && paysInNaira(business.rules, { payout: existing.payout, recurring: input.recurring }) ? BigInt(input.recurring.amountNgn!) : null;
   const nairaChanged = naira !== null && existing?.recurring?.amountNgn !== input.recurring?.amountNgn;
-  const nairaRate = nairaChanged ? await suiNairaRate() : null;
+  const nairaRate = nairaChanged ? await suiNairaRate(db) : null;
   await db.payee.update({
     where: { id },
     data: {

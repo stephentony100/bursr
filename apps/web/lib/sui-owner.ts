@@ -44,8 +44,10 @@ import {
   signedSuiState,
   SUI_PENDING_BACKEND,
   suiPayees,
+  suiHeldWords,
   suiOrderWords,
   suiStateNow,
+  type SuiHeld,
   updateSignedSuiState,
   type SuiChainState,
 } from "./sui-state";
@@ -210,7 +212,7 @@ async function assertSuiOwner(db: PrismaClient, owner: OwnerSession) {
 // --- what the vault should hold --------------------------------------------------
 
 /** The vault state the owner's rules and people call for now. Every Sui address on it must be a real Sui address. */
-export async function desiredSuiState(db: PrismaClient): Promise<{ policy: Policy; state: SuiChainState } | null> {
+export async function desiredSuiState(db: PrismaClient): Promise<{ policy: Policy; state: SuiChainState; held: SuiHeld[] } | null> {
   const business = await getBusiness(db);
   const policy = await desiredPolicy(db);
   if (!business || !policy) return null;
@@ -220,7 +222,8 @@ export async function desiredSuiState(db: PrismaClient): Promise<{ policy: Polic
     const who = payees.find((p) => p.payout.token.chain === "sui" && p.payout.address === d.address)?.name;
     throw new Error(`${who ? `${who}'s` : "A"} Sui address isn't valid. Fix it on the People page, then try again.`);
   }
-  return { policy, state: await suiStateNow(db, business.rules, payees) };
+  // Someone whose naira pay waits for a proper rate keeps their signed order (held): it never blocks other changes.
+  return { policy, ...(await suiStateNow(db, business.rules, payees)) };
 }
 
 // --- building ------------------------------------------------------------------------
@@ -330,10 +333,17 @@ async function saveRulesState(db: PrismaClient, entry: Pending) {
     if (JSON.stringify(written) === JSON.stringify(want)) return;
   }
   // The record moved on: ask the vault which of the newer entries it really holds.
-  const record = await getAccountRecord(db);
-  const chain = record ? await readVault(record.agentId) : null;
+  // If the vault can't be read, nothing newer is kept: the change's own state is written (Bursr's record is then at
+  // most tighter than the vault, never looser), and the confirmed change is never reported as failed.
   const ids = Object.keys(want.orders).filter((id) => !set.has(id));
-  const live = chain?.ordersTable ? await readVaultOrders(chain.ordersTable, ids) : {};
+  let live: Awaited<ReturnType<typeof readVaultOrders>> = {};
+  try {
+    const record = await getAccountRecord(db);
+    const chain = record ? await readVault(record.agentId) : null;
+    live = chain?.ordersTable ? await readVaultOrders(chain.ordersTable, ids) : {};
+  } catch {
+    live = {};
+  }
   await updateSignedSuiState(db, (now) => {
     const orders: SuiChainState["orders"] = {};
     for (const [id, o] of Object.entries(want.orders)) {
@@ -499,9 +509,9 @@ async function rateCalls(db: PrismaClient, tx: Transaction, vault: TransactionAr
   if (!live || live.max === 0n || live.kind !== kind) throw new Error(CONFIRM_CHANGES);
 
   const usdc = suiUsdcToken();
-  const koboPerUsd = await suiNairaRate();
-  // Never a new ceiling at a rate far from the one the owner last signed for them: it waits for a sane rate.
-  checkNairaRate(koboPerUsd, old.koboPerUsd ? BigInt(old.koboPerUsd) : null);
+  // A rate outside the sane band, or far from the last good one this week, signs nothing (lib/naira-pay.ts).
+  const koboPerUsd = await suiNairaRate(db);
+  checkNairaRate(koboPerUsd);
   const max = nairaCeilingUnits(ngn, koboPerUsd, usdc.decimals);
   const priceUsd = nairaToUsdMicros(ngn, koboPerUsd);
   vaultCall(tx, "set_order", [vault, person(tx, payee.id), tx.pure.u8(kind), tx.pure.u64(max)]);
@@ -659,6 +669,10 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       const signedBefore = await signedSuiState(db);
       const want = (await desiredSuiState(db))!;
       const { lines, adds } = await rulesUpdateCalls(db, tx, vault, want, await readVault(vaultId), address);
+      if (lines.length === 0 && want.held.length) {
+        const names = await db.payee.findMany({ where: { id: { in: want.held.map((h) => h.id) } }, select: { id: true, name: true } });
+        throw new Error(want.held.map((h) => suiHeldWords(names.find((n) => n.id === h.id)?.name ?? "Someone", h)).join(" "));
+      }
       if (lines.length === 0) throw new Error("Nothing to confirm.");
       summary = `${lines.join(". ")}. ${FEE_WORDS}`;
       Object.assign(entry, { policy: want.policy, state: want.state, adds, signedBefore: JSON.stringify(signedBefore) });

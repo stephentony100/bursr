@@ -119,10 +119,16 @@ vi.mock("./sui", async (importOriginal) => {
 });
 
 // Today's naira rate (kobo per $1), set per test: the practice rate unless a test moves it.
-const rate = vi.hoisted(() => ({ koboPerUsd: 160_000n }));
+const rate = vi.hoisted(() => ({ koboPerUsd: 160_000n, fail: false }));
 vi.mock("./naira-pay", async (importOriginal) => {
   const real = await importOriginal<typeof import("./naira-pay")>();
-  return { ...real, suiNairaRate: async () => rate.koboPerUsd };
+  return {
+    ...real,
+    suiNairaRate: async () => {
+      if (rate.fail) throw new real.NairaRateError();
+      return rate.koboPerUsd;
+    },
+  };
 });
 
 vi.mock("./tokens", async (importOriginal) => {
@@ -218,6 +224,7 @@ beforeEach(async () => {
   );
   h.currentEpoch.mockResolvedValue(10n);
   rate.koboPerUsd = 160_000n;
+  rate.fail = false;
   await t.db.suiPasskey.deleteMany();
   await t.reset();
   await seed();
@@ -1399,16 +1406,44 @@ describe("rate_update: naira pay whose rate moved past the signed ceiling", () =
     expect(h.executeSigned).not.toHaveBeenCalled();
   });
 
-  it("a rate far from the one the owner signed, or not a sane rate at all, signs nothing", async () => {
+  it("a rate that isn't sane signs nothing for 'Pay it'", async () => {
     const item = await parkedForRate();
-    rate.koboPerUsd = 400_000n; // ₦4,000 per $1: more than double the ₦1,600 signed
-    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/too far from/);
     rate.koboPerUsd = 16_000n; // ₦160 per $1: a decimal slip
     await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/can't be right/);
-    // A new naira amount at a crazy rate isn't signed either: the change says why and waits.
+  });
+
+  it("one person's naira pay waiting for a proper rate never blocks other changes: removing someone else is still confirmed", async () => {
+    // Chi's naira changed while the rate is wrong; Ben is removed.
     await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "30000000", every: "month" }) } });
-    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(/can't be right/);
-    expect((await pendingChanges(t.db))!.lines).toEqual([expect.stringMatching(/^Regular pay in naira: .*can't be right/)]);
+    await t.db.payee.update({ where: { id: ids.ben }, data: { removedAt: new Date() } });
+    rate.koboPerUsd = 16_000n;
+    const lines = (await pendingChanges(t.db))!.lines;
+    expect(lines).toContain("Remove Ben");
+    expect(lines).toContainEqual(expect.stringMatching(/^Chi's pay in naira waits for a proper naira rate, so it isn't in this change\. .*can't be right/));
+    const p = await prepareSuiOwnerTx(t.db, owner, "rules_update");
+    expect(decode(p).calls.map((c) => c.fn)).toEqual(["remove_payee"]); // Chi's order untouched
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    land(p);
+    expect(h.chain.payees).not.toContain(normalizeSuiAddress(BEN_SUI));
+    expect(await signedChi()).toEqual({ kind: 1, max: "157500000", ngn: "24000000", koboPerUsd: "160000" });
+    expect(h.chain.orders[ids.chi]).toEqual({ kind: 1, max: 157_500_000n });
+    // Only Chi is left, and there's nothing for the passkey to sign until the rate is proper: it says why.
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(/Chi's pay in naira waits for a proper naira rate/);
+    // The rate can't be had at all: the same, never an error for everyone.
+    rate.fail = true;
+    expect((await pendingChanges(t.db))!.lines).toEqual([expect.stringMatching(/^Chi's pay in naira waits/)]);
+    expect(await policyNeedsSigning(t.db)).toBe(false);
+  });
+
+  it("a genuine large move is confirmable: the rate last signed for someone doesn't hold their new pay back", async () => {
+    // The naira fell to ₦4,000 per $1, more than double the ₦1,600 Chi's order was signed at.
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "30000000", every: "month" }) } });
+    rate.koboPerUsd = 400_000n;
+    await confirm("rules_update");
+    // ₦300,000 at ₦4,000 = $75, ceiling $78.75.
+    expect(await signedChi()).toEqual({ kind: 1, max: "78750000", ngn: "30000000", koboPerUsd: "400000" });
+    expect(h.chain.orders[ids.chi]).toEqual({ kind: 1, max: 78_750_000n });
   });
 
   it("the record of what was signed is written only over what it replaced: a change landing meanwhile isn't lost", async () => {
@@ -1444,6 +1479,22 @@ describe("rate_update: naira pay whose rate moved past the signed ceiling", () =
     const signed = JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!.value);
     expect(signed.orders[ids.ada]).toEqual({ kind: 0, max: "250000000" });
     expect(await policyNeedsSigning(t.db)).toBe(false);
+  });
+
+  it("if the vault can't be read while merging, the change's own state is written and nothing throws", async () => {
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+    const rules = await prepareSuiOwnerTx(t.db, owner, "rules_update");
+    const { p } = await preparedRate();
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    land(p);
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(rules)));
+    h.readVault.mockRejectedValueOnce(new Error("network down"));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: rules.correlationId, signature: await sign(rules) })).resolves.toMatchObject({ state: "done" });
+    // Not known which ceiling the vault holds: the change's own (its want), never an error.
+    expect(await signedChi()).toEqual({ kind: 1, max: "157500000", ngn: "24000000", koboPerUsd: "160000" });
+    const signed = JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!.value);
+    expect(signed.orders[ids.ada]).toEqual({ kind: 0, max: "250000000" });
   });
 
   it("refuses someone who isn't the business's owner", async () => {

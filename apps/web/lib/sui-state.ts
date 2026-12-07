@@ -3,7 +3,7 @@ import { normalizeSuiAddress } from "@mysten/sui/utils";
 import type { Payee, Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
-import { checkNairaRate, formatNaira, nairaCeilingUnits, rateWords, suiNairaRate } from "./naira-pay";
+import { checkNairaRate, formatNaira, nairaCeilingUnits, NairaRateError, rateWords, suiNairaRate } from "./naira-pay";
 import { isNairaPayout } from "./naira-payee";
 import { suiUsdcToken } from "./sui-network";
 import { suiOrderMax, suiOwnerCode } from "./sui-route";
@@ -70,8 +70,12 @@ export function suiPayees(policy: Policy): string[] {
  * never asks the owner to sign again by itself; a new naira amount is priced at
  * `koboPerUsd`, today's rate. Older records of people paid in naira with dollar
  * pay keep their dollar pay as the max.
+ * With `held`, someone whose new naira order can't be priced (no rate, or a rate
+ * outside the sane band) keeps the order the owner signed for them (none if
+ * none) and is listed in `held` with why: it never stops anyone else's changes.
+ * Without `held`, that throws.
  */
-export function suiOrdersFor(payees: Payee[], opts: { signed?: SuiChainState | null; koboPerUsd?: bigint | null } = {}): SuiChainState["orders"] {
+export function suiOrdersFor(payees: Payee[], opts: SuiOrderOpts = {}): SuiChainState["orders"] {
   const usdc = suiUsdcToken();
   const orders: SuiChainState["orders"] = {};
   for (const p of payees) {
@@ -84,10 +88,22 @@ export function suiOrdersFor(payees: Payee[], opts: { signed?: SuiChainState | n
         orders[p.id] = { kind, max: old.max, ngn: old.ngn, koboPerUsd: old.koboPerUsd };
         continue;
       }
-      if (!opts.koboPerUsd) throw new Error(NEEDS_RATE);
-      // Never a ceiling at a rate far from the one the owner last signed for them (lib/naira-pay.ts checkNairaRate).
-      checkNairaRate(opts.koboPerUsd, old?.koboPerUsd ? BigInt(old.koboPerUsd) : null);
-      orders[p.id] = { kind, max: nairaCeilingUnits(ngn, opts.koboPerUsd, usdc.decimals).toString(), ngn: ngn.toString(), koboPerUsd: opts.koboPerUsd.toString() };
+      let problem: string | null = opts.koboPerUsd ? null : (opts.rateProblem ?? NEEDS_RATE);
+      if (opts.koboPerUsd) {
+        try {
+          checkNairaRate(opts.koboPerUsd);
+        } catch (e) {
+          problem = e instanceof Error ? e.message : String(e);
+        }
+      }
+      if (problem !== null) {
+        if (!opts.held) throw new Error(problem);
+        // Only this person waits for a proper rate, on the order they already have: everyone else's changes go ahead.
+        opts.held.push({ id: p.id, reason: problem });
+        if (old) orders[p.id] = { ...old };
+        continue;
+      }
+      orders[p.id] = { kind, max: nairaCeilingUnits(ngn, opts.koboPerUsd!, usdc.decimals).toString(), ngn: ngn.toString(), koboPerUsd: opts.koboPerUsd!.toString() };
       continue;
     }
     const max = suiOrderMax(p.payout, BigInt(p.recurring.amountUsd), usdc.decimals);
@@ -98,6 +114,21 @@ export function suiOrdersFor(payees: Payee[], opts: { signed?: SuiChainState | n
 }
 
 const NEEDS_RATE = "Pay set in naira needs today's naira rate.";
+
+export interface SuiOrderOpts {
+  signed?: SuiChainState | null;
+  koboPerUsd?: bigint | null;
+  /** Why there's no rate (shown for people held), when the rate couldn't be had. */
+  rateProblem?: string;
+  /** Collects the people whose naira order waits for a proper rate (see suiOrdersFor). */
+  held?: SuiHeld[];
+}
+
+/** Someone whose naira pay waits for a proper rate: their signed order stays as it is. */
+export interface SuiHeld {
+  id: string;
+  reason: string;
+}
 
 /** Their pay fixed in naira, in kobo, or null (someone paid in dollars, or an older dollar record). */
 function nairaPayOf(p: Pick<Payee, "payout" | "recurring">): bigint | null {
@@ -115,18 +146,39 @@ export function needsNairaRate(payees: Payee[], signed: SuiChainState | null): b
   });
 }
 
-export function suiStateFor(rules: Rules, payees: Payee[], now = new Date(), opts: { signed?: SuiChainState | null; koboPerUsd?: bigint | null } = {}): SuiChainState {
+export function suiStateFor(rules: Rules, payees: Payee[], now = new Date(), opts: SuiOrderOpts = {}): SuiChainState {
   return { tzShifted: suiTzShifted(rules.timeZone, now), orders: suiOrdersFor(payees, opts) };
 }
 
 /**
  * The vault state the owner's rules and people call for now, from what was last signed: today's naira rate is asked
- * (`rate`, lib/naira-pay.ts suiNairaRate) only when someone's naira pay has no signed ceiling that fits it.
+ * (`rate`, lib/naira-pay.ts suiNairaRate) only when someone's naira pay has no signed ceiling that fits it. If it
+ * can't be had, or isn't a sane rate, only those people wait (`held`, on the order they have); never anyone else.
  */
-export async function suiStateNow(db: PrismaClient, rules: Rules, payees: Payee[], now = new Date(), rate: () => Promise<bigint> = suiNairaRate): Promise<SuiChainState> {
+export async function suiStateNow(
+  db: PrismaClient,
+  rules: Rules,
+  payees: Payee[],
+  now = new Date(),
+  rate: () => Promise<bigint> = () => suiNairaRate(db, now),
+): Promise<{ state: SuiChainState; held: SuiHeld[] }> {
   const signed = await signedSuiState(db);
-  const koboPerUsd = needsNairaRate(payees, signed) ? await rate() : null;
-  return suiStateFor(rules, payees, now, { signed, koboPerUsd });
+  let koboPerUsd: bigint | null = null;
+  let rateProblem: string | undefined;
+  if (needsNairaRate(payees, signed)) {
+    try {
+      koboPerUsd = await rate();
+    } catch (e) {
+      rateProblem = e instanceof NairaRateError ? e.message : "Bursr couldn't get today's naira rate. Try again in a moment.";
+    }
+  }
+  const held: SuiHeld[] = [];
+  return { state: suiStateFor(rules, payees, now, { signed, koboPerUsd, rateProblem, held }), held };
+}
+
+/** The line for someone whose naira pay waits for a proper rate: not part of what is confirmed now. */
+export function suiHeldWords(name: string, h: SuiHeld): string {
+  return `${name}'s pay in naira waits for a proper naira rate, so it isn't in this change. ${h.reason}`;
 }
 
 async function readSetting<T>(db: PrismaClient, key: string): Promise<T | null> {

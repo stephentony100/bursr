@@ -272,6 +272,16 @@ describe("Sui edition: asking in naira for people paid in naira", () => {
     expect(both.cards[0].title).toBe("Pay Kemi Ade $20.00");
   });
 
+  it("'₦50 thousand', '₦50 k' or 'N50 million' is never read as ₦50, nor as $50", async () => {
+    for (const words of ["Pay Kemi ₦50 thousand", "Pay Kemi ₦50 k", "Pay Kemi N50 million"]) {
+      for (const args of [{ amount_ngn: "50" }, { amount_usd: "50" }]) {
+        const r = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", ...args }, words, NOW);
+        expect(r.out).toMatchObject({ error: expect.any(String) });
+        expect(r.cards).toEqual([]);
+      }
+    }
+  });
+
   it("dollars still work for people paid in naira", async () => {
     const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "20" }, "Pay Kemi $20", NOW);
     expect(cards[0].title).toBe("Pay Kemi Ade $20.00");

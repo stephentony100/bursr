@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Rules } from "./domain";
 import { NAIRA_BANK } from "./naira-payee";
 import {
+  checkAgainstLastRate,
   checkNairaRate,
   formatNaira,
   koboPerUsdFrom,
@@ -225,10 +226,56 @@ describe("the naira rate must be sane before anything is priced or signed at it"
     expect(() => checkNairaRate(RATE(5_001))).toThrow(/can't be right/);
   });
 
-  it("within half to double the rate the owner last signed for that person", () => {
-    expect(() => checkNairaRate(RATE(1_500), RATE(1_600))).not.toThrow();
-    expect(() => checkNairaRate(RATE(3_200), RATE(1_600))).not.toThrow();
-    expect(() => checkNairaRate(RATE(3_201), RATE(1_600))).toThrow(/too far/);
-    expect(() => checkNairaRate(RATE(799), RATE(1_600))).toThrow(/too far/);
+  it("the top of the band is set in .env (NAIRA_RATE_MAX_PER_USD), for a naira that really falls past ₦5,000", () => {
+    vi.stubEnv("NAIRA_RATE_MAX_PER_USD", "8000");
+    expect(() => checkNairaRate(RATE(7_500))).not.toThrow();
+    expect(() => checkNairaRate(RATE(8_001))).toThrow(/can't be right/);
+    vi.unstubAllEnvs();
+  });
+});
+
+describe("a fetched rate against the last good one (kept with its date)", () => {
+  const store = () => {
+    const rows = new Map<string, string>();
+    return {
+      rows,
+      setting: {
+        findUnique: async ({ where }: { where: { key: string } }) => (rows.has(where.key) ? { value: rows.get(where.key)! } : null),
+        upsert: async ({ where, create }: { where: { key: string }; create: { key: string; value: string } }) => void rows.set(where.key, create.value),
+      },
+    };
+  };
+  const DAY = 24 * 60 * 60 * 1000;
+  const T0 = new Date("2026-12-01T10:00:00Z");
+
+  it("within half to double the last good rate this week; a good one becomes the new last", async () => {
+    const db = store();
+    await checkAgainstLastRate(db, RATE(1_600), T0);
+    await checkAgainstLastRate(db, RATE(3_200), new Date(T0.getTime() + DAY));
+    await expect(checkAgainstLastRate(db, RATE(1_600), new Date(T0.getTime() + 2 * DAY))).resolves.toBeUndefined();
+    await expect(checkAgainstLastRate(db, RATE(799), new Date(T0.getTime() + 3 * DAY))).rejects.toThrow(/too far from ₦1,600 per \$1 on 3 Dec/);
+    // A refused rate is never kept as the last good one.
+    expect(JSON.parse(db.rows.get("naira_rate_last")!).koboPerUsd).toBe("160000");
+  });
+
+  it("a genuine large move is accepted once the last good rate is a week old", async () => {
+    const db = store();
+    await checkAgainstLastRate(db, RATE(1_600), T0);
+    await expect(checkAgainstLastRate(db, RATE(4_000), new Date(T0.getTime() + 6 * DAY))).rejects.toThrow(/too far/);
+    await expect(checkAgainstLastRate(db, RATE(4_000), new Date(T0.getTime() + 7 * DAY))).resolves.toBeUndefined();
+    expect(JSON.parse(db.rows.get("naira_rate_last")!).koboPerUsd).toBe("400000");
+  });
+
+  it("the absolute band always applies", async () => {
+    await expect(checkAgainstLastRate(store(), RATE(16), T0)).rejects.toThrow(/can't be right/);
+  });
+});
+
+describe("naira figures followed by a spaced multiplier are refused, never read as the bare figure", () => {
+  it("₦50 thousand, ₦50 k, N50 million, NGN 2 bn", () => {
+    for (const text of ["Pay Ada ₦50 thousand", "Pay Ada ₦50 k", "Pay Ada N50 million", "pay ada NGN 2 bn", "Pay Ada ₦500 thousand"]) expect(nairaAmountsIn(text)).toEqual([]);
+    // Words after a figure that aren't multipliers are fine.
+    expect(nairaAmountsIn("Pay Ada ₦50 more")).toEqual([NGN(50)]);
+    expect(nairaAmountsIn("Pay Ada ₦50,000 today")).toEqual([NGN(50_000)]);
   });
 });
