@@ -123,10 +123,11 @@ export async function needsYou(db: PrismaClient, now = new Date()): Promise<Need
     [...rows, ...forWallet]
       .filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)))
       // Only people paid in naira wait as "transient": the agent never pays them itself.
-      .filter((r) => r.payStatus !== "waiting" || r.payCode !== "transient" || isNaira(r))
+      .filter((r) => r.payStatus !== "waiting" || r.payCode !== "transient" || (isNaira(r) && !sui))
       .map((r) => {
       // Sui: a payment parked with the owner (a naira rate that moved too far, say) shows its own card first.
-      if (isNaira(r) && r.payStatus !== "failed" && !(sui && r.payStatus === "waiting" && isSuiOwnerCode(r.payCode))) {
+      // (Sui: the agent pays their regular pay itself, so these show like anyone else's.)
+      if (!sui && isNaira(r) && r.payStatus !== "failed") {
         return { itemId: r.id, payeeId: r.payeeId, kind: "naira" as const, payeeName: r.payeeName, forWhat: r.forWhat, amountUsd: BigInt(r.amountUsd), reason: nairaWords };
       }
       const waitsForWallet = r.payStatus === "planned" && unconfirmed.has(r.payeeId);
@@ -159,6 +160,9 @@ export interface SuiParkedChoices {
 export function suiParkedChoices(r: { kind: string; payPeriod: string | null; payout: Payout | null; payCode: string | null }): SuiParkedChoices {
   const token = r.payout?.token;
   if (r.payCode === suiOwnerCode("rate")) return { payKind: "rate_update", canRelease: false };
+  // Someone paid in naira: the owner pays through the naira provider. The agent may take back only their regular pay
+  // (never a one-off, an invoice or a week that has passed).
+  if (isNairaPayout(r.payout)) return { payKind: "pay_naira_owner", canRelease: r.payCode !== suiOwnerCode("naira") && r.payCode !== suiOwnerCode("past") };
   const usdcOnSui = token?.chain === "sui" && token.assetId === suiUsdcToken().assetId;
   const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet") || r.payCode === suiOwnerCode("memo");
   return { payKind: usdcOnSui ? ownerPayKindFor(r) : null, canRelease: !stuck };

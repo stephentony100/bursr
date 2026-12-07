@@ -24,7 +24,7 @@ export function SuiOwnerPay({
    * null: the wallet can't pay this one (e.g. someone paid on another chain). "rate_update": naira pay whose rate moved
    * past the ceiling the owner signed; "Pay it" signs a new ceiling at today's rate and the agent pays.
    */
-  payKind: "pay_order_owner" | "pay_owner" | "rate_update" | null;
+  payKind: "pay_order_owner" | "pay_owner" | "pay_naira_owner" | "rate_update" | null;
   canRelease: boolean;
   compact?: boolean;
 }) {

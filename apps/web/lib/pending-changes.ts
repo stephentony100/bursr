@@ -9,6 +9,7 @@ import { NairaRateError } from "./naira-pay";
 import { buildPolicy, destinationFor, homeDestination } from "./policy";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiHeldWords, suiStateChanges, suiStateNow } from "./sui-state";
+import { BURSR_FEE_ADDRESS, suiEarningsAddress, withSuiFeeDestination } from "./sui-naira";
 
 // Live mode: what the owner changed in Bursr that their wallet hasn't signed
 // into the agent's wallet yet, in plain words. Removals and lower limits are
@@ -30,13 +31,16 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
   if (!business || !record || !isLiveBackend(record.backend)) return null;
   const payees = await listPayees(db);
   const home = await ownerHome(business.rules, business.ownerAccountId);
-  const want = buildPolicy(business.rules, payees, home);
+  // The same list the owner signs (lib/owner-actions.ts desiredPolicy): Sui adds Bursr's fee address once someone is paid in naira.
+  const want = withSuiFeeDestination(buildPolicy(business.rules, payees, home), business.rules, payees);
+  const feeAddress = suiEarningsAddress();
   const have = record.policy;
   const removed = await db.payee.findMany({ where: { removedAt: { not: null } } });
   const all = [...payees, ...removed.map((r) => ({ id: r.id, name: r.name, payout: PayoutSchema.parse(JSON.parse(r.payout)) }))];
   const nameFor = (d: Dest) => {
     const named = all.find((p) => p.payout.token.chain === d.chain && normaliseAddress(p.payout.address) === normaliseAddress(d.address))?.name;
     if (named) return named;
+    if (feeAddress && d.chain === "sui" && normaliseAddress(d.address) === normaliseAddress(feeAddress)) return BURSR_FEE_ADDRESS;
     return short(d.address);
   };
   // Sui edition: standing orders and the time zone live in the vault too, beside the policy.
@@ -60,7 +64,7 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
         await maybeSignedSuiState(db),
         {
           person: personName,
-          address: (a) => all.find((p) => p.payout.token.chain === "sui" && normaliseAddress(p.payout.address) === a)?.name ?? short(a),
+          address: (a) => all.find((p) => p.payout.token.chain === "sui" && normaliseAddress(p.payout.address) === a)?.name ?? (a === feeAddress ? BURSR_FEE_ADDRESS : short(a)),
         },
       );
   const sui = changes && { ...changes, lines: [...changes.lines, ...(now?.held ?? []).map((h) => suiHeldWords(personName(h.id), h))] };
@@ -74,7 +78,8 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
   for (const [k, d] of wantDest) {
     if (!haveDest.has(k)) {
       const isHome = home !== null && keyOf(homeDestination(home)) === k && !payees.some((p) => keyOf(destinationFor(p) as Dest) === k);
-      lines.push(isHome ? "Let you move money back to your own wallet" : `Add ${nameFor(d)} (paid on ${chainName(d.chain)})`);
+      const name = nameFor(d);
+      lines.push(isHome ? "Let you move money back to your own wallet" : name === BURSR_FEE_ADDRESS ? `Add ${name}, for its naira fees` : `Add ${name} (paid on ${chainName(d.chain)})`);
       onlyTighter = false;
     }
   }

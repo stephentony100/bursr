@@ -20,6 +20,7 @@ import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, sui
 import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
+import { withSuiFeeDestination } from "./sui-naira";
 
 // Everything that changes the owner's rules or payees. Each function needs an
 // OwnerSession (lib/owner.ts), and the session must belong to the business's
@@ -52,7 +53,9 @@ async function audit(db: PrismaClient, owner: OwnerSession, kind: string, messag
 export async function desiredPolicy(db: PrismaClient): Promise<Policy | null> {
   const business = await getBusiness(db);
   if (!business) return null;
-  return buildPolicy(business.rules, await listPayees(db), await ownerHome(business.rules, business.ownerAccountId));
+  const payees = await listPayees(db);
+  // Sui, once someone is paid in naira: Bursr's earnings address goes on the wallet's approved list (lib/sui-naira.ts).
+  return withSuiFeeDestination(buildPolicy(business.rules, payees, await ownerHome(business.rules, business.ownerAccountId)), business.rules, payees);
 }
 
 /** Live mode: true when rules or payees changed since the owner last signed (Sui: standing orders and the time zone too). */

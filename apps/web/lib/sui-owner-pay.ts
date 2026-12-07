@@ -1,4 +1,6 @@
 import { PayoutSchema } from "./domain";
+import { isNairaPayout } from "./naira-payee";
+import { LINQ_REF, savedLinqOrder } from "./sui-naira";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { getBusiness } from "./store";
@@ -22,11 +24,24 @@ import { SUI_VAULT_ERRORS, suiPaymentKey } from "./sui-vault";
 // approvals can't both claim a payment, and the agent (which only takes
 // "planned" and "waiting" items) never pays one the owner is paying.
 
-export type SuiOwnerPayKind = "pay_order_owner" | "pay_owner";
+export type SuiOwnerPayKind = "pay_order_owner" | "pay_owner" | "pay_naira_owner";
 
-/** Regular pay for a week or month marks that period on the person's standing order (owner_pay_order); anything else is a one-off (owner_pay). */
-export function ownerPayKindFor(item: { kind: string; payPeriod: string | null }): SuiOwnerPayKind {
+/**
+ * Regular pay for a week or month marks that period on the person's standing order (owner_pay_order); anything else is
+ * a one-off (owner_pay). Someone paid in naira to a bank is paid through the naira provider (pay_naira_owner): owner_pay
+ * to its deposit address, with Bursr's fee in the same approval.
+ */
+export function ownerPayKindFor(item: { kind: string; payPeriod: string | null; payout?: string | { token: { chain: string } } | null }): SuiOwnerPayKind {
+  if (item.payout && isNairaPayout(typeof item.payout === "string" ? (safeJson(item.payout) as never) : (item.payout as never))) return "pay_naira_owner";
   return item.kind === "wages" && item.payPeriod ? "pay_order_owner" : "pay_owner";
+}
+
+function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
 }
 
 /** The owner's idempotency key for an item: never one of the agent's (`<id>:withdraw[:n]`, lib/pay.ts stepKey). */
@@ -96,6 +111,10 @@ export async function recordOwnerPaid(
   if (!row) return false;
   const token = PayoutSchema.nullable().parse(JSON.parse(row.payout))?.token;
   const amountOut = rescale(BigInt(row.amountUsd), USD_DECIMALS, token?.decimals ?? USD_DECIMALS).toString();
+  // Paid in naira (pay_naira_owner): the naira order it paid, followed at Linq for the bank side; the vault sent its USDC.
+  const naira = savedLinqOrder(row.quote, "ownerLinq", ownerPayKey(row.id, row.attempts))?.order;
+  const references = naira?.id ? [ref, `${LINQ_REF}${naira.id}`] : [ref];
+  const amounts = naira ? { amountSent: naira.usdcUnits, amountReceived: naira.ngnKobo } : { amountSent: amountOut, amountReceived: amountOut };
   const { count } = await db.planItem.updateMany({
     where: { id: itemId, payStatus: "paying", payCode: payingCode },
     data: {
@@ -105,10 +124,9 @@ export async function recordOwnerPaid(
       retryAt: null,
       neededUsd: null,
       sentAt: now,
-      amountSent: amountOut,
-      amountReceived: amountOut,
+      ...amounts,
       networkFee: "0",
-      references: JSON.stringify([ref]),
+      references: JSON.stringify(references),
     },
   });
   if (count === 0) return false;
@@ -117,7 +135,7 @@ export async function recordOwnerPaid(
       kind: `owner_${ownerPayKindFor(row)}`,
       actor,
       message: `You paid ${row.payeeName} ${formatUsd(BigInt(row.amountUsd))} (${row.forWhat}) from your Bursr wallet.`,
-      data: JSON.stringify({ itemId, digest, references: [ref] }),
+      data: JSON.stringify({ itemId, digest, references }),
     },
   });
   return true;

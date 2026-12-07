@@ -28,9 +28,15 @@ import {
   SuiFeeTooHigh,
   SuiOutcomeUnknown,
   SuiVaultRefusal,
+  vaultKeyUsed,
   type SuiExecuted,
   type SuiVaultState,
 } from "./sui";
+import { isRateLimited, LinqError } from "./linq";
+import { rampProvider } from "./ramp-orders";
+import type { OffRampOrder } from "./ramp";
+import { BURSR_FEE_ADDRESS, LINQ_WINDOW_MS, linqOrderFresh, nairaBankFor, savedLinqOrder, suiEarningsAddress, suiNairaFees, withLinqSlot, type LinqOrderSaved } from "./sui-naira";
+import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import {
   addMaybeSigned,
@@ -132,6 +138,7 @@ const WORDS: Record<SuiOwnerKind, string> = {
   withdraw: "You moved money back to your own wallet",
   pay_order_owner: "You paid a week or month yourself",
   pay_owner: "You paid someone yourself",
+  pay_naira_owner: "You paid someone in naira yourself",
   rate_update: "You let the agent pay someone's naira pay at today's rate",
 };
 
@@ -147,6 +154,16 @@ const BEING_PAID = "This payment is already being paid from your Bursr wallet. F
 const ALREADY_PAID_NOW = "This payment was already paid.";
 const ONLY_SUI_USDC = "Your Bursr wallet only pays USDC to a Sui address, so it can't pay this one.";
 const CONFIRM_CHANGES = "Their regular pay has changes you haven't confirmed yet. Confirm your changes first, then the agent pays it.";
+const NAIRA_NOT_HERE = "Paying people in naira isn't available here yet.";
+const NAIRA_BUSY = "The naira service is busy just now. Try again in a minute.";
+const NAIRA_EXPIRED = "This naira payment's order ran out of time, so nothing was sent. Press Pay it yourself again for a fresh one.";
+/**
+ * The owner's naira order is reused only while young enough to outlast the approval card (4 minutes), its grace
+ * (1 minute) and a margin: Linq's deposit window is 10 minutes, and a late deposit is never sent.
+ */
+const OWNER_LINQ_MAX_AGE_MS = LINQ_WINDOW_MS - APPROVAL_MS - OWNER_CLAIM_GRACE_MS - 2 * 60_000;
+/** Right before sending, the order must still have this long left. */
+const OWNER_LINQ_SEND_BY_MS = LINQ_WINDOW_MS - 60_000;
 
 /** "Pay it yourself": the payment it pays, from the plan item and the payee record (never from the browser). */
 interface OwnerPay {
@@ -159,6 +176,8 @@ interface OwnerPay {
   to: string;
   /** The item's tries when prepared: its key is `<id>:owner:<attempts>`. */
   attempts: number;
+  /** pay_naira_owner: the naira order it pays (`to` is its deposit address), checked again right before sending. */
+  naira?: { requestedAt: string; bankCode: string; accountNumber: string };
 }
 
 interface Pending {
@@ -249,6 +268,9 @@ function namesFor(rows: { id: string; name: string; payout: string }[]) {
     }
   }
   const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+  // Bursr's own address for its naira fees, named plainly on the approval card.
+  const fee = suiEarningsAddress();
+  if (fee) byAddress.set(fee, BURSR_FEE_ADDRESS);
   return { person: (id: string) => byId.get(id) ?? "someone you removed", address: (a: string) => byAddress.get(a) ?? short(a) };
 }
 
@@ -380,6 +402,21 @@ function periodWords(every: "week" | "month", payPeriod: string): string {
  * hold, and paid in USDC on Sui. Their saved Sui address, normalized. Asked when preparing and again before sending.
  */
 async function payeeNow(db: PrismaClient, item: { kind: string; payeeId: string; payout: string }, now = new Date()): Promise<string> {
+  const payout = await payoutNow(db, item, now);
+  const usdc = suiUsdcToken();
+  if (payout.token.chain !== "sui" || payout.token.assetId !== usdc.assetId || !isValidSuiAddress(payout.address)) throw new Error(ONLY_SUI_USDC);
+  return normalizeSuiAddress(payout.address);
+}
+
+/** The person as they are now (as payeeNow), paid in naira to a bank: their saved payout. */
+async function nairaPayeeNow(db: PrismaClient, item: { kind: string; payeeId: string; payout: string }, now = new Date()): Promise<Payout> {
+  const payout = await payoutNow(db, item, now);
+  if (!isNairaPayout(payout)) throw new Error("They aren't paid in naira any more, so this can't be paid as it is.");
+  return payout;
+}
+
+/** Not removed, still the details the payment was set up with, not on the 48-hour hold: their saved payout. */
+async function payoutNow(db: PrismaClient, item: { kind: string; payeeId: string; payout: string }, now: Date): Promise<Payout> {
   const planned = PayoutSchema.nullable().parse(JSON.parse(item.payout));
   let payee: { payout: Payout; payoutChangedAt: string | null } | null;
   if (item.kind === "fee") {
@@ -392,17 +429,13 @@ async function payeeNow(db: PrismaClient, item: { kind: string; payeeId: string;
   }
   if (!planned || !samePayout(payee.payout, planned)) throw new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
   if (isOnPayoutHold(payee, now)) throw new Error("Their payment details changed recently and are on a 48-hour safety hold, so they can't be paid yet.");
-  const usdc = suiUsdcToken();
-  if (payee.payout.token.chain !== "sui" || payee.payout.token.assetId !== usdc.assetId || !isValidSuiAddress(payee.payout.address)) throw new Error(ONLY_SUI_USDC);
-  return normalizeSuiAddress(payee.payout.address);
+  return payee.payout;
 }
 
-/**
- * The owner's own payment of a parked item (lib/sui-route.ts "owner:<kind>"), built from the plan item and the
- * payee record only: owner_pay_order for regular pay (its week or month marked on the standing order, so the agent
- * can't pay it again), owner_pay for anything else. Refused in plain words when it can't or shouldn't be paid.
- */
-async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, kind: SuiOwnerPayKind, itemId: string | undefined) {
+type ItemRow = NonNullable<Awaited<ReturnType<PrismaClient["planItem"]["findUnique"]>>>;
+
+/** The parked item "Pay it yourself" pays: settled first, then still parked with the owner and of this approval's kind. */
+async function parkedItem(db: PrismaClient, kind: SuiOwnerPayKind, itemId: string | undefined): Promise<ItemRow> {
   if (!itemId) throw new Error(WRONG_APPROVAL);
   // A claim that lapsed goes back to the owner, and one that was sent is asked of the network, first.
   await settleOwnerPays(db, { itemId });
@@ -412,11 +445,15 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   if (item.payStatus === "paying" && isSuiOwnerPayingCode(item.payCode)) throw new Error(BEING_PAID);
   if (item.payStatus !== "waiting" || !isSuiOwnerCode(item.payCode)) throw new Error(NOT_WAITING);
   if (ownerPayKindFor(item) !== kind) throw new Error(WRONG_APPROVAL);
-  const to = await payeeNow(db, item);
-  const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  return item;
+}
 
-  // Bursr's own record: this payment, or this person's pay for that week or month, paid or on its way (being paid, or
-  // tried with a reference that may have gone through).
+/**
+ * Bursr's own record: this payment, or this person's pay for that week or month, paid or on its way (being paid, or
+ * tried with a reference that may have gone through). Refused in plain words when there is one.
+ */
+async function assertNoTwin(db: PrismaClient, item: ItemRow, byPeriod: boolean) {
+  const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
   const same = [
     ...(item.kind === "wages" && item.payPeriod ? [{ payeeId: item.payeeId, kind: "wages", payPeriod: item.payPeriod }] : []),
     ...(item.invoiceId ? [{ invoiceId: item.invoiceId }] : []),
@@ -424,8 +461,20 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   ];
   const onItsWay = { OR: [{ payStatus: { in: ["sent", "delivered", "paying"] } }, { payStatus: "waiting", references: { not: "[]" } }] };
   const twins = same.length ? await db.planItem.findMany({ where: { id: { not: item.id }, OR: same, AND: [onItsWay] }, select: { payStatus: true } }) : [];
-  if (twins.some((x) => x.payStatus === "sent" || x.payStatus === "delivered")) throw new Error(kind === "pay_order_owner" ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
-  if (twins.length) throw new Error(kind === "pay_order_owner" ? `The agent is already paying this ${every}. Check back in a few minutes.` : "The agent is already paying this. Check back in a few minutes.");
+  if (twins.some((x) => x.payStatus === "sent" || x.payStatus === "delivered")) throw new Error(byPeriod ? `Already paid for that ${every}.` : ALREADY_PAID_NOW);
+  if (twins.length) throw new Error(byPeriod ? `The agent is already paying this ${every}. Check back in a few minutes.` : "The agent is already paying this. Check back in a few minutes.");
+}
+
+/**
+ * The owner's own payment of a parked item (lib/sui-route.ts "owner:<kind>"), built from the plan item and the
+ * payee record only: owner_pay_order for regular pay (its week or month marked on the standing order, so the agent
+ * can't pay it again), owner_pay for anything else. Refused in plain words when it can't or shouldn't be paid.
+ */
+async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, kind: SuiOwnerPayKind, itemId: string | undefined) {
+  const item = await parkedItem(db, kind, itemId);
+  const to = await payeeNow(db, item);
+  const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  await assertNoTwin(db, item, kind === "pay_order_owner");
 
   const amount = rescale(BigInt(item.amountUsd), USD_DECIMALS, suiUsdcToken().decimals);
   if (amount <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
@@ -461,6 +510,150 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   // A later period paid (the agent paid on, this one was missed): the owner may still pay this one.
   const note = order.paid && order.lastPeriod > period ? ` The wallet already shows a later ${every} paid; this pays this ${every} too.` : "";
   return { ...base, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
+}
+
+/**
+ * The owner's key moves on (the item's tries + 1) when its naira order is too old to pay: only once the vault says it
+ * was never used, nor the agent's current keys for this item. A used key means it was paid: recorded once, and refused.
+ */
+async function moveOwnerKey(db: PrismaClient, item: ItemRow, vaultId: string, owner: OwnerSession): Promise<ItemRow> {
+  const chain = await readVault(vaultId);
+  if (!chain.usedKeysTable) throw new Error("Bursr couldn't read your wallet's payment records just now. Try again in a moment.");
+  const ownerKey = ownerPayKey(item.id, item.attempts);
+  const keys = [ownerKey, `${item.id}:linq${item.attempts ? `:${item.attempts}` : ""}`, `${item.id}:withdraw${item.attempts ? `:${item.attempts}` : ""}`];
+  for (const k of keys) {
+    if (!(await vaultKeyUsed(chain.usedKeysTable, suiPaymentKey(k)))) continue;
+    if (k === ownerKey) {
+      const code = await claimOwnerPay(db, item.id, { code: item.payCode!, retryAt: item.retryAt }, randomBytes(16).toString("hex"), new Date());
+      if (code) await recordOwnerPaid(db, item.id, code, ownerAlreadyPaidRef(item.id, item.attempts), { actor: owner.accountId, digest: "" });
+      throw new Error(ALREADY_PAID_NOW);
+    }
+    throw new Error("Your wallet shows an earlier try of this payment may have gone out. Bursr is checking; look again in a few minutes.");
+  }
+  const { count } = await db.planItem.updateMany({
+    where: { id: item.id, placement: "in", payStatus: "waiting", payCode: item.payCode, retryAt: item.retryAt, attempts: item.attempts },
+    data: { attempts: { increment: 1 } },
+  });
+  const next = count === 1 ? await db.planItem.findUnique({ where: { id: item.id } }) : null;
+  if (!next) throw new Error(NOT_WAITING);
+  return next;
+}
+
+/**
+ * "Pay it yourself" for someone paid in naira to a bank (lib/sui-route.ts "naira": one-offs, invoices, past weeks; or
+ * anything else parked for them). Bursr makes the Linq order itself, for their saved bank account and the amount on its
+ * own record (exactly the naira, or for dollar amounts exactly the dollars), with the owner's key as its idempotency
+ * key, and saves it on the item first. The approval is one transaction: owner_pay of Linq's amount to its deposit
+ * address and, when Bursr's earnings address is set, owner_pay of Bursr's fee to it (decision 2, M5 plan).
+ */
+async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, itemId: string | undefined, owner: OwnerSession) {
+  let item = await parkedItem(db, "pay_naira_owner", itemId);
+  const payout = await nairaPayeeNow(db, item);
+  await assertNoTwin(db, item, false);
+  const provider = rampProvider();
+  if (!provider || provider.chain !== "sui") throw new Error(NAIRA_NOT_HERE);
+  const bank = nairaBankFor(payout, provider);
+  if (!bank) throw new Error(`${item.payeeName}'s bank isn't one Bursr can pay yet.`);
+  const usdc = suiUsdcToken();
+  let shown: { ngnKobo?: string } = {};
+  try {
+    shown = item.quote ? (JSON.parse(item.quote) as { ngnKobo?: string }) : {};
+  } catch {
+    /* no naira on record: the dollars are paid */
+  }
+  const ngn = shown.ngnKobo && /^\d+$/.test(shown.ngnKobo) ? BigInt(shown.ngnKobo) : null;
+  const units = rescale(BigInt(item.amountUsd), USD_DECIMALS, usdc.decimals);
+  if (ngn === null && (units <= 0n || units % 10_000n !== 0n)) throw new Error("This payment isn't in whole cents, which the naira service needs.");
+  if (ngn !== null && ngn <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
+
+  const now = new Date();
+  let saved = savedLinqOrder(item.quote, "ownerLinq", ownerPayKey(item.id, item.attempts));
+  if (saved && !linqOrderFresh(saved, now, OWNER_LINQ_MAX_AGE_MS)) {
+    item = await moveOwnerKey(db, item, vaultId, owner);
+    saved = null;
+  }
+  let order: LinqOrderSaved | null = saved?.order ?? null;
+  for (let tries = 0; !order; tries++) {
+    const k = ownerPayKey(item.id, item.attempts);
+    const parked = { id: item.id, placement: "in", payStatus: "waiting", payCode: item.payCode, retryAt: item.retryAt, attempts: item.attempts };
+    if (!saved) {
+      // When Bursr asked, written first: the order can never be older than this.
+      saved = { key: k, requestedAt: now.toISOString() };
+      const { count } = await db.planItem.updateMany({ where: parked, data: { quote: withLinqSlot(item.quote, "ownerLinq", saved) } });
+      if (count === 0) throw new Error(NOT_WAITING);
+    }
+    let placed: OffRampOrder;
+    try {
+      placed = await provider.startOffRamp({
+        orderId: k,
+        chain: "sui",
+        exactNgn: ngn !== null,
+        ngnKobo: ngn ?? 0n,
+        usdMicros: ngn === null ? units : 0n,
+        bank,
+        customerRef: (await getBusiness(db))?.id ?? "main",
+        refundAddress: vaultId,
+      });
+    } catch (e) {
+      if (isRateLimited(e)) throw new Error(NAIRA_BUSY);
+      // Linq's order under this key ran out or moved on: a new key (once the vault says it is unused), once.
+      if (e instanceof LinqError && e.status === 409 && tries === 0) {
+        item = await moveOwnerKey(db, (await db.planItem.findUnique({ where: { id: item.id } }))!, vaultId, owner);
+        saved = null;
+        continue;
+      }
+      throw e;
+    }
+    if (placed.bank && (placed.bank.bankCode !== bank.bankCode || placed.bank.accountNumber !== bank.accountNumber)) {
+      throw new Error("The naira service's order wasn't for their saved bank account, so nothing was sent.");
+    }
+    order = {
+      id: placed.providerOrderId,
+      depositAddress: placed.depositAddress,
+      usdcUnits: placed.usdMicros.toString(),
+      ngnKobo: placed.ngnKobo.toString(),
+      koboPerUsd: placed.koboPerUsd.toString(),
+      bankCode: bank.bankCode,
+      accountNumber: bank.accountNumber,
+      exactNgn: ngn !== null,
+    };
+    const fresh = await db.planItem.findUnique({ where: { id: item.id } });
+    const { count } = await db.planItem.updateMany({ where: parked, data: { quote: withLinqSlot(fresh?.quote, "ownerLinq", { ...saved, order }) } });
+    if (count === 0) throw new Error(NOT_WAITING);
+    item = (await db.planItem.findUnique({ where: { id: item.id } }))!;
+  }
+
+  // Checked before anything is built: their saved bank account, the naira asked for, a Sui deposit address, the amount.
+  if (order.bankCode !== bank.bankCode || order.accountNumber !== bank.accountNumber) throw new Error("Their bank details changed since this naira order was made. Press Pay it yourself again.");
+  if (ngn !== null && BigInt(order.ngnKobo) !== ngn) throw new Error("The naira service's order is for other naira than this payment.");
+  const cost = BigInt(order.usdcUnits);
+  if (cost <= 0n || (ngn === null && cost !== units) || !isValidSuiAddress(order.depositAddress)) throw new Error("The naira service's order can't be paid as it is, so nothing was sent.");
+  const to = normalizeSuiAddress(order.depositAddress);
+
+  // Bursr's fee in the same approval, to its own earnings address (none when it isn't set).
+  const earnings = suiEarningsAddress();
+  const fees = earnings ? await suiNairaFees(db, item.id, cost) : { feeMicros: 0n, setupMicros: 0n, totalMicros: 0n };
+  const feeUnits = rescale(fees.totalMicros, USD_DECIMALS, usdc.decimals);
+  const chain = await readVault(vaultId);
+  if (cost + feeUnits > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this payment. Add money first.`);
+
+  const ownerKey = ownerPayKey(item.id, item.attempts);
+  vaultCall(tx, "owner_pay", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(ownerKey))), tx.pure.address(to), tx.pure.u64(cost)]);
+  if (earnings && feeUnits > 0n) {
+    vaultCall(tx, "owner_pay", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(`${ownerKey}:fee`))), tx.pure.address(earnings), tx.pure.u64(feeUnits)]);
+  }
+  const naira = formatNaira(BigInt(order.ngnKobo));
+  const feeWords =
+    feeUnits > 0n ? `, plus Bursr's fee ${usdText(feeUnits)}${fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(fees.setupMicros)} setup)` : ""} to ${BURSR_FEE_ADDRESS}` : "";
+  return {
+    itemId: item.id,
+    parkedCode: item.payCode!,
+    parkedRetryAt: item.retryAt,
+    attempts: item.attempts,
+    to,
+    naira: { requestedAt: saved!.requestedAt, bankCode: bank.bankCode, accountNumber: bank.accountNumber },
+    summary: `Pay ${item.payeeName} ${naira} (${item.forWhat}) to ${bank.accountName} at ${bank.bankName}: ${usdText(cost)} from your Bursr wallet${feeWords}. ${FEE_WORDS}`,
+  };
 }
 
 // --- "Pay it": naira pay at today's rate ----------------------------------------------------
@@ -578,11 +771,25 @@ async function applyNewRate(db: PrismaClient, rate: RateChange) {
     return;
   }
   const where = { payeeId: rate.payeeId, kind: "wages", placement: "in", payStatus: "waiting", payCode: suiOwnerCode("rate"), references: "[]" };
-  const parked = await db.planItem.findMany({ where, select: { id: true, planId: true } });
-  const quote = JSON.stringify(nairaQuote(BigInt(rate.order.ngn!), BigInt(rate.order.koboPerUsd!), suiUsdcToken().decimals));
+  const parked = await db.planItem.findMany({ where, select: { id: true, planId: true, payout: true, quote: true } });
+  const priced = nairaQuote(BigInt(rate.order.ngn!), BigInt(rate.order.koboPerUsd!), suiUsdcToken().decimals);
+  // Each payment on its own: only one still for their saved details, and not on the 48-hour hold, goes back to the
+  // agent; any other stays parked with the owner.
+  const payee = await getPayee(db, rate.payeeId);
   for (const p of parked) {
+    const planned = PayoutSchema.nullable().safeParse(JSON.parse(p.payout));
+    if (!payee || !planned.success || !planned.data || !samePayout(payee.payout, planned.data) || isOnPayoutHold(payee, new Date())) continue;
+    // A naira order the agent saved for it (lib/pay.ts) stays with it: the agent asks the vault about its key first.
+    let kept: Record<string, unknown> = {};
+    try {
+      const old = p.quote ? (JSON.parse(p.quote) as Record<string, unknown>) : {};
+      kept = old.linq ? { linq: old.linq } : {};
+    } catch {
+      /* nothing to keep */
+    }
+    const quote = JSON.stringify({ ...priced, ...kept });
     const { count } = await db.planItem.updateMany({
-      where: { ...where, id: p.id },
+      where: { ...where, id: p.id, payout: p.payout },
       data: { payStatus: "planned", payCode: null, payReason: null, retryAt: null, neededUsd: null, amountUsd: rate.priceUsd.toString(), quote },
     });
     if (count > 0) await db.plan.updateMany({ where: { id: p.planId, status: "done" }, data: { status: "approved" } });
@@ -635,7 +842,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
-  let pay: Awaited<ReturnType<typeof payCalls>> | null = null;
+  let pay: (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"] }) | null = null;
 
   if (kind === "vault_create") {
     if (record) throw new Error("This business already has a Bursr wallet.");
@@ -655,10 +862,12 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     for (const [id, o] of orders) vaultCall(tx, "set_order", [vault, person(tx, id), tx.pure.u8(o.kind), tx.pure.u64(BigInt(o.max))]);
     if (want.policy.frozen) vaultCall(tx, "freeze_payments", [vault]);
     vaultCall(tx, "share", [vault]);
-    const people = payees.filter((a) => a !== address).length;
+    const feeAddress = suiEarningsAddress();
+    const people = payees.filter((a) => a !== address && a !== feeAddress).length;
+    const withFee = feeAddress && payees.includes(feeAddress) ? `, ${BURSR_FEE_ADDRESS} for its naira fees on your approved list` : "";
     summary =
       `Create your Bursr wallet: largest single payment ${usdText(limits.perPaymentCap)}, weekly limit ${usdText(limits.weeklyCap)}, ` +
-      `${peopleWord(people)} paid on Sui, regular pay for ${peopleWord(orders.length)}. ${FEE_WORDS}`;
+      `${peopleWord(people)} paid on Sui, regular pay for ${peopleWord(orders.length)}${withFee}. ${FEE_WORDS}`;
     tooBig = TOO_MANY_PEOPLE;
     Object.assign(entry, { policy: want.policy, state: want.state, agentSecret: agent.getSecretKey() });
   } else {
@@ -691,6 +900,10 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       // Only the item's id comes from the browser: what is paid, to whom and for which week, is Bursr's record.
       pay = await payCalls(db, tx, vault, vaultId, kind, opts.itemId);
       summary = pay.summary;
+    } else if (kind === "pay_naira_owner") {
+      // Only the item's id comes from the browser: the naira order, its amount and Bursr's fee are made here.
+      pay = await nairaPayCalls(db, tx, vault, vaultId, opts.itemId, owner);
+      summary = pay.summary;
     } else {
       const amount = opts.amount ?? 0n;
       if (amount <= 0n) throw new Error("Enter an amount more than zero.");
@@ -722,7 +935,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     // two approvals prepared at once one holds it, and the agent's loop skips it.
     const payingCode = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
     if (!payingCode) throw new Error(BEING_PAID);
-    entry.pay = { itemId: pay.itemId, payingCode, ref: `${built.digest}@${maxEpoch}`, to: pay.to, attempts: pay.attempts };
+    entry.pay = { itemId: pay.itemId, payingCode, ref: `${built.digest}@${maxEpoch}`, to: pay.to, attempts: pay.attempts, ...(pay.naira ? { naira: pay.naira } : {}) };
   }
   pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
   return {
@@ -874,7 +1087,12 @@ async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error
   if (!item) return new Error(TIMED_OUT);
   let problem: Error | null = null;
   try {
-    if ((await payeeNow(db, item)) !== pay.to) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+    if (pay.naira) {
+      // Naira: still their saved bank account, and the naira order still has time to take the money.
+      const bank = parseNairaAddress((await nairaPayeeNow(db, item)).address);
+      if (bank?.bankCode !== pay.naira.bankCode || bank.accountNumber !== pay.naira.accountNumber) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+      else if (!linqOrderFresh(pay.naira, new Date(), OWNER_LINQ_SEND_BY_MS)) problem = new Error(NAIRA_EXPIRED);
+    } else if ((await payeeNow(db, item)) !== pay.to) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
   } catch (e) {
     problem = e instanceof Error ? e : new Error(String(e));
   }

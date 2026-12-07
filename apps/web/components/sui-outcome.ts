@@ -22,6 +22,7 @@ export const SUI_DONE: Record<SuiOwnerKind, string> = {
   withdraw: "Done. The money is back in your own wallet.",
   pay_order_owner: "Paid from your Bursr wallet. It's on its way to them.",
   pay_owner: "Paid from your Bursr wallet. It's on its way to them.",
+  pay_naira_owner: "Paid from your Bursr wallet. The naira is on its way to their bank.",
   rate_update: "Done. The agent pays it at today's rate now.",
 };
 
@@ -43,6 +44,7 @@ export const SUI_APPROVE_TITLES: Record<SuiOwnerKind, string> = {
   withdraw: "Move money back to my wallet",
   pay_order_owner: "Pay it yourself",
   pay_owner: "Pay it yourself",
+  pay_naira_owner: "Pay it yourself, in naira",
   rate_update: "Pay it at today's rate",
 };
 
