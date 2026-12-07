@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agentAccount } from "./agent-account";
 import { loadSampleBusiness } from "./demo-loader";
 import { approvePlan } from "./owner-actions";
@@ -9,6 +9,8 @@ import { amountOutFor, type quotePayout } from "./quotes";
 import { statementCsv, statementLines, type StatementLine } from "./statement";
 import { createTestDb } from "./test-db";
 import { monthFacts, plainSummary } from "./summary";
+import { suiUsdcToken } from "./sui-network";
+import { rules } from "./test-fixtures";
 
 const t = createTestDb();
 afterAll(() => t.close());
@@ -37,6 +39,7 @@ describe("statement", () => {
     expect(farm.receivedAs).toMatch(/^USDC on NEAR to [0-9a-f]{64}$/);
     expect(farm.approval).toMatch(/^Approved by demo-owner\.near on /);
     expect(farm.references).toMatch(/^sim_/);
+    expect(farm.receipt).toBe(""); // not the Sui edition: no receipt column content
     expect(farm.status).toBe("Sent");
   });
 
@@ -44,7 +47,7 @@ describe("statement", () => {
     const csv = statementCsv(lines);
     const rows = csv.trim().split("\r\n");
     expect(rows).toHaveLength(7);
-    expect(rows[0]).toBe('"Date (UTC)","Paid to","For","Amount (USD)","Sent from Bursr wallet","They received","Network fee (paid by you)","Where it went","Status","Approved","Payment list","References","Note"');
+    expect(rows[0]).toBe('"Date (UTC)","Paid to","For","Amount (USD)","Sent from Bursr wallet","They received","Network fee (paid by you)","Where it went","Status","Approved","Payment list","References","Receipt","Note"');
     expect(csv).toContain('"Mama Put Farms Ltd","Invoice #MPF-0412","118.00"');
   });
 
@@ -58,5 +61,55 @@ describe("statement", () => {
   it("cannot be turned into a spreadsheet formula", () => {
     const evil = { ...lines[0], payee: '=HYPERLINK("http://x","y")' };
     expect(statementCsv([evil])).toContain(`"'=HYPERLINK(""http://x"",""y"")"`);
+  });
+});
+
+describe("statement, Sui edition", () => {
+  const ts = createTestDb();
+  afterAll(() => ts.close());
+  const USDC = suiUsdcToken();
+  const DIGEST = "A".repeat(44);
+  const keep = { ...process.env };
+
+  beforeEach(async () => {
+    await ts.reset();
+    Object.assign(process.env, { BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "testnet" });
+    await ts.db.business.create({ data: { id: "main", name: "Stak", ownerAccountId: "sui:0xowner", rules: JSON.stringify(rules({ treasury: USDC, payoutTokens: [USDC], timeZone: "UTC" })) } });
+    await ts.db.payee.create({ data: { id: "p_ada", name: "Ada", category: "staff", payout: JSON.stringify({ token: USDC, address: `0x${"a1".repeat(32)}`, memo: null }) } });
+    const plan = await ts.db.plan.create({ data: { capLeftUsd: "0", status: "approved", approvedAt: new Date("2026-12-01T00:00:00Z"), approvedBy: "sui:0xowner" } });
+    await ts.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "wages",
+        payeeId: "p_ada",
+        payeeName: "Ada",
+        forWhat: "Weekly pay",
+        amountUsd: "50000000",
+        payout: JSON.stringify({ token: USDC, address: `0x${"a1".repeat(32)}`, memo: null }),
+        placement: "in",
+        payStatus: "delivered",
+        sentAt: new Date("2026-12-01T00:00:00Z"),
+        amountSent: "50000000",
+        amountReceived: "50000000",
+        networkFee: "0",
+        references: JSON.stringify([`${DIGEST}@11`, `tx:${DIGEST}`]),
+      },
+    });
+  });
+  afterEach(() => {
+    process.env = { ...keep };
+  });
+
+  it("the receipt column carries the wallet's suiscan link", async () => {
+    const lines = await statementLines(ts.db);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].receipt).toBe(`https://suiscan.xyz/testnet/tx/${DIGEST}`);
+    expect(statementCsv(lines)).toContain(`https://suiscan.xyz/testnet/tx/${DIGEST}`);
+  });
+
+  it("already paid: no link, just says so", async () => {
+    await ts.db.planItem.updateMany({ data: { references: JSON.stringify([`already-paid:${"de".repeat(16)}`]) } });
+    const lines = await statementLines(ts.db);
+    expect(lines[0].receipt).toBe("Already paid");
   });
 });

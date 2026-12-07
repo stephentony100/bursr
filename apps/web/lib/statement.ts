@@ -3,6 +3,8 @@ import { formatUnits, formatUsd } from "./money";
 import { getPlan, type PlanItemView } from "./plans";
 import { getBusiness } from "./store";
 import { chainName } from "./tokens";
+import { suiReceipt } from "./sui-receipt";
+import { isSuiEdition, suiNetwork } from "./sui-network";
 import { SUI_OWNER_OUTSIDE } from "./sui-route";
 
 // The statement: one line per payment Bursr sent or tried to send. Because
@@ -22,6 +24,8 @@ export interface StatementLine {
   approval: string;
   planId: string;
   references: string;
+  /** The Sui edition's receipt (a wallet link, and a cross-chain destination link or hash): empty elsewhere, or when there's nothing to link to. */
+  receipt: string;
   note: string;
   /** The owner paid it outside Bursr (Sui, "I paid this another way"): shown in Records, never counted as Bursr's. */
   outside: boolean;
@@ -39,6 +43,14 @@ const STATUS_WORDS: Record<PlanItemView["payStatus"], string> = {
   failed: "Not paid",
   refunded: "Returned to your wallet",
 };
+
+/** The Sui edition's receipt as plain text for the statement: the wallet link, the cross-chain destination (a link, or its hash with none), or "Already paid" when there's nothing to link to. Empty in the other editions. */
+function receiptText(references: string[]): string {
+  if (!isSuiEdition()) return "";
+  const r = suiReceipt(references, suiNetwork());
+  if (r.kind === "already") return "Already paid";
+  return [r.wallet?.url, r.destination?.url ?? r.destination?.hash].filter((s): s is string => !!s).join(" ");
+}
 
 export async function statementLines(db: PrismaClient): Promise<StatementLine[]> {
   const business = await getBusiness(db);
@@ -67,6 +79,7 @@ export async function statementLines(db: PrismaClient): Promise<StatementLine[]>
           (i.ownTapAt ? `; own OK ${i.ownTapAt.toISOString().slice(0, 16).replace("T", " ")} UTC` : ""),
         planId: plan.id,
         references: i.references.join(" "),
+        receipt: receiptText(i.references),
         note: outside ? "" : (i.payReason ?? ""),
         outside,
       });
@@ -75,7 +88,7 @@ export async function statementLines(db: PrismaClient): Promise<StatementLine[]>
   return lines;
 }
 
-const CSV_HEADERS = ["Date (UTC)", "Paid to", "For", "Amount (USD)", "Sent from Bursr wallet", "They received", "Network fee (paid by you)", "Where it went", "Status", "Approved", "Payment list", "References", "Note"];
+const CSV_HEADERS = ["Date (UTC)", "Paid to", "For", "Amount (USD)", "Sent from Bursr wallet", "They received", "Network fee (paid by you)", "Where it went", "Status", "Approved", "Payment list", "References", "Receipt", "Note"];
 
 function cell(v: string): string {
   // Quote every cell; neutralise spreadsheet formulas (a value starting with = + - @).
@@ -97,6 +110,7 @@ export function statementCsv(lines: StatementLine[]): string {
     l.approval,
     l.planId,
     l.references,
+    l.receipt,
     l.note,
   ]);
   return [CSV_HEADERS, ...rows].map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";

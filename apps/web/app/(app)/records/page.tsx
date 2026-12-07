@@ -8,6 +8,8 @@ import { aiSummaryAction } from "@/app/actions";
 import { AiSummaryButton } from "@/components/ai-summary";
 import { isStellarEdition } from "@/lib/stellar-owner";
 import { stellarExpertTx } from "@/lib/stellar-vault";
+import { suiReceipt } from "@/lib/sui-receipt";
+import { isSuiEdition, suiNetwork } from "@/lib/sui-network";
 
 /** Stellar edition: each payment's transaction, linked to the public explorer. */
 function StellarProof({ references }: { references: string }) {
@@ -24,6 +26,31 @@ function StellarProof({ references }: { references: string }) {
   );
 }
 
+/** Sui edition: the wallet's own transaction, and, for a cross-chain payment, the other chain's. "Already paid" has nothing to link to. */
+function SuiProof({ references }: { references: string }) {
+  const r = suiReceipt(references.split(" ").filter(Boolean), suiNetwork());
+  if (r.kind === "already") return <p className="mt-1 text-xs text-muted">Already paid</p>;
+  if (!r.wallet) return null;
+  return (
+    <p className="mt-1 text-xs">
+      <a href={r.wallet.url} target="_blank" rel="noreferrer" className="text-indigo underline">
+        See it on Sui
+      </a>
+      {r.destination &&
+        (r.destination.url ? (
+          <>
+            {" · "}
+            <a href={r.destination.url} target="_blank" rel="noreferrer" className="text-indigo underline">
+              See it on the other chain
+            </a>
+          </>
+        ) : (
+          <span className="num mt-1 block text-muted">on the other chain: {r.destination.hash}</span>
+        ))}
+    </p>
+  );
+}
+
 /** The statement's fee (a decimal in the payee's token, any decimals) in USD micros; stablecoins only. */
 const feeMicros = (fee: string) => (fee ? rescale(parseUnits(fee, 18), 18, 6) : 0n);
 
@@ -35,6 +62,7 @@ export default async function StatementPage() {
   const total = lines.filter((l) => l.status !== "Not paid" && byBursr(l)).reduce((a, l) => a + l.amountUsd, 0n);
   const facts = await monthFacts((await appDb()));
   const stellar = isStellarEdition();
+  const sui = isSuiEdition();
 
   return (
     <div className="space-y-8">
@@ -84,7 +112,9 @@ export default async function StatementPage() {
                   </td>
                   <td className="px-4 py-3">
                     <span className="num text-xs break-all">{l.receivedAs}</span>
-                    {l.references && stellar ? (
+                    {l.references && sui ? (
+                      <SuiProof references={l.references} />
+                    ) : l.references && stellar ? (
                       <StellarProof references={l.references} />
                     ) : (
                       l.references && <p className="num mt-1 text-xs text-muted">proof: {l.references}</p>
