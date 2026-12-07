@@ -11,7 +11,9 @@ import { applyLinqOnrampUpdate, applyLinqUpdate, returnRefunds } from "@/lib/ram
 // Linq tries each event once, so the Wallet page also checks status
 // (refreshLinqOrders). Register https://<this site>/api/linq/webhook with Linq.
 
-const Event = z.object({ event: z.string(), orderId: z.string().min(1), status: z.string().default("") });
+// `chain` is any of Linq's names: a Sui order's is "sui" or, in Linq's webhook example, "usdsui" (linqChain reads both).
+// Orders are found by Linq's order id, so the chain is not needed to apply an event and never refuses one.
+const Event = z.object({ event: z.string(), orderId: z.string().min(1), status: z.string().default(""), chain: z.string().nullish().catch(null) });
 
 export async function POST(req: Request) {
   const secret = readEnv().LINQ_WEBHOOK_SECRET;

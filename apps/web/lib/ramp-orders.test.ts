@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { linqOnrampStatusToOrder, linqStatusToOrder } from "./ramp-orders";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { linqOnrampStatusToOrder, linqStatusToOrder, rampProvider } from "./ramp-orders";
 
 describe("Linq status words", () => {
   it("maps Linq's order statuses and webhook events to Bursr's", () => {
@@ -10,6 +10,8 @@ describe("Linq status words", () => {
     expect(linqStatusToOrder("failed")).toBe("failed");
     expect(linqStatusToOrder("", "order.failed")).toBe("failed");
     expect(linqStatusToOrder("processing: in bank queue")).toBe("paying");
+    expect(linqStatusToOrder("processing: wallet worker on it..")).toBe("paying");
+    expect(linqStatusToOrder("initiated")).toBe("paying");
     expect(linqStatusToOrder("", "order.processing")).toBe("paying");
     expect(linqStatusToOrder("something new")).toBeNull();
   });
@@ -25,5 +27,51 @@ describe("Linq naira-in status words", () => {
     expect(linqOnrampStatusToOrder("expired")).toBe("failed");
     expect(linqOnrampStatusToOrder("fiat refunded")).toBe("failed");
     expect(linqOnrampStatusToOrder("", "order.failed")).toBe("failed");
+  });
+});
+
+describe("which naira provider this build uses", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const live = (chain: string, env: Record<string, string>) => {
+    vi.stubEnv("BURSAR_MODE", "live");
+    vi.stubEnv("BURSR_CHAIN", chain);
+    vi.stubEnv("LINQ_BASE_URL", "https://linq.test");
+    vi.stubEnv("LINQ_API_KEY", "k");
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+  };
+
+  it("Sui mainnet with LINQ_MODE=live: Linq, for Sui orders", () => {
+    live("sui", { SUI_NETWORK: "mainnet", LINQ_MODE: "live" });
+    const p = rampProvider();
+    expect(p?.name).toBe("linq");
+    expect(p?.chain).toBe("sui");
+  });
+
+  it("Sui mainnet without Linq's keys or not live: none (practice is testnet only)", () => {
+    live("sui", { SUI_NETWORK: "mainnet", LINQ_MODE: "live", LINQ_API_KEY: "" });
+    expect(rampProvider()).toBeNull();
+    live("sui", { SUI_NETWORK: "mainnet", LINQ_MODE: "practice" });
+    expect(rampProvider()).toBeNull();
+  });
+
+  it("Sui testnet: practice, whose naira payout says it isn't ready yet (never a Stellar address)", async () => {
+    live("sui", { SUI_NETWORK: "testnet", LINQ_MODE: "practice" });
+    const p = rampProvider();
+    expect(p?.name).toBe("practice");
+    expect(p?.chain).toBe("sui");
+    await expect(p?.accountName("000", "0123456789")).resolves.toMatch(/practice/i);
+    const bank = { bankCode: "000", bankName: "Practice Bank", accountNumber: "0123456789", accountName: "A" };
+    await expect(p?.startOffRamp({ orderId: "o", usdMicros: 1_000_000n, ngnKobo: 160_000n, bank, customerRef: "b", refundAddress: "0x" + "ab".repeat(32) })).rejects.toThrow(/not ready yet/);
+    live("sui", { SUI_NETWORK: "testnet", LINQ_MODE: "live" });
+    expect(rampProvider()).toBeNull(); // Linq is mainnet only
+  });
+
+  it("Stellar is as before: practice on testnet, Linq on mainnet", () => {
+    live("stellar", { STELLAR_NETWORK: "testnet", LINQ_MODE: "practice" });
+    expect(rampProvider()).toMatchObject({ name: "practice", chain: "stellar" });
+    live("stellar", { STELLAR_NETWORK: "mainnet", STELLAR_RPC_URL: "https://rpc.test", LINQ_MODE: "live" });
+    expect(rampProvider()).toMatchObject({ name: "linq", chain: "stellar" });
+    live("stellar", { STELLAR_NETWORK: "testnet", LINQ_MODE: "live" });
+    expect(rampProvider()).toBeNull();
   });
 });

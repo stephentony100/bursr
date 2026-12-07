@@ -1,11 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { isValidSuiAddress, normalizeStructTag } from "@mysten/sui/utils";
 import { z } from "zod";
 import { readEnv } from "./env";
+import { suiNetwork } from "./sui-network";
 
 // The one module that talks to Linq for Business (naira payouts). Typed
 // responses, timeouts, Linq's own error words. Linq is mainnet only: every
 // order moves real money. Docs: Linq's private "Linq B2B Offramp API"
-// reference (llms-full.txt), 25 Nov 2026.
+// reference (llms-full.txt), 25 Nov 2026; Sui: the same docs, 7 Dec 2026.
 
 /** Circle's USDC on Stellar mainnet, as Linq names it in `coinType`. */
 export const LINQ_STELLAR_USDC = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
@@ -18,6 +20,29 @@ export class LinqError extends Error {
     super(message);
     this.name = "LinqError";
   }
+}
+
+/**
+ * Linq allows "10 orders per minute per API key" and answers 429 past it. True
+ * for that answer, so a caller can wait and ask again (same idempotency key)
+ * rather than treat it as a refusal.
+ */
+export function isRateLimited(e: unknown): e is LinqError {
+  return e instanceof LinqError && e.status === 429;
+}
+
+/** The chains Bursr makes Linq cash-out orders on. */
+export type LinqChain = "stellar" | "sui";
+
+/**
+ * A chain name as Linq writes it, or null if it isn't one Bursr uses. Orders
+ * are made with `chain:"sui"`, and Linq's webhook example names a Sui order's
+ * chain "usdsui", so both read as Sui.
+ */
+export function linqChain(chain: string | undefined): LinqChain | null {
+  if (chain === "sui" || chain === "usdsui") return "sui";
+  if (chain === "stellar") return "stellar";
+  return null;
 }
 
 const Num = z.union([z.number(), z.string()]);
@@ -64,6 +89,7 @@ export interface LinqCustomer {
 }
 
 export interface OfframpRequest {
+  chain?: "stellar";
   /** USDC to send, as a decimal string with at most 2 places (Linq rounds stablecoin amounts to cents). */
   amountStableCoin: string;
   bankAccount: string;
@@ -74,6 +100,91 @@ export interface OfframpRequest {
   refundAddress: string;
   customerRef: string;
   idempotencyKey: string;
+}
+
+/**
+ * A cash-out order on Sui in USDC. `amount` is exactly one of: the naira the
+ * person gets (kobo; Linq works out the USDC, rounded up) or the USDC to send
+ * (6-decimal units, whole cents). The vault sends the USDC itself, so
+ * `manualDeposit` is false.
+ */
+export interface SuiOfframpRequest {
+  chain: "sui";
+  amount: { ngnKobo: bigint } | { usdcUnits: bigint };
+  bankAccount: string;
+  bankCode: string;
+  bankName: string;
+  accountName: string;
+  /** The business's vault object id: where Linq returns the USDC if the bank payout fails ("on the same chain as the order"). */
+  refundAddress: string;
+  customerRef: string;
+  /** Required by Linq: "Sending the same key twice returns the original order". */
+  idempotencyKey: string;
+}
+
+/** A checked Sui order, with its amounts as integers: the USDC to send (rounded up) and the naira Linq pays out. */
+export type LinqSuiOfframp = LinqOfframp & { chain: "sui"; usdcUnits: bigint; ngnKobo: bigint };
+
+const SUI_USDC_DECIMALS = 6;
+const NOT_SENT = "Nothing was sent.";
+
+/** An integer amount as the decimal Linq reads (kobo as naira.kobo, USDC units as dollars). Exact: built as a decimal string. */
+function decimalOf(units: bigint, decimals: number): number {
+  const scale = 10n ** BigInt(decimals);
+  return Number(`${units / scale}.${(units % scale).toString().padStart(decimals, "0")}`);
+}
+
+function suiOfframpBody(r: SuiOfframpRequest) {
+  const a = r.amount as { ngnKobo?: unknown; usdcUnits?: unknown };
+  const byNgn = typeof a.ngnKobo === "bigint";
+  const byUsdc = typeof a.usdcUnits === "bigint";
+  if (byNgn === byUsdc) throw new LinqError(`A naira payout order needs either the naira or the USDC amount, not both. ${NOT_SENT}`, 400);
+  const units = (byNgn ? a.ngnKobo : a.usdcUnits) as bigint;
+  if (units <= 0n) throw new LinqError(`A naira payout order needs an amount more than zero. ${NOT_SENT}`, 400);
+  if (byUsdc && units % 10_000n !== 0n) throw new LinqError(`The naira service takes USDC in whole cents. ${NOT_SENT}`, 400);
+  if (!isValidSuiAddress(r.refundAddress)) throw new LinqError(`The refund address for a Sui order must be a Sui address. ${NOT_SENT}`, 400);
+  if (!r.idempotencyKey) throw new LinqError(`A naira payout order needs its payment key. ${NOT_SENT}`, 400);
+  return {
+    ...(byNgn ? { amountNGN: decimalOf(units, 2) } : { amountStableCoin: decimalOf(units, SUI_USDC_DECIMALS) }),
+    chain: "sui",
+    coin: "usdc", // Linq's default coin is usdsui; the vault holds USDC
+    bankAccount: r.bankAccount,
+    bankCode: r.bankCode,
+    bankName: r.bankName,
+    accountName: r.accountName,
+    currency: "NGN",
+    manualDeposit: false,
+    refundAddress: r.refundAddress,
+    customerRef: r.customerRef,
+    idempotencyKey: r.idempotencyKey,
+  };
+}
+
+function sameType(a: string, b: string): boolean {
+  try {
+    return normalizeStructTag(a) === normalizeStructTag(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks Linq's answer to a Sui order before any money moves ("Always read
+ * `chain` and `coinType` back off the response rather than assuming"): Sui,
+ * Circle's USDC on this network, a Sui deposit address, and the amount asked
+ * for. The create answer must say `sui` exactly (that is what was asked).
+ */
+function checkSuiOfframp(o: LinqOfframp, r: SuiOfframpRequest): LinqSuiOfframp {
+  if (o.chain !== "sui") throw new LinqError(`Linq gave an address on "${o.chain ?? "an unknown chain"}", not Sui. ${NOT_SENT}`, 502);
+  if (!sameType(o.coinType, suiNetwork().usdcType)) throw new LinqError(`The naira service asked for an asset other than Circle's USDC on Sui. ${NOT_SENT}`, 502);
+  if (!isValidSuiAddress(o.walletAddress)) throw new LinqError(`The naira service's deposit address isn't a Sui address. ${NOT_SENT}`, 502);
+  const usdcUnits = usdcUnitsCeil(o.amountStableCoin, SUI_USDC_DECIMALS);
+  if (usdcUnits <= 0n) throw new LinqError(`The naira service asked for no USDC. ${NOT_SENT}`, 502);
+  // Exact naira: Linq's naira must be the kobo asked for. Exact USDC: Linq's naira (USDC times its rate) is shown, rounded down.
+  const ngnKobo = "ngnKobo" in r.amount ? usdcUnitsFromDecimal(o.amountNGN, 2) : decimalUnits(o.amountNGN, 2, "down");
+  if ("ngnKobo" in r.amount && ngnKobo !== r.amount.ngnKobo) throw new LinqError(`The naira service's order is for other naira than asked. ${NOT_SENT}`, 502);
+  if ("usdcUnits" in r.amount && usdcUnits !== r.amount.usdcUnits) throw new LinqError(`The naira service's order is for other USDC than asked. ${NOT_SENT}`, 502);
+  return { ...o, chain: "sui", usdcUnits, ngnKobo };
 }
 
 export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
@@ -106,6 +217,43 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
     return parsed.data;
   }
 
+  /**
+   * A cash-out order for an exact amount that Bursr's vault sends itself (so
+   * `manualDeposit` stays false), checked before anything is sent: "funds sent
+   * to an address on the wrong chain are unrecoverable".
+   * - Stellar (the default): USDC on Stellar to a G… account.
+   * - Sui: USDC on Sui to a 0x… address (SuiOfframpRequest, checkSuiOfframp). No trustline on Sui.
+   */
+  function createOfframp(r: OfframpRequest): Promise<LinqOfframp>;
+  function createOfframp(r: SuiOfframpRequest): Promise<LinqSuiOfframp>;
+  async function createOfframp(r: OfframpRequest | SuiOfframpRequest): Promise<LinqOfframp | LinqSuiOfframp> {
+    if (r.chain === "sui") {
+      const body = suiOfframpBody(r);
+      return checkSuiOfframp(await call("/b2b/offramp", Offramp, { method: "POST", body }), r);
+    }
+    const o = await call("/b2b/offramp", Offramp, {
+      method: "POST",
+      body: {
+        amountStableCoin: Number(r.amountStableCoin),
+        chain: "stellar",
+        coin: "usdc",
+        bankAccount: r.bankAccount,
+        bankCode: r.bankCode,
+        bankName: r.bankName,
+        accountName: r.accountName,
+        currency: "NGN",
+        manualDeposit: false,
+        refundAddress: r.refundAddress,
+        customerRef: r.customerRef,
+        idempotencyKey: r.idempotencyKey,
+      },
+    });
+    if (o.chain !== "stellar") throw new LinqError(`Linq gave an address on "${o.chain ?? "an unknown chain"}", not Stellar. Nothing was sent.`, 502);
+    if (o.coinType !== LINQ_STELLAR_USDC) throw new LinqError("The naira service asked for an asset other than Circle's USDC. Nothing was sent.", 502);
+    if (!/^G[A-Z2-7]{55}$/.test(o.walletAddress)) throw new LinqError("The naira service's deposit address isn't a Stellar account. Nothing was sent.", 502);
+    return o;
+  }
+
   return {
     /** Naira per US dollar of stablecoin, for display; the rate is locked when an order is made. */
     async rate(): Promise<number> {
@@ -115,35 +263,7 @@ export function linqClient(cfg: { baseUrl: string; apiKey: string }) {
     async verifyBank(bankCode: string, accountNumber: string): Promise<string> {
       return (await call("/b2b/verifybank", Bank, { method: "POST", body: { bankCode, accountNumber } })).accountName;
     },
-    /**
-     * A cash-out order on Stellar in USDC, for an exact USDC amount that
-     * Bursr's vault sends itself (so `manualDeposit` stays false). Refuses an
-     * answer that isn't Stellar USDC to a G… account: "funds sent to an
-     * address on the wrong chain are unrecoverable".
-     */
-    async createOfframp(r: OfframpRequest): Promise<LinqOfframp> {
-      const o = await call("/b2b/offramp", Offramp, {
-        method: "POST",
-        body: {
-          amountStableCoin: Number(r.amountStableCoin),
-          chain: "stellar",
-          coin: "usdc",
-          bankAccount: r.bankAccount,
-          bankCode: r.bankCode,
-          bankName: r.bankName,
-          accountName: r.accountName,
-          currency: "NGN",
-          manualDeposit: false,
-          refundAddress: r.refundAddress,
-          customerRef: r.customerRef,
-          idempotencyKey: r.idempotencyKey,
-        },
-      });
-      if (o.chain !== "stellar") throw new LinqError(`Linq gave an address on "${o.chain ?? "an unknown chain"}", not Stellar. Nothing was sent.`, 502);
-      if (o.coinType !== LINQ_STELLAR_USDC) throw new LinqError("The naira service asked for an asset other than Circle's USDC. Nothing was sent.", 502);
-      if (!/^G[A-Z2-7]{55}$/.test(o.walletAddress)) throw new LinqError("The naira service's deposit address isn't a Stellar account. Nothing was sent.", 502);
-      return o;
-    },
+    createOfframp,
     async status(id: string): Promise<LinqStatus> {
       return call(`/b2b/status?id=${encodeURIComponent(id)}`, Status);
     },
@@ -194,7 +314,7 @@ export async function cachedRate(key: string, fetchRate: () => Promise<number>, 
     rates.set(key, { at: now(), value });
     return value;
   } catch (e) {
-    if (e instanceof LinqError && e.status === 429 && hit && now() - hit.at < RATE_STALE_MS) return hit.value;
+    if (isRateLimited(e) && hit && now() - hit.at < RATE_STALE_MS) return hit.value;
     throw e;
   }
 }
@@ -214,6 +334,26 @@ export function usdcUnitsFromDecimal(v: number | string, decimals: number): bigi
   const frac = (m[2] ?? "").replace(/0+$/, "");
   if (frac.length > decimals) throw new LinqError(`The naira service's amount ${String(v)} is finer than ${decimals} decimals.`, 502);
   return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt((frac || "0").padEnd(decimals, "0"));
+}
+
+/**
+ * A decimal amount from Linq (a JSON number or string) to integer units,
+ * rounded up: what Bursr sends is never less than what Linq asked for. A JSON
+ * number is read as the shortest decimal that is that number (what Linq
+ * wrote), never through float arithmetic. Refuses anything but a plain
+ * non-negative decimal.
+ */
+export function usdcUnitsCeil(v: number | string, decimals: number): bigint {
+  return decimalUnits(v, decimals, "up");
+}
+
+function decimalUnits(v: number | string, decimals: number, round: "up" | "down"): bigint {
+  const s = typeof v === "number" ? (Number.isFinite(v) ? String(v) : "") : v.trim();
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!m) throw new LinqError(`Unexpected amount from Linq: ${String(v)}`, 502);
+  const frac = m[2] ?? "";
+  const up = round === "up" && /[1-9]/.test(frac.slice(decimals)) ? 1n : 0n;
+  return BigInt(m[1]) * 10n ** BigInt(decimals) + BigInt(frac.slice(0, decimals).padEnd(decimals, "0")) + up;
 }
 
 /** Linq signs each webhook: `X-Linq-Signature: sha256=<hex HMAC-SHA256 of the raw body>` with the webhook secret. */

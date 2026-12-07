@@ -56,9 +56,23 @@ function usdText(micros: bigint): string {
   return `$${(micros / 1_000_000n).toString()}.${(micros % 1_000_000n).toString().padStart(6, "0").slice(0, 2)}`;
 }
 
-/** Which provider this build uses, or null when naira isn't available here. Linq is mainnet only; practice is testnet only. */
+/** Sui testnet's practice provider until Sui practice payouts exist: quotes and bank names, but no cash-out yet. */
+const suiPracticeRamp = makePracticeRamp(() => {
+  throw new RampError("Practice payouts in naira on Sui are not ready yet.");
+}, "sui");
+
+/**
+ * Which provider this build uses, or null when naira isn't available here. Linq is mainnet only; practice is testnet only.
+ * Sui edition: Linq, making Sui orders, on Sui mainnet with LINQ_MODE=live. On Sui testnet, a practice provider whose
+ * cash-out says it isn't ready yet (bank names and quotes work, so people paid in naira can still be added and changed).
+ * The edition is read from env rather than isSuiEdition(), which refuses mainnet until the mainnet switch.
+ */
 export function rampProvider(): RampProvider | null {
   const env = readEnv();
+  if (env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui") {
+    if (env.LINQ_MODE === "live") return env.SUI_NETWORK === "mainnet" && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv(), "sui") : null;
+    return env.SUI_NETWORK === "testnet" ? suiPracticeRamp : null;
+  }
   const net = stellarConfig().network.name;
   if (env.LINQ_MODE === "live") return net === "mainnet" && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv()) : null;
   return net === "testnet" ? makePracticeRamp(() => feeKeypair().publicKey()) : null;

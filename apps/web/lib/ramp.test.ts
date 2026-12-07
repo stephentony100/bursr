@@ -66,4 +66,51 @@ describe("Linq ramp", () => {
     const placed = await linq.startOffRamp({ orderId: "ord_1", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: "GFEE" });
     expect(placed).toEqual({ depositAddress: "GDEPOSIT", providerOrderId: "lq_1", usdMicros: 5_000_000n, ngnKobo: 827_550n, koboPerUsd: 165_510n });
   });
+
+  it("is a Stellar provider unless told otherwise, and refuses a Sui order or exact naira there", async () => {
+    expect(linq.chain).toBe("stellar");
+    const bank = { bankCode: "033", bankName: "UBA", accountNumber: "1234567890", accountName: "John Doe" };
+    await expect(linq.startOffRamp({ orderId: "ord_1", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: "GFEE", chain: "sui" })).rejects.toBeInstanceOf(RampError);
+    await expect(linq.startOffRamp({ orderId: "ord_1", usdMicros: 5_000_000n, ngnKobo: 800_000n, bank, customerRef: "b1", refundAddress: "GFEE", exactNgn: true })).rejects.toBeInstanceOf(RampError);
+  });
+});
+
+describe("Linq ramp on Sui", () => {
+  const VAULT = "0x" + "ab".repeat(32);
+  const DEPOSIT = "0x" + "4c".repeat(32);
+  const bank = { bankCode: "033", bankName: "UBA", accountNumber: "1234567890", accountName: "John Doe" };
+  function fakeLinq() {
+    const seen: unknown[] = [];
+    const fake = {
+      rate: async () => 1650.5,
+      verifyBank: async () => "John Doe",
+      createOfframp: async (r: { amount: { ngnKobo?: bigint; usdcUnits?: bigint } }) => {
+        seen.push(r);
+        return { id: "s1", walletAddress: DEPOSIT, coinType: "0xdba3::usdc::USDC", chain: "sui", amountStableCoin: 3.03, amountNGN: 5000, rate: 1650.5, status: "initiated", usdcUnits: 3_030_000n, ngnKobo: r.amount.ngnKobo ?? 825_250n };
+      },
+    };
+    return { seen, ramp: makeLinqRamp(fake as never, "sui") };
+  }
+
+  it("asks for the exact naira and the vault as refund address, and returns the USDC to send", async () => {
+    const { seen, ramp } = fakeLinq();
+    expect(ramp.chain).toBe("sui");
+    const placed = await ramp.startOffRamp({ orderId: "pay_1", usdMicros: 0n, ngnKobo: 500_000n, bank, customerRef: "b1", refundAddress: VAULT, chain: "sui", exactNgn: true });
+    expect(seen[0]).toEqual({ chain: "sui", amount: { ngnKobo: 500_000n }, bankAccount: "1234567890", bankCode: "033", bankName: "UBA", accountName: "John Doe", refundAddress: VAULT, customerRef: "b1", idempotencyKey: "pay_1" });
+    expect(placed).toEqual({ depositAddress: DEPOSIT, providerOrderId: "s1", usdMicros: 3_030_000n, ngnKobo: 500_000n, koboPerUsd: 165_050n });
+  });
+
+  it("asks for an exact USDC amount when not paying exact naira (the provider's chain by default)", async () => {
+    const { seen, ramp } = fakeLinq();
+    await ramp.startOffRamp({ orderId: "out_1", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT });
+    expect(seen[0]).toMatchObject({ chain: "sui", amount: { usdcUnits: 5_000_000n }, idempotencyKey: "out_1" });
+    await expect(ramp.startOffRamp({ orderId: "out_2", usdMicros: 5_000_001n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT })).rejects.toThrow(/cents/);
+  });
+
+  it("refuses a Stellar order or exact naira of nothing", async () => {
+    const { seen, ramp } = fakeLinq();
+    await expect(ramp.startOffRamp({ orderId: "x", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT, chain: "stellar" })).rejects.toBeInstanceOf(RampError);
+    await expect(ramp.startOffRamp({ orderId: "x", usdMicros: 0n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT, exactNgn: true })).rejects.toBeInstanceOf(RampError);
+    expect(seen).toEqual([]);
+  });
 });

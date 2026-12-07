@@ -1,6 +1,10 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cachedRate, LinqError, linqClient, usdcUnitsFromDecimal, verifyLinqSignature } from "./linq";
+import { cachedRate, isRateLimited, LinqError, linqChain, linqClient, type SuiOfframpRequest, usdcUnitsCeil, usdcUnitsFromDecimal, verifyLinqSignature } from "./linq";
+
+// Linq is mainnet only, so its Sui answers name mainnet USDC; suiNetwork() is pinned to it here.
+const SUI_MAINNET_USDC = vi.hoisted(() => "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC");
+vi.mock("./sui-network", () => ({ suiNetwork: () => ({ usdcType: SUI_MAINNET_USDC }) }));
 
 const USDC_STELLAR = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const client = linqClient({ baseUrl: "https://linq.test", apiKey: "k" });
@@ -106,5 +110,132 @@ describe("Linq rates", () => {
     expect(calls).toBe(2);
     t += 10 * 60_000; // too old to stand in
     await expect(cachedRate(key, fetchRate, () => t)).rejects.toThrow(/Rate limit/);
+  });
+});
+
+describe("cash-out on Sui", () => {
+  const VAULT = "0x" + "ab".repeat(32);
+  const DEPOSIT = "0x" + "4c".repeat(32);
+  const bank = { bankAccount: "1234567890", bankCode: "033", bankName: "UBA", accountName: "John Doe", customerRef: "b1" };
+  const good = { id: "s1", walletAddress: DEPOSIT, coinType: SUI_MAINNET_USDC, coin: "usdc", chain: "sui", amountStableCoin: 3.03, amountNGN: 5000, rate: 1650.5, currency: "NGN", status: "initiated", depositDigest: null };
+  const sent = (f: ReturnType<typeof reply>) => JSON.parse(String((f.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+  const ask = (over: Record<string, unknown> = {}) => client.createOfframp({ chain: "sui", amount: { ngnKobo: 500_000n }, ...bank, refundAddress: VAULT, idempotencyKey: "pay_1", ...over } as SuiOfframpRequest);
+
+  it("asks for exactly the naira the person gets: chain sui, coin usdc, the vault as refund address, no manual deposit", async () => {
+    const f = reply(201, good);
+    vi.stubGlobal("fetch", f);
+    const o = await ask();
+    expect(sent(f)).toEqual({ amountNGN: 5000, chain: "sui", coin: "usdc", bankAccount: "1234567890", bankCode: "033", bankName: "UBA", accountName: "John Doe", currency: "NGN", manualDeposit: false, refundAddress: VAULT, customerRef: "b1", idempotencyKey: "pay_1" });
+    expect(o).toMatchObject({ id: "s1", walletAddress: DEPOSIT, usdcUnits: 3_030_000n, ngnKobo: 500_000n });
+  });
+
+  it("sends kobo as naira and kobo, and no USDC amount", async () => {
+    const f = reply(201, { ...good, amountNGN: "1234.56" });
+    vi.stubGlobal("fetch", f);
+    await ask({ amount: { ngnKobo: 123_456n } });
+    expect(sent(f).amountNGN).toBe(1234.56);
+    expect(sent(f)).not.toHaveProperty("amountStableCoin");
+  });
+
+  it("asks for an exact USDC amount (whole cents) and only that", async () => {
+    const f = reply(201, { ...good, amountStableCoin: "5.00", amountNGN: 8252.5 });
+    vi.stubGlobal("fetch", f);
+    const o = await ask({ amount: { usdcUnits: 5_000_000n } });
+    expect(sent(f)).toMatchObject({ amountStableCoin: 5, chain: "sui", coin: "usdc", manualDeposit: false });
+    expect(sent(f)).not.toHaveProperty("amountNGN");
+    expect(o.usdcUnits).toBe(5_000_000n);
+    expect(o.ngnKobo).toBe(825_250n);
+    // Linq's naira for a USDC amount (USDC times its rate) is shown rounded down to the kobo.
+    vi.stubGlobal("fetch", reply(201, { ...good, amountStableCoin: 5, amountNGN: 8252.4567 }));
+    expect((await ask({ amount: { usdcUnits: 5_000_000n } })).ngnKobo).toBe(825_245n);
+    // Linq answering with another USDC amount than asked is refused.
+    vi.stubGlobal("fetch", reply(201, { ...good, amountStableCoin: 5.01 }));
+    await expect(ask({ amount: { usdcUnits: 5_000_000n } })).rejects.toThrow(/Nothing was sent/);
+  });
+
+  it("refuses a bad request before asking Linq", async () => {
+    const f = reply(201, good);
+    vi.stubGlobal("fetch", f);
+    await expect(ask({ refundAddress: "GFEE" })).rejects.toThrow(LinqError);
+    await expect(ask({ idempotencyKey: "" })).rejects.toThrow(LinqError);
+    await expect(ask({ amount: { ngnKobo: 0n } })).rejects.toThrow(LinqError);
+    await expect(ask({ amount: { usdcUnits: -1_000_000n } })).rejects.toThrow(LinqError);
+    await expect(ask({ amount: { usdcUnits: 5_000_001n } })).rejects.toThrow(/cents/);
+    await expect(ask({ amount: { usdcUnits: 5_000_000n, ngnKobo: 1n } })).rejects.toThrow(LinqError);
+    await expect(ask({ amount: {} })).rejects.toThrow(LinqError);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("refuses an answer on another chain, in another coin, to a non-Sui address, or for other naira", async () => {
+    for (const bad of [
+      { chain: "stellar" },
+      { chain: "usdsui" },
+      { chain: undefined },
+      { coinType: "0x2::sui::SUI" },
+      { coinType: "0x44f8::usdsui::USDSUI" },
+      { coinType: "not a type" },
+      { walletAddress: "GBQ7X2TESTADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+      { walletAddress: "0x1234" },
+      { amountNGN: 4999.99 },
+      { amountNGN: "5000.001" },
+      { amountStableCoin: 0 },
+      { amountStableCoin: "-3" },
+    ]) {
+      vi.stubGlobal("fetch", reply(201, { ...good, ...bad }));
+      await expect(ask(), JSON.stringify(bad)).rejects.toThrow(LinqError);
+    }
+  });
+
+  it("reads the coin type however Linq spells the address", async () => {
+    vi.stubGlobal("fetch", reply(201, { ...good, coinType: "0x" + SUI_MAINNET_USDC.slice(2, 66).toUpperCase() + "::usdc::USDC" }));
+    expect((await ask()).id).toBe("s1");
+  });
+
+  it("makes one call: no Stellar trustline check on Sui", async () => {
+    const f = reply(201, good);
+    vi.stubGlobal("fetch", f);
+    await ask();
+    expect(f).toHaveBeenCalledTimes(1);
+    expect((f.mock.calls[0] as unknown as [string])[0]).toBe("https://linq.test/b2b/offramp");
+  });
+});
+
+describe("USDC units, rounded up", () => {
+  it("never rounds a deposit down", () => {
+    expect(usdcUnitsCeil(3.03, 6)).toBe(3_030_000n);
+    expect(usdcUnitsCeil("3.03", 6)).toBe(3_030_000n);
+    expect(usdcUnitsCeil("3.0300001", 6)).toBe(3_030_001n);
+    expect(usdcUnitsCeil(0.1 + 0.2, 6)).toBe(300_001n); // 0.30000000000000004: never less than what Linq wrote
+    expect(usdcUnitsCeil("7", 6)).toBe(7_000_000n);
+    expect(usdcUnitsCeil(" 12.5 ", 6)).toBe(12_500_000n);
+  });
+
+  it("refuses what isn't a plain decimal", () => {
+    for (const v of ["", "abc", "-1", "1e3", "1.2.3", ".5", 1e-7, Number.NaN, Number.POSITIVE_INFINITY, -2]) expect(() => usdcUnitsCeil(v, 6), String(v)).toThrow(LinqError);
+  });
+});
+
+describe("Linq chain names", () => {
+  it("reads sui and Linq's webhook name usdsui as Sui", () => {
+    expect(linqChain("sui")).toBe("sui");
+    expect(linqChain("usdsui")).toBe("sui");
+    expect(linqChain("stellar")).toBe("stellar");
+    expect(linqChain("base")).toBeNull();
+    expect(linqChain(undefined)).toBeNull();
+  });
+});
+
+describe("Linq's order limit", () => {
+  it("tells a 429 apart so callers can wait and try again", () => {
+    expect(isRateLimited(new LinqError("Too many requests", 429))).toBe(true);
+    expect(isRateLimited(new LinqError("invalid bank code", 400))).toBe(false);
+    expect(isRateLimited(new Error("429"))).toBe(false);
+    expect(isRateLimited(null)).toBe(false);
+  });
+
+  it("keeps Linq's 429 on an order answer", async () => {
+    vi.stubGlobal("fetch", reply(429, { message: "Too many orders" }));
+    const e = await client.createOfframp({ chain: "sui", amount: { ngnKobo: 500_000n }, bankAccount: "1", bankCode: "1", bankName: "x", accountName: "x", customerRef: "b", refundAddress: "0x" + "ab".repeat(32), idempotencyKey: "k" }).catch((x: unknown) => x);
+    expect(isRateLimited(e)).toBe(true);
   });
 });

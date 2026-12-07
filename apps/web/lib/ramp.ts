@@ -1,4 +1,4 @@
-import { type LinqClient, usdcUnitsFromDecimal } from "./linq";
+import { type LinqChain, type LinqClient, usdcUnitsFromDecimal } from "./linq";
 
 // Naira in and out. A ramp provider turns naira into USDC delivered to the
 // business's vault ("on") and USDC from the vault into naira at a bank
@@ -7,9 +7,14 @@ import { type LinqClient, usdcUnitsFromDecimal } from "./linq";
 //   Stellar test network the USDC moves on chain (lib/ramp-orders.ts).
 // - linq: Linq's business API (mainnet only, real money). Cash-out today;
 //   naira in waits until Bursr is registered with Linq as a business.
+// Each provider makes cash-out orders on one chain (`chain`): Stellar, or Sui
+// (USDC on Sui, sent from the business's Sui vault).
 // Amounts are integers: USD in micro-dollars (6 decimals), naira in kobo.
 
 export type RampKind = "on" | "off";
+
+/** The chain a provider's cash-out orders are on: where the vault sends the USDC. */
+export type RampChain = LinqChain;
 
 export class RampError extends Error {}
 
@@ -46,13 +51,34 @@ export interface OffRampOrder {
   koboPerUsd: bigint;
 }
 
+/** A cash-out order to place. */
+export interface OffRampRequest {
+  orderId: string;
+  usdMicros: bigint;
+  ngnKobo: bigint;
+  bank: BankAccount;
+  customerRef: string;
+  /** Where a failed payout's USDC comes back: on Sui, the business's vault id. */
+  refundAddress: string;
+  /** The chain the order is for. Must be the provider's own (refused otherwise); the provider's when left out. */
+  chain?: RampChain;
+  /**
+   * Sui only: the person gets exactly `ngnKobo` and the provider works out the
+   * USDC (rounded up; `usdMicros` is ignored). Otherwise the order is for
+   * exactly `usdMicros` of USDC.
+   */
+  exactNgn?: boolean;
+}
+
 export interface RampProvider {
   name: "practice" | "linq";
+  /** The chain this provider's cash-out orders are on. */
+  chain: RampChain;
   quote(kind: RampKind, usdMicros: bigint): Promise<RampQuote>;
   /** Naira in: where the owner sends the naira, and the reference to use. `customerRef`: the verified person (Linq). */
   startOnRamp(p: { orderId: string; usdMicros: bigint; ngnKobo: bigint; deliverTo: string; customerRef: string }): Promise<OnRampOrder>;
-  /** Naira out: the one-time address the vault pays the USDC to. `refundAddress`: where a failed payout's USDC comes back. */
-  startOffRamp(p: { orderId: string; usdMicros: bigint; ngnKobo: bigint; bank: BankAccount; customerRef: string; refundAddress: string }): Promise<OffRampOrder>;
+  /** Naira out: the one-time address the vault pays the USDC to, and the amounts locked on the order (see OffRampRequest). */
+  startOffRamp(p: OffRampRequest): Promise<OffRampOrder>;
   /** The name on a bank account, so the owner sees who they're paying before they confirm. */
   accountName(bankCode: string, accountNumber: string): Promise<string>;
 }
@@ -74,15 +100,24 @@ export const PRACTICE_KOBO_PER_USD = 160_000n;
 const PRACTICE_MAX_USD = 100_000_000n; // $100 an order
 const QUOTE_MS = 10 * 60 * 1000;
 
+const CHAIN_NAME: Record<RampChain, string> = { stellar: "Stellar", sui: "Sui" };
+
+/** Refuses an order for another chain than the provider's, or exact naira where only Sui has it. */
+function checkOffRampChain(chain: RampChain, p: OffRampRequest) {
+  if (p.chain && p.chain !== chain) throw new RampError(`This naira service is set up for ${CHAIN_NAME[chain]}, not ${CHAIN_NAME[p.chain]}.`);
+  if (p.exactNgn && chain !== "sui") throw new RampError("Paying an exact naira amount is part of Bursr on Sui.");
+}
+
 function checkAmount(usdMicros: bigint, max: bigint) {
   if (usdMicros <= 0n) throw new RampError("Enter an amount more than zero.");
   if (usdMicros > max) throw new RampError(`In practice, one order can be up to $${max / 1_000_000n}.`);
 }
 
 /** A practice provider. `sink`: the practice account that receives cash-out USDC (Bursr's test fee account). */
-export function makePracticeRamp(sink: () => string): RampProvider {
+export function makePracticeRamp(sink: () => string, chain: RampChain = "stellar"): RampProvider {
   return {
     name: "practice",
+    chain,
     async quote(kind, usdMicros) {
       checkAmount(usdMicros, PRACTICE_MAX_USD);
       return { ngnKobo: ngnFor(usdMicros, PRACTICE_KOBO_PER_USD, kind), koboPerUsd: PRACTICE_KOBO_PER_USD, expiresAt: new Date(Date.now() + QUOTE_MS) };
@@ -90,8 +125,11 @@ export function makePracticeRamp(sink: () => string): RampProvider {
     async startOnRamp({ orderId, ngnKobo }) {
       return { bankName: "Practice Bank (no real money)", accountNumber: "0000000000", accountName: "Bursr Practice", reference: orderId, providerOrderId: null, ngnKobo, feeKobo: 0n, expiresAt: null };
     },
-    async startOffRamp({ usdMicros, ngnKobo }) {
-      return { depositAddress: sink(), providerOrderId: null, usdMicros, ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
+    async startOffRamp(p) {
+      checkOffRampChain(chain, p);
+      const depositAddress = sink();
+      if (p.exactNgn) throw new RampError("Practice payouts of an exact naira amount aren't ready yet.");
+      return { depositAddress, providerOrderId: null, usdMicros: p.usdMicros, ngnKobo: p.ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
     },
     async accountName(_bankCode, accountNumber) {
       checkAccountNumber(accountNumber);
@@ -114,10 +152,14 @@ function cents(usdMicros: bigint): string {
   return `${usdMicros / 1_000_000n}.${((usdMicros % 1_000_000n) / 10_000n).toString().padStart(2, "0")}`;
 }
 
-/** Linq's business API: cash-out to a bank on Stellar in USDC. Naira in waits for Bursr's business registration with Linq. */
-export function makeLinqRamp(linq: LinqClient): RampProvider {
+/**
+ * Linq's business API: cash-out to a bank in USDC on `chain` (Stellar, or Sui
+ * from the business's vault). Naira in is Linq's Stellar onramp, whatever the chain.
+ */
+export function makeLinqRamp(linq: LinqClient, chain: RampChain = "stellar"): RampProvider {
   return {
     name: "linq",
+    chain,
     async quote(kind, usdMicros) {
       if (usdMicros <= 0n) throw new RampError("Enter an amount more than zero.");
       cents(usdMicros);
@@ -139,7 +181,33 @@ export function makeLinqRamp(linq: LinqClient): RampProvider {
         expiresAt: new Date(o.expiresAt),
       };
     },
-    async startOffRamp({ orderId, usdMicros, bank, customerRef, refundAddress }) {
+    async startOffRamp(p) {
+      checkOffRampChain(chain, p);
+      const { orderId, usdMicros, ngnKobo, bank, customerRef, refundAddress } = p;
+      if (chain === "sui") {
+        // Exact naira: Linq works out the USDC ("ceiling rounding"); exact USDC: whole cents. The client checks the answer.
+        if (p.exactNgn && ngnKobo <= 0n) throw new RampError("Enter an amount more than zero.");
+        if (!p.exactNgn && usdMicros <= 0n) throw new RampError("Enter an amount more than zero.");
+        if (!p.exactNgn) cents(usdMicros);
+        const o = await linq.createOfframp({
+          chain: "sui",
+          amount: p.exactNgn ? { ngnKobo } : { usdcUnits: usdMicros }, // Sui USDC has 6 decimals, like micro-dollars
+          bankAccount: bank.accountNumber,
+          bankCode: bank.bankCode,
+          bankName: bank.bankName,
+          accountName: bank.accountName,
+          refundAddress,
+          customerRef,
+          idempotencyKey: orderId,
+        });
+        return {
+          depositAddress: o.walletAddress,
+          providerOrderId: o.id,
+          usdMicros: o.usdcUnits, // what the vault sends, rounded up
+          ngnKobo: o.ngnKobo, // exact naira: checked equal to what was asked
+          koboPerUsd: BigInt(Math.round(Number(o.rate) * 100)), // shown to the owner; the payout is amountNGN
+        };
+      }
       const o = await linq.createOfframp({ amountStableCoin: cents(usdMicros), bankAccount: bank.accountNumber, bankCode: bank.bankCode, bankName: bank.bankName, accountName: bank.accountName, refundAddress, customerRef, idempotencyKey: orderId });
       return {
         depositAddress: o.walletAddress,
