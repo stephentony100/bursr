@@ -258,6 +258,20 @@ describe("Sui edition: asking in naira for people paid in naira", () => {
     expect(wrong.cards).toEqual([]);
   });
 
+  it("'50 thousand naira' or '50k naira' never becomes a $50 card; dollars marked as dollars still work next to naira", async () => {
+    for (const words of ["Pay Kemi 50 thousand naira", "Pay Kemi 50k naira", "pay kemi 50 naira thousand"]) {
+      const r = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "50" }, words, NOW);
+      expect(r.out).toMatchObject({ error: expect.stringMatching(/naira/) });
+      expect(r.cards).toEqual([]);
+    }
+    // "₦50k" is ₦50,000, never ₦50.
+    const k = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50" }, "Pay Kemi ₦50k", NOW);
+    expect(k.cards).toEqual([]);
+    expect((await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50k" }, "Pay Kemi ₦50k", NOW)).cards[0].title).toBe("Pay Kemi Ade ₦50,000");
+    const both = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "20" }, "Pay Kemi $20, not 50k naira", NOW);
+    expect(both.cards[0].title).toBe("Pay Kemi Ade $20.00");
+  });
+
   it("dollars still work for people paid in naira", async () => {
     const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "20" }, "Pay Kemi $20", NOW);
     expect(cards[0].title).toBe("Pay Kemi Ade $20.00");

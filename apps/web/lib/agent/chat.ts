@@ -17,7 +17,7 @@ import { addDays, localDay, mayPayOn, nextDueOn, paidDatesByPayee, payWords, sch
 import { getBusiness, listPayees } from "../store";
 import { chainName } from "../tokens";
 import { isNairaPayout } from "../naira-payee";
-import { formatNaira, mentionsNaira, nairaAmountsIn, nairaToUsdMicros, parseNairaAmount, paysInNaira, rateWords, suiNairaRate, withoutNairaAmounts } from "../naira-pay";
+import { formatNaira, mentionsNaira, nairaAmountsIn, nairaToUsdMicros, ownerMarkedDollars, parseNairaAmount, paysInNaira, rateWords, suiNairaRate, withoutNairaAmounts } from "../naira-pay";
 import { runAgent } from "./engine";
 import { comingUp, needsYou, nextPayday } from "./view";
 
@@ -258,8 +258,12 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
         if (!/^\d+(\.\d{1,2})?$/.test(amountText)) return { error: "Ask the owner for the exact amount." };
         if (sui) {
           // A naira figure must never become dollars: the dollars must be in the owner's words apart from any naira.
-          if (!ownerWroteAmount(withoutNairaAmounts(ctx.ownerWords), amountText)) {
-            return mentionsNaira(ctx.ownerWords.split("\n").at(-1) ?? "")
+          // When the last message talks about naira ("50 thousand naira", "50k naira"), the figure counts as dollars only
+          // if the owner marked it as dollars ("$50", "50 dollars"); otherwise it is refused, as before.
+          const lastTalksNaira = mentionsNaira(ctx.ownerWords.split("\n").at(-1) ?? "");
+          const words = withoutNairaAmounts(ctx.ownerWords);
+          if (!(lastTalksNaira ? ownerMarkedDollars(words, amountText) : ownerWroteAmount(words, amountText))) {
+            return lastTalksNaira
               ? { error: "The owner gave the amount in naira. Use amount_ngn for someone paid in naira, or ask for the amount in dollars." }
               : { error: `The owner didn't write ${amountText} in their recent messages. Ask them to type the amount; do not guess.` };
           }

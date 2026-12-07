@@ -46,6 +46,7 @@ import {
   suiPayees,
   suiOrderWords,
   suiStateNow,
+  updateSignedSuiState,
   type SuiChainState,
 } from "./sui-state";
 import {
@@ -61,7 +62,7 @@ import {
   type SuiOwnerPayKind,
 } from "./sui-owner-pay";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, suiOwnerCode } from "./sui-route";
-import { formatNaira, nairaCeilingUnits, nairaQuote, nairaToUsdMicros, paysInNaira, rateWords, suiNairaRate } from "./naira-pay";
+import { checkNairaRate, formatNaira, nairaCeilingUnits, nairaQuote, nairaToUsdMicros, paysInNaira, rateWords, suiNairaRate } from "./naira-pay";
 import { SUI_VAULT_ERRORS, suiPaymentKey, suiPeriodFor, suiPeriodIndex, suiPersonKey, suiVaultLimits } from "./sui-vault";
 import { SUI_SETUP_STILL_PENDING, SUI_UNRECORDED } from "./sui-words";
 import { trustSignedPayees } from "./trust";
@@ -173,7 +174,9 @@ interface Pending {
   amount?: bigint;
   pay?: OwnerPay;
   /** rate_update: the person's new standing order (with the rate it was signed at), and their price at that rate. */
-  rate?: { payeeId: string; payeeName: string; order: SuiChainState["orders"][string]; priceUsd: bigint };
+  rate?: RateChange;
+  /** rules_update: Bursr's record of what was signed, as it was when this was prepared (JSON; null = none). */
+  signedBefore?: string | null;
   /** Sent, but the network couldn't confirm: a second submit checks instead of sending again. */
   sent?: boolean;
   /** Claimed by a submit that hasn't finished: no other submit may use it. */
@@ -311,6 +314,37 @@ async function rulesUpdateCalls(
   return { lines, adds: { payees: add, orders: setOrders } };
 }
 
+/**
+ * A confirmed rules_update into Bursr's record of what was signed. If the record is still the one this change was
+ * worked out from, it is the change's state. If something was written meanwhile (a "Pay it" for someone's naira
+ * pay), each order this change didn't set keeps the newer record's entry when the vault's own max for that person
+ * matches it; everything this change set is the change's. Written with a compare-and-set, so nothing is lost.
+ */
+async function saveRulesState(db: PrismaClient, entry: Pending) {
+  const want = entry.state!;
+  const set = new Set(entry.adds?.orders ?? []);
+  const before = entry.signedBefore ?? null;
+  const current = await signedSuiState(db);
+  if (JSON.stringify(current) === before || !current) {
+    const written = await updateSignedSuiState(db, (now) => (JSON.stringify(now) === before || !now ? want : null));
+    if (JSON.stringify(written) === JSON.stringify(want)) return;
+  }
+  // The record moved on: ask the vault which of the newer entries it really holds.
+  const record = await getAccountRecord(db);
+  const chain = record ? await readVault(record.agentId) : null;
+  const ids = Object.keys(want.orders).filter((id) => !set.has(id));
+  const live = chain?.ordersTable ? await readVaultOrders(chain.ordersTable, ids) : {};
+  await updateSignedSuiState(db, (now) => {
+    const orders: SuiChainState["orders"] = {};
+    for (const [id, o] of Object.entries(want.orders)) {
+      const newer = now?.orders[id];
+      const keep = !set.has(id) && newer && newer.kind === o.kind && live[id] && live[id].max === BigInt(newer.max) && live[id].kind === newer.kind;
+      orders[id] = keep ? newer : o;
+    }
+    return { ...want, orders };
+  });
+}
+
 /** Builds and sponsors; a fee over the ceiling becomes plain words for this kind of approval. `keepPaid`: a key already used stays a SuiVaultRefusal. */
 async function sponsor(tx: Transaction, sender: string, tooBig: string, { keepPaid = false }: { keepPaid?: boolean } = {}) {
   try {
@@ -421,6 +455,22 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
 
 // --- "Pay it": naira pay at today's rate ----------------------------------------------------
 
+/** A "Pay it" approval: the new order, and everything that must still be as it was when it is sent (readyForRate). */
+interface RateChange {
+  itemId: string;
+  payeeId: string;
+  payeeName: string;
+  /** The item's payout as prepared (JSON), and the person's naira and schedule. */
+  payout: string;
+  ngn: string;
+  kind: 0 | 1;
+  /** The order Bursr's record said was signed for them, and the wallet's rules revision, when it was prepared. */
+  signedOrder: SuiChainState["orders"][string];
+  policyRevision: number;
+  order: SuiChainState["orders"][string];
+  priceUsd: bigint;
+}
+
 /**
  * A payment of pay fixed in naira that now costs more than the ceiling the owner signed (lib/sui-route.ts
  * "owner:rate"): "Pay it" signs that person's standing order again with a new ceiling at today's rate, and nothing
@@ -450,6 +500,8 @@ async function rateCalls(db: PrismaClient, tx: Transaction, vault: TransactionAr
 
   const usdc = suiUsdcToken();
   const koboPerUsd = await suiNairaRate();
+  // Never a new ceiling at a rate far from the one the owner last signed for them: it waits for a sane rate.
+  checkNairaRate(koboPerUsd, old.koboPerUsd ? BigInt(old.koboPerUsd) : null);
   const max = nairaCeilingUnits(ngn, koboPerUsd, usdc.decimals);
   const priceUsd = nairaToUsdMicros(ngn, koboPerUsd);
   vaultCall(tx, "set_order", [vault, person(tx, payee.id), tx.pure.u8(kind), tx.pure.u64(max)]);
@@ -459,8 +511,42 @@ async function rateCalls(db: PrismaClient, tx: Transaction, vault: TransactionAr
     summary:
       `Pay ${payee.name} ${formatNaira(ngn)} at today's rate (${rateWords(koboPerUsd)}): ${formatUsd(priceUsd)} now. ` +
       `The agent may pay them up to ${usdText(max)} a ${every} from now on. ${FEE_WORDS}`,
-    rate: { payeeId: payee.id, payeeName: payee.name, order, priceUsd },
+    rate: {
+      itemId: item.id,
+      payeeId: payee.id,
+      payeeName: payee.name,
+      payout: item.payout,
+      ngn: ngn.toString(),
+      kind,
+      signedOrder: { ...old },
+      policyRevision: (await getAccountRecord(db))?.policyRevision ?? -1,
+      order,
+      priceUsd,
+    } satisfies RateChange,
   };
+}
+
+const RATE_STALE = "Something changed since you pressed Pay it (their details, their pay, or your wallet's rules), so nothing was sent. Look again, then try again.";
+
+/**
+ * "Pay it", right before sending: everything it was prepared from must still hold, or nothing is sent. The payment is
+ * still parked for the rate with nothing sent for it; the person is still on the list with the same payout, naira and
+ * schedule; Bursr's record of their signed order, and the wallet's rules revision, are unchanged; and no unconfirmed
+ * change may have touched their order. So a stale approval can never put back the order of someone removed since.
+ */
+async function readyForRate(db: PrismaClient, rate: RateChange): Promise<true | Error> {
+  const item = await db.planItem.findUnique({ where: { id: rate.itemId } });
+  if (!item || item.placement !== "in" || item.payStatus !== "waiting" || item.payCode !== suiOwnerCode("rate") || item.references !== "[]") return new Error(NOT_WAITING);
+  const payee = await getPayee(db, rate.payeeId);
+  if (!payee) return new Error("You removed this person, so nothing was sent.");
+  const prepared = PayoutSchema.nullable().parse(JSON.parse(rate.payout));
+  if (!prepared || item.payout !== rate.payout || !samePayout(payee.payout, prepared)) return new Error(RATE_STALE);
+  if (payee.recurring?.amountNgn !== rate.ngn || (payee.recurring.every === "week" ? 0 : 1) !== rate.kind || payee.oneTime) return new Error(RATE_STALE);
+  const [signed, maybe, record] = await Promise.all([signedSuiState(db), maybeSignedSuiState(db), getAccountRecord(db)]);
+  const now = signed?.orders[rate.payeeId];
+  if (!now || now.kind !== rate.signedOrder.kind || now.max !== rate.signedOrder.max || (now.ngn ?? null) !== (rate.signedOrder.ngn ?? null)) return new Error(RATE_STALE);
+  if (maybe.orders.includes(rate.payeeId) || record?.policyRevision !== rate.policyRevision) return new Error(RATE_STALE);
+  return true;
 }
 
 /**
@@ -468,9 +554,19 @@ async function rateCalls(db: PrismaClient, tx: Transaction, vault: TransactionAr
  * and their payments parked for the rate go back to the agent, priced at the rate just signed. Only payments nothing
  * was sent for, and only while still parked as they were.
  */
-async function applyNewRate(db: PrismaClient, rate: NonNullable<Pending["rate"]>) {
-  const signed = await signedSuiState(db);
-  if (signed) await saveSignedSuiState(db, { ...signed, orders: { ...signed.orders, [rate.payeeId]: rate.order } });
+async function applyNewRate(db: PrismaClient, rate: RateChange) {
+  // Only over the order it replaced (compare-and-set): if Bursr's record of them moved on meanwhile, the order the vault
+  // now holds can't be relied on, so it is remembered as maybe signed and the owner confirms their changes again.
+  let applied = false;
+  await updateSignedSuiState(db, (now) => {
+    const was = now?.orders[rate.payeeId];
+    applied = Boolean(now && was && was.kind === rate.signedOrder.kind && was.max === rate.signedOrder.max && (was.ngn ?? null) === (rate.signedOrder.ngn ?? null));
+    return applied && now ? { ...now, orders: { ...now.orders, [rate.payeeId]: rate.order } } : null;
+  });
+  if (!applied) {
+    await addMaybeSigned(db, { payees: [], orders: [rate.payeeId] });
+    return;
+  }
   const where = { payeeId: rate.payeeId, kind: "wages", placement: "in", payStatus: "waiting", payCode: suiOwnerCode("rate"), references: "[]" };
   const parked = await db.planItem.findMany({ where, select: { id: true, planId: true } });
   const quote = JSON.stringify(nairaQuote(BigInt(rate.order.ngn!), BigInt(rate.order.koboPerUsd!), suiUsdcToken().decimals));
@@ -560,11 +656,12 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     const vaultId = record.agentId;
     const vault = tx.object(vaultId);
     if (kind === "rules_update") {
+      const signedBefore = await signedSuiState(db);
       const want = (await desiredSuiState(db))!;
       const { lines, adds } = await rulesUpdateCalls(db, tx, vault, want, await readVault(vaultId), address);
       if (lines.length === 0) throw new Error("Nothing to confirm.");
       summary = `${lines.join(". ")}. ${FEE_WORDS}`;
-      Object.assign(entry, { policy: want.policy, state: want.state, adds });
+      Object.assign(entry, { policy: want.policy, state: want.state, adds, signedBefore: JSON.stringify(signedBefore) });
     } else if (kind === "agent_freeze" || kind === "agent_unfreeze") {
       // Only the pause changes: the limits and people stay as last signed.
       const frozen = kind === "agent_freeze";
@@ -672,6 +769,16 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       throw new Error("Your passkey signed something different from what Bursr prepared, so nothing was sent.");
     }
     if (normalizeSuiAddress(signer) !== address) throw new Error("That approval wasn't made with your passkey, so nothing was sent.");
+
+    if (entry.rate) {
+      const ready = await readyForRate(db, entry.rate);
+      if (ready !== true) {
+        // Nothing was sent, and this approval is gone; the payment stays with the owner.
+        pending.delete(p.correlationId);
+        release = false;
+        throw ready;
+      }
+    }
 
     if (entry.pay) {
       const ready = await readyToPay(db, entry.pay);
@@ -866,7 +973,7 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
     });
     if (entry.kind === "rules_update") {
       // Worked out against the network, so it covers anything an unconfirmed change left.
-      await saveSignedSuiState(db, entry.state!);
+      await saveRulesState(db, entry);
       await clearMaybeSigned(db);
       await trustSignedPayees(db);
       await releaseUnsignedWaits(db);

@@ -51,6 +51,8 @@ export function DetailFields({ payee }: { payee?: Payee }) {
             <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
               <span className="pl-3 text-muted">₦</span>
               <input name="payAmountNgn" defaultValue={payee?.recurring?.amountNgn ? formatUnits(BigInt(payee.recurring.amountNgn), 2) : ""} inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
+              {/* An older record with dollar pay: left empty, the pay stays as it is; typing naira sets it in naira. */}
+              {payee?.recurring && !payee.recurring.amountNgn && <input type="hidden" name="payAmount" value={formatUnits(BigInt(payee.recurring.amountUsd), USD_DECIMALS)} />}
             </span>
           ) : (
             <span className="mt-1 flex items-center rounded-xl border border-line bg-card">

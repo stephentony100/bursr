@@ -3,7 +3,7 @@ import type { Payout } from "./domain";
 import { telegramOwnerSession } from "./owner";
 import { adminStats } from "./admin";
 import { needsYou } from "./agent/view";
-import { addPayee, changePayout, letAgentTryAgain, markPaidOutside, NotOwnerError, requestOneOffPayment, skipOwnerPayment, updatePayeeDetails } from "./owner-actions";
+import { addPayee, changePayout, letAgentTryAgain, markPaidOutside, NotOwnerError, policyNeedsSigning, requestOneOffPayment, skipOwnerPayment, updatePayeeDetails } from "./owner-actions";
 import { NAIRA_BANK } from "./naira-payee";
 import { getPayee } from "./store";
 import { dueKeyTaken, handledDueKeys, handledInvoiceIds } from "./plans";
@@ -281,6 +281,24 @@ describe("pay fixed in naira (Sui edition)", () => {
     expect(JSON.parse(after.quote!)).toMatchObject({ rate: "160000", ngnKobo: "9600000" });
   });
 
+  it("an older record with dollar pay can be edited without touching its pay; changing the pay asks for naira", async () => {
+    await t.db.payee.create({
+      data: { id: "p_old", name: "Old", category: "staff", payout: JSON.stringify(naira), recurring: JSON.stringify({ amountUsd: (40n * M).toString(), every: "week" }), addedAt: new Date("2026-11-01") },
+    });
+    await updatePayeeDetails(t.db, owner, "p_old", { name: "Old Timer", category: "staff", prices: [], recurring: { amountUsd: (40n * M).toString(), every: "week" } }, NOW);
+    expect((await getPayee(t.db, "p_old"))!).toMatchObject({ name: "Old Timer", recurring: { amountUsd: "40000000", every: "week" } });
+    await expect(updatePayeeDetails(t.db, owner, "p_old", { name: "Old Timer", category: "staff", prices: [], recurring: { amountUsd: (45n * M).toString(), every: "week" } }, NOW)).rejects.toThrow(/Set their pay in naira/);
+    await expect(updatePayeeDetails(t.db, owner, "p_old", { name: "Old Timer", category: "staff", prices: [], recurring: { amountUsd: (40n * M).toString(), every: "month" } }, NOW)).rejects.toThrow(/Set their pay in naira/);
+    // Setting it in naira works.
+    await updatePayeeDetails(t.db, owner, "p_old", { name: "Old Timer", category: "staff", prices: [], recurring: weeklyNgn("6400000") }, NOW);
+    expect((await getPayee(t.db, "p_old"))!.recurring).toEqual({ amountUsd: "40000000", amountNgn: "6400000", every: "week" });
+  });
+
+  it("whether there's anything to confirm never breaks when the naira rate can't be had", async () => {
+    await addKemi();
+    await expect(policyNeedsSigning(t.db, async () => Promise.reject(new Error("rate down")))).resolves.toBe(true);
+  });
+
   it("a one-off asked in naira keeps the naira and the rate; the dollars must be the naira at that rate", async () => {
     const id = await addKemi();
     const { itemId } = await requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 31_250_000n, note: "Bonus", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } });
@@ -314,5 +332,24 @@ describe("pay fixed in naira (Sui edition)", () => {
     await expect(letAgentTryAgain(t.db, owner, item.id, NOW)).rejects.toThrow();
     expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("week");
     expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ placement: "removed", payCode: "owner_skipped" });
+  });
+});
+
+describe("waiting pay follows a new amount, in every edition", () => {
+  it("a planned payment with no reason code yet is priced again too", async () => {
+    const item = await t.db.planItem.create({
+      data: { planId, kind: "wages", payeeId: "p_ada", payeeName: "Ada", forWhat: "Weekly pay", amountUsd: (50n * M).toString(), payout: JSON.stringify(sui(ADA)), placement: "in", payStatus: "planned" },
+    });
+    expect(item.payCode).toBeNull();
+    await updatePayeeDetails(t.db, owner, "p_ada", { name: "Ada", category: "staff", prices: [], recurring: { amountUsd: (60n * M).toString(), every: "week" } }, NOW);
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ amountUsd: "60000000", attempts: 1 });
+  });
+
+  it("an unclear try (transient) keeps its amount, so its replay never pays twice", async () => {
+    const item = await t.db.planItem.create({
+      data: { planId, kind: "wages", payeeId: "p_ada", payeeName: "Ada", forWhat: "Weekly pay", amountUsd: (50n * M).toString(), payout: JSON.stringify(sui(ADA)), placement: "in", payStatus: "waiting", payCode: "transient" },
+    });
+    await updatePayeeDetails(t.db, owner, "p_ada", { name: "Ada", category: "staff", prices: [], recurring: { amountUsd: (60n * M).toString(), every: "week" } }, NOW);
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ amountUsd: "50000000", attempts: 0 });
   });
 });

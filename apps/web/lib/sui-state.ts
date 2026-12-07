@@ -3,7 +3,7 @@ import { normalizeSuiAddress } from "@mysten/sui/utils";
 import type { Payee, Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
-import { formatNaira, nairaCeilingUnits, rateWords, suiNairaRate } from "./naira-pay";
+import { checkNairaRate, formatNaira, nairaCeilingUnits, rateWords, suiNairaRate } from "./naira-pay";
 import { isNairaPayout } from "./naira-payee";
 import { suiUsdcToken } from "./sui-network";
 import { suiOrderMax, suiOwnerCode } from "./sui-route";
@@ -85,6 +85,8 @@ export function suiOrdersFor(payees: Payee[], opts: { signed?: SuiChainState | n
         continue;
       }
       if (!opts.koboPerUsd) throw new Error(NEEDS_RATE);
+      // Never a ceiling at a rate far from the one the owner last signed for them (lib/naira-pay.ts checkNairaRate).
+      checkNairaRate(opts.koboPerUsd, old?.koboPerUsd ? BigInt(old.koboPerUsd) : null);
       orders[p.id] = { kind, max: nairaCeilingUnits(ngn, opts.koboPerUsd, usdc.decimals).toString(), ngn: ngn.toString(), koboPerUsd: opts.koboPerUsd.toString() };
       continue;
     }
@@ -140,6 +142,33 @@ async function writeSetting(db: PrismaClient, key: string, data: unknown) {
 /** The standing orders and time zone the owner last signed into the vault. */
 export const signedSuiState = (db: PrismaClient) => readSetting<SuiChainState>(db, SIGNED_KEY);
 export const saveSignedSuiState = (db: PrismaClient, state: SuiChainState) => writeSetting(db, SIGNED_KEY, state);
+
+/**
+ * Changes the record of what the owner signed without losing a change made meanwhile: `change` gets the record as it
+ * is now and returns the new one (or null to leave it), written only if nobody wrote it since it was read (a
+ * compare-and-set on the stored JSON); otherwise it is read again and `change` runs again. The record after.
+ */
+export async function updateSignedSuiState(db: PrismaClient, change: (now: SuiChainState | null) => SuiChainState | null, tries = 8): Promise<SuiChainState | null> {
+  for (let i = 0; i < tries; i++) {
+    const row = await db.setting.findUnique({ where: { key: SIGNED_KEY } });
+    const now = row ? (JSON.parse(row.value) as SuiChainState) : null;
+    const next = change(now);
+    if (next === null) return now;
+    const value = JSON.stringify(next);
+    if (row) {
+      const { count } = await db.setting.updateMany({ where: { key: SIGNED_KEY, value: row.value }, data: { value } });
+      if (count === 1) return next;
+    } else {
+      try {
+        await db.setting.create({ data: { key: SIGNED_KEY, value } });
+        return next;
+      } catch {
+        /* written meanwhile: read it again */
+      }
+    }
+  }
+  throw new Error("Bursr couldn't record your wallet's change just now. Refresh in a moment.");
+}
 
 export async function maybeSignedSuiState(db: PrismaClient): Promise<SuiMaybeSigned> {
   return (await readSetting<SuiMaybeSigned>(db, MAYBE_KEY)) ?? { payees: [], orders: [] };

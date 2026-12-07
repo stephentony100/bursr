@@ -5,6 +5,7 @@ import { normaliseAddress, PayoutSchema } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, parseUnits, rescale, USD_DECIMALS } from "./money";
 import { ownerHome } from "./home";
+import { NairaRateError } from "./naira-pay";
 import { buildPolicy, destinationFor, homeDestination } from "./policy";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
 import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateNow } from "./sui-state";
@@ -40,11 +41,17 @@ export async function pendingChanges(db: PrismaClient): Promise<PendingChanges |
   };
   // Sui edition: standing orders and the time zone live in the vault too, beside the policy.
   // Pay fixed in naira that has no signed ceiling yet is priced at today's rate; without one, the change is still shown.
-  const state = isSuiBackend(record.backend) ? await suiStateNow(db, business.rules, payees).catch(() => null) : null;
+  let rateProblem = "Bursr couldn't get today's naira rate. Try again in a moment.";
+  const state = isSuiBackend(record.backend)
+    ? await suiStateNow(db, business.rules, payees).catch((e) => {
+        if (e instanceof NairaRateError) rateProblem = e.message;
+        return null;
+      })
+    : null;
   const sui = !isSuiBackend(record.backend)
     ? null
     : !state
-      ? { lines: ["Regular pay in naira: Bursr couldn't get today's naira rate. Try again in a moment."], onlyTighter: false }
+      ? { lines: [`Regular pay in naira: ${rateProblem}`], onlyTighter: false }
       : suiStateChanges(
         { policy: want, state },
         { policy: have, state: await signedSuiState(db) },

@@ -56,14 +56,17 @@ export async function desiredPolicy(db: PrismaClient): Promise<Policy | null> {
 }
 
 /** Live mode: true when rules or payees changed since the owner last signed (Sui: standing orders and the time zone too). */
-export async function policyNeedsSigning(db: PrismaClient): Promise<boolean> {
+export async function policyNeedsSigning(db: PrismaClient, rate: () => Promise<bigint> = suiNairaRate): Promise<boolean> {
   const [want, have] = await Promise.all([desiredPolicy(db), getAccountRecord(db)]);
   if (!want || !have) return false;
   if (!isDeepStrictEqual(want, have.policy)) return true;
   if (!isSuiBackend(have.backend)) return false;
   const business = (await getBusiness(db))!;
   const names = { person: (id: string) => id, address: (a: string) => a };
-  const state = await suiStateNow(db, business.rules, await listPayees(db));
+  // Naira pay with no signed ceiling needs today's rate; without one there is certainly something to confirm, and the
+  // screens that ask (onboarding, welcome, spending rules) must never break over it.
+  const state = await suiStateNow(db, business.rules, await listPayees(db), new Date(), rate).catch(() => null);
+  if (!state) return true;
   return suiStateChanges({ policy: want, state }, { policy: have.policy, state: await signedSuiState(db) }, await maybeSignedSuiState(db), names).lines.length > 0;
 }
 
@@ -153,6 +156,11 @@ function cleanPayout(rules: Rules, payout: Payout): Payout {
  * the naira didn't change, its dollar figure stays as it was.
  */
 async function withNairaPay(rules: Rules, payout: Payout, recurring: Payee["recurring"], before?: Payee["recurring"]): Promise<Payee["recurring"]> {
+  // An older record of someone paid in naira with dollar pay: an edit that leaves the pay as it is (name, prices) keeps
+  // it working. Only setting or changing the pay asks for it in naira.
+  const samePay = before !== undefined && before !== null && recurring !== null && !before.amountNgn && !recurring.amountNgn &&
+    before.amountUsd === recurring.amountUsd && before.every === recurring.every && before.day === recurring.day;
+  if (samePay) return recurring;
   const problem = nairaPayProblem(rules, payout, recurring);
   if (problem) throw new Error(problem);
   if (!recurring?.amountNgn) return recurring;
@@ -263,7 +271,7 @@ export async function updatePayeeDetails(
   // Regular pay that is due but not sent yet follows the new amount (or goes, if the regular pay was removed).
   // A try with an unclear result (network trouble) keeps its amount, so its replay can never pay twice.
   const unsent = await db.planItem.findMany({
-    where: { payeeId: id, kind: "wages", placement: "in", payStatus: { in: ["planned", "waiting"] }, NOT: { payCode: "transient" }, plan: { status: { in: ["draft", "approved"] } } },
+    where: { payeeId: id, kind: "wages", placement: "in", payStatus: { in: ["planned", "waiting"] }, OR: [{ payCode: null }, { NOT: { payCode: "transient" } }], plan: { status: { in: ["draft", "approved"] } } },
   });
   for (const item of unsent) {
     if (!input.recurring) {

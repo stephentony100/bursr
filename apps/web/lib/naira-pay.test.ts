@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Rules } from "./domain";
 import { NAIRA_BANK } from "./naira-payee";
 import {
+  checkNairaRate,
   formatNaira,
   koboPerUsdFrom,
   mentionsNaira,
@@ -11,6 +12,7 @@ import {
   nairaQuote,
   nairaRateCardText,
   nairaToUsdMicros,
+  ownerMarkedDollars,
   parseNairaAmount,
   paysInNaira,
   suiNairaRate,
@@ -182,5 +184,51 @@ describe("today's rate", () => {
     vi.stubEnv("SUI_NETWORK", "testnet");
     vi.stubEnv("LINQ_MODE", "live");
     expect(await suiNairaRate()).toBe(PRACTICE_KOBO_PER_USD); // Linq has no testnet
+  });
+});
+
+describe("naira figures with letters after them", () => {
+  it("reads exactly k (thousand) and m (million), in integers", () => {
+    expect(nairaAmountsIn("Pay Ada ₦50k")).toEqual([NGN(50_000)]);
+    expect(nairaAmountsIn("Pay Ada ₦1.5m")).toEqual([NGN(1_500_000)]);
+    expect(nairaAmountsIn("Pay Ada 50k naira")).toEqual([NGN(50_000)]);
+    expect(parseNairaAmount("50k")).toBe(NGN(50_000));
+    expect(parseNairaAmount("₦2.25M")).toBe(NGN(2_250_000));
+  });
+
+  it("refuses anything else glued to the number: never ₦50 for ₦50k, ₦1.50 for ₦1.5bn, or ₦1 for ₦1e9", () => {
+    expect(nairaAmountsIn("Pay Ada ₦1e9")).toEqual([]);
+    expect(nairaAmountsIn("Pay Ada ₦50kg")).toEqual([]);
+    expect(nairaAmountsIn("Pay Ada ₦1.5bn")).toEqual([]);
+    expect(nairaAmountsIn("Pay Ada 50 thousand naira")).toEqual([]);
+    for (const bad of ["1e9", "50kg", "1.5bn", "50 k"]) expect(parseNairaAmount(bad)).toBeNull();
+  });
+});
+
+describe("dollars marked as dollars", () => {
+  it("only $ or 'dollars' / 'USD' next to the figure", () => {
+    expect(ownerMarkedDollars("Pay Ada $50", "50")).toBe(true);
+    expect(ownerMarkedDollars("Pay Ada 50 dollars", "50")).toBe(true);
+    expect(ownerMarkedDollars("Pay Ada $1,250.50", "1250.50")).toBe(true);
+    expect(ownerMarkedDollars("Pay Ada 50 USD", "50.00")).toBe(true);
+    expect(ownerMarkedDollars("Pay Ada 50 thousand naira", "50")).toBe(false);
+    expect(ownerMarkedDollars("Pay Ada 50k naira", "50")).toBe(false);
+    expect(ownerMarkedDollars("Pay Ada $500", "50")).toBe(false);
+  });
+});
+
+describe("the naira rate must be sane before anything is priced or signed at it", () => {
+  it("₦500–₦5,000 per $1", () => {
+    expect(() => checkNairaRate(RATE(1_600))).not.toThrow();
+    expect(() => checkNairaRate(RATE(499))).toThrow(/can't be right/);
+    expect(() => checkNairaRate(RATE(16))).toThrow(/can't be right/); // a decimal slip
+    expect(() => checkNairaRate(RATE(5_001))).toThrow(/can't be right/);
+  });
+
+  it("within half to double the rate the owner last signed for that person", () => {
+    expect(() => checkNairaRate(RATE(1_500), RATE(1_600))).not.toThrow();
+    expect(() => checkNairaRate(RATE(3_200), RATE(1_600))).not.toThrow();
+    expect(() => checkNairaRate(RATE(3_201), RATE(1_600))).toThrow(/too far/);
+    expect(() => checkNairaRate(RATE(799), RATE(1_600))).toThrow(/too far/);
   });
 });

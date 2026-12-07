@@ -1365,6 +1365,87 @@ describe("rate_update: naira pay whose rate moved past the signed ceiling", () =
     await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/Confirm your changes first/);
   });
 
+  const signedChi = async () => JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!.value).orders[ids.chi];
+  async function preparedRate() {
+    const item = await parkedForRate();
+    rate.koboPerUsd = 150_000n;
+    const p = await prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id });
+    return { item, p };
+  }
+
+  it("a stale 'Pay it': the person removed between prepare and send sends nothing, and can't come back as signed", async () => {
+    const { item, p } = await preparedRate();
+    await t.db.payee.update({ where: { id: ids.chi }, data: { removedAt: new Date() } });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow("You removed this person, so nothing was sent.");
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await signedChi()).toEqual({ kind: 1, max: "157500000", ngn: "24000000", koboPerUsd: "160000" });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "waiting", payCode: "owner:rate" });
+    // The approval is gone.
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/ran out of time/);
+  });
+
+  it("a stale 'Pay it': their naira changed, or the wallet's rules were confirmed, between prepare and send: nothing sent", async () => {
+    const first = await preparedRate();
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "30000000", every: "month" }) } });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: first.p.correlationId, signature: await sign(first.p) })).rejects.toThrow(/Something changed since you pressed Pay it/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "24000000", every: "month" }) } });
+    const p2 = await prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: first.item.id });
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+    await confirm("rules_update");
+    h.executeSigned.mockReset();
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p2.correlationId, signature: await sign(p2) })).rejects.toThrow(/Something changed/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("a rate far from the one the owner signed, or not a sane rate at all, signs nothing", async () => {
+    const item = await parkedForRate();
+    rate.koboPerUsd = 400_000n; // ₦4,000 per $1: more than double the ₦1,600 signed
+    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/too far from/);
+    rate.koboPerUsd = 16_000n; // ₦160 per $1: a decimal slip
+    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/can't be right/);
+    // A new naira amount at a crazy rate isn't signed either: the change says why and waits.
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "30000000", every: "month" }) } });
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(/can't be right/);
+    expect((await pendingChanges(t.db))!.lines).toEqual([expect.stringMatching(/^Regular pay in naira: .*can't be right/)]);
+  });
+
+  it("the record of what was signed is written only over what it replaced: a change landing meanwhile isn't lost", async () => {
+    const { item, p } = await preparedRate();
+    // While the vault takes the new ceiling, Bursr's record of Chi moves on (another approval landed).
+    h.executeSigned.mockImplementationOnce(async () => {
+      const row = (await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!;
+      const st = JSON.parse(row.value);
+      st.orders[ids.chi] = { ...st.orders[ids.chi], max: "157500001" };
+      await t.db.setting.update({ where: { key: "sui_signed" }, data: { value: JSON.stringify(st) } });
+      return done(digestOf(p));
+    });
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    expect((await signedChi()).max).toBe("157500001"); // not overwritten
+    // Not relied on: their order may or may not be the new one, so the owner confirms again, and the payment stays theirs.
+    const maybe = JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_maybe_signed" } }))!.value);
+    expect(maybe.orders).toContain(ids.chi);
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payCode: "owner:rate" });
+  });
+
+  it("a rules_update prepared before a 'Pay it' landed keeps the newer naira ceiling the vault holds", async () => {
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+    const rules = await prepareSuiOwnerTx(t.db, owner, "rules_update");
+    expect(decode(rules).calls.map((c) => c.fn)).toEqual(["set_order"]); // Ada only
+    const { p } = await preparedRate();
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    land(p);
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(rules)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: rules.correlationId, signature: await sign(rules) });
+    land(rules);
+    expect(await signedChi()).toEqual({ kind: 1, max: "168000000", ngn: "24000000", koboPerUsd: "150000" });
+    const signed = JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!.value);
+    expect(signed.orders[ids.ada]).toEqual({ kind: 0, max: "250000000" });
+    expect(await policyNeedsSigning(t.db)).toBe(false);
+  });
+
   it("refuses someone who isn't the business's owner", async () => {
     const item = await parkedForRate();
     await expect(prepareSuiOwnerTx(t.db, strangerSession, "rate_update", { itemId: item.id })).rejects.toThrow();
