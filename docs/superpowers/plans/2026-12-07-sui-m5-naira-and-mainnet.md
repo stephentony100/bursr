@@ -29,8 +29,8 @@
 - The Stellar edition is unchanged (the spec puts it out of scope).
 - **The Linq order is created only right before paying,** because of the 10-minute window, and its `idempotencyKey` is the plan item's payment key, so a retry returns the same order. Bursr checks `chain === "sui"`, the `coinType`, a valid `0x` `walletAddress`, and that `amountNGN` equals the naira asked for, before any money moves.
 
-## Owner decisions this plan assumes (confirm on approval)
-1. **Naira in for a Sui wallet:** see the question asked with this plan.
+## Owner decisions (approved 7 Dec 2026)
+1. **Naira in for a Sui wallet goes through NEAR Intents.** Linq delivers USDC on Stellar to Bursr's Stellar account; Bursr then swaps it with 1Click, Stellar USDC to Sui USDC, delivered to the vault. Bursr holds no float, and the owner sees the conversion fee before paying.
 2. **Bursr's naira fee on Sui:** the same as Stellar, 0.5% plus a one-time $0.50 setup.
    - Cash-out: paid in the same approval, to a Bursr Sui earnings address.
    - Paying people in naira: the fee is added to the owner's approval for one-offs. For the agent's regular naira pay, the earnings address is put on the wallet's approved list at setup, so the agent can pay the fee with `vault::pay`.
@@ -78,7 +78,13 @@
 - **Tests.**
 
 ### Task 5: Naira in for a Sui wallet
-Build whichever way the owner picks (decision 1). In practice mode, a simulated top-up.
+Built via NEAR Intents (decision 1):
+1. A Linq onramp order delivers to Bursr's Stellar fee account (as in the Stellar edition).
+2. Once it lands, a 1Click quote is fetched: Stellar USDC → Sui USDC, recipient = the vault, refund to Bursr's Stellar account. It is checked like the M4 quotes (recipient, asset, amount, https, saved signature).
+3. The fee account pays the 1Click deposit address.
+4. Status is followed until the money reaches the vault.
+
+The owner sees "₦50,000 → $X added" with the conversion fee shown before paying. Mainnet only. In practice mode, a simulated top-up.
 
 ### Task 6: Practice mode for naira on Sui testnet
 A simulated Linq for the Sui edition on testnet:
