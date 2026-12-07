@@ -274,7 +274,7 @@ export async function updatePayeeDetails(
 }
 
 /** Changing where a payee is paid starts a 48-hour hold on that payee. */
-export async function changePayout(db: PrismaClient, owner: OwnerSession, id: string, payout: Payout, now = new Date()) {
+export async function changePayout(db: PrismaClient, owner: OwnerSession, id: string, payout: Payout, now = new Date(), opts: { account?: AgentAccount } = {}) {
   const business = await assertOwner(db, owner);
   const clean = cleanPayout(business.rules, payout);
   const before = await db.payee.findUniqueOrThrow({ where: { id } });
@@ -289,15 +289,20 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
       data: { payout: JSON.stringify(clean), quote: null, neededUsd: null, quoteError: null },
     });
     // A payment that failed is tried again at the new address: changing where they're paid is the owner's fix.
-    // New request bodies get new idempotency keys (nothing went out under the old ones).
-    const failed = await db.planItem.findMany({ where: { payeeId: id, placement: "in", payStatus: { in: ["failed", "refunded"] } }, select: { id: true, planId: true } });
-    if (failed.length) {
+    // New request bodies get new idempotency keys (nothing went out under the old ones). Never one delivered to the
+    // wrong details (lib/pay.ts DELIVERY_MISMATCH): that money left, and the owner handles it.
+    const failed = await db.planItem.findMany({
+      where: { payeeId: id, placement: "in", payStatus: { in: ["failed", "refunded"] }, OR: [{ payCode: null }, { NOT: { payCode: "delivery_mismatch" } }] },
+    });
+    const reset = await notPaidAfterAll(db, failed, now, opts);
+    if (reset.length) {
       await db.planItem.updateMany({
-        where: { id: { in: failed.map((f) => f.id) } },
+        where: { id: { in: reset.map((f) => f.id) }, payStatus: { in: ["failed", "refunded"] } },
         data: { payout: JSON.stringify(clean), payStatus: "planned", payReason: null, payCode: null, retryAt: null, attempts: { increment: 1 }, quote: null, neededUsd: null, quoteError: null },
       });
-      await db.plan.updateMany({ where: { id: { in: failed.map((f) => f.planId) }, status: "done" }, data: { status: "approved" } });
     }
+    const reopened = [...new Set(failed.map((f) => f.planId))];
+    if (reopened.length) await db.plan.updateMany({ where: { id: { in: reopened }, status: "done" }, data: { status: "approved" } });
     // Live: the new address isn't payable until the owner's wallet confirms it, so the agent waits for that
     // (confirming trusts them again: lib/trust.ts) instead of being refused by the account.
     if (isLiveBackend((await getAccountRecord(db))?.backend)) await db.payee.update({ where: { id }, data: { trustedAt: null } });
@@ -313,6 +318,36 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
   );
   await applyToSimulatedAccount(db);
   return { hold: paidBefore };
+}
+
+/**
+ * Sui: of these failed (or refunded) payments, the ones that may be moved to a new key. A failed one's CURRENT key is
+ * asked of the vault first (an unclear try may have gone through after all): used, it is marked sent (lib/pay.ts
+ * settleLandedTry); unreadable, it stays failed, to be tried again by the owner later. A refunded one's money came
+ * back, so it may be. Other editions: all of them, as before. `account` is for tests.
+ */
+async function notPaidAfterAll<T extends { id: string; payStatus: string; payeeName: string; forWhat: string; amountUsd: string; payout: string }>(
+  db: PrismaClient,
+  items: T[],
+  now: Date,
+  opts: { account?: AgentAccount },
+): Promise<T[]> {
+  // Only a set-up vault ("sui", not "sui-pending") can have paid anything.
+  if (!items.some((i) => i.payStatus === "failed") || (await getAccountRecord(db))?.backend !== "sui") return items;
+  // Loaded here: lib/pay.ts and the account reach back into this file through lib/plans.ts and lib/store.ts.
+  const [{ settleLandedTry }, { agentAccount }] = await Promise.all([import("./pay"), import("./agent-account")]);
+  const account = opts.account ?? (await agentAccount(db));
+  const out: T[] = [];
+  for (const i of items) {
+    if (i.payStatus !== "failed") {
+      out.push(i);
+      continue;
+    }
+    const words = { id: i.id, payeeName: i.payeeName, forWhat: i.forWhat, amountUsd: BigInt(i.amountUsd), payout: PayoutSchema.nullable().parse(JSON.parse(i.payout)) };
+    const landed = await settleLandedTry(db, account, words, now, { always: true });
+    if (landed === null) out.push(i);
+  }
+  return out;
 }
 
 /**

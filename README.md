@@ -25,7 +25,9 @@ On chain:
 - Every business gets its own vault from it. Example: [`CDEXU3PY…EKPWUJE`](https://stellar.expert/explorer/public/contract/CDEXU3PYGDVMGKBEH4K6LSOKDQ2B6QOFFZE3VRWEBZ3SLJUISEKPWUJE). Its read-only `status` call returns its owner (the owner's passkey account `CD5W7UJU…7I5EEB`, not Bursr), the agent's key, the limits ($2 per payment, $5 a week), the $500 cap and the token:
 
 ```
-stellar contract invoke --id CDEXU3PYGDVMGKBEH4K6LSOKDQ2B6QOFFZE3VRWEBZ3SLJUISEKPWUJE \n  --rpc-url https://mainnet.sorobanrpc.com --network-passphrase "Public Global Stellar Network ; September 2015" \n  --source-account <any funded mainnet key> --send=no -- status
+stellar contract invoke --id CDEXU3PYGDVMGKBEH4K6LSOKDQ2B6QOFFZE3VRWEBZ3SLJUISEKPWUJE \
+  --rpc-url https://mainnet.sorobanrpc.com --network-passphrase "Public Global Stellar Network ; September 2015" \
+  --source-account <any funded mainnet key> --send=no -- status
 ```
 
 Steps on mainnet (real money):

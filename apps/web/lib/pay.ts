@@ -21,6 +21,7 @@ import {
   isSuiOwnerCode,
   isSuiOwnerPayingCode,
   SUI_NOT_YET,
+  SUI_OWNER_CODE,
   SUI_OWNER_PAYING,
   sameAddressOn,
   suiOwnerCode,
@@ -443,9 +444,10 @@ export async function payItem(
             : new Date(now.getTime() + (p.kind === "funds" ? 2 : 10) * MINUTE);
     const status = giveUp ? ("failed" as const) : ("waiting" as const);
     const message = giveUp && p.kind === "transient" ? `I tried ${nextAttempts} times and it still didn't go through. ${p.message}` : p.message;
-    // The agent's own try (planned, waiting, or its own "paying"), never a claim the owner made meanwhile.
+    // The agent's own try (planned, waiting, or its own "paying"), never a claim the owner made meanwhile, nor a
+    // payment parked with the owner (Sui: lib/sui-route.ts), which only the owner's own action releases.
     const { count } = await db.planItem.updateMany({
-      where: { id: item.id, ...AGENT_MAY_HAND_OVER },
+      where: { id: item.id, ...AGENT_MAY_HAND_OVER, AND: [{ OR: [{ payCode: null }, { NOT: { payCode: { startsWith: SUI_OWNER_CODE } } }] }] },
       data: { payStatus: status, payReason: message, payCode: p.kind, attempts: nextAttempts, retryAt: giveUp ? null : retryAt, neededUsd: p.kind === "funds" && needed !== null ? needed.toString() : null },
     });
     if (count === 0) return statusNow(db, item.id);
@@ -586,7 +588,14 @@ export async function payItem(
     if (isSui) {
       const landed = await settleLandedTry(db, account, item, now);
       if (landed === "sent") return "sent";
-      if (landed === "unsure") return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+      if (landed === "unsure") {
+        const until = new Date(now.getTime() + 5 * MINUTE);
+        // Parked with the owner meanwhile (another run): it stays theirs, never made "transient" (that would hand it
+        // back to the agent). Only when to ask again moves.
+        const parked = await db.planItem.updateMany({ where: { id: item.id, payStatus: "waiting", payCode: { startsWith: SUI_OWNER_CODE } }, data: { retryAt: until } });
+        if (parked.count > 0) return "waiting";
+        return stop({ kind: "transient", message: UNSURE, definite: false, until });
+      }
     }
     // Sui keeps the key even on these: the vault was just asked about it, and only the owner's own action moves it on.
     const suiKeep = isSui ? ({ keepKey: true } as const) : {};

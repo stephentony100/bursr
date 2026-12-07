@@ -314,7 +314,7 @@ Record each decision with date, reason and the doc line relied on.
   **Testnet results:**
   - App live check (`npm run sui:app:e2e`): 17/17, with suiscan.xyz links on every step (task 7 report).
   - Contract: 93 Move tests pass (`npm run vault:sui:test`).
-  - Full web suite, run with the crash-tolerant runner after the final-review fixes (7 Dec): 990/990 (92 files). `tsc --noEmit -p apps/web` and `npm run lint -w apps/web` both clean.
+  - Full web suite, run with the crash-tolerant runner after the final-review fixes (7 Dec): 997/997 (92 files). `tsc --noEmit -p apps/web` and `npm run lint -w apps/web` both clean.
 
   **Mainnet-milestone follow-ups (not built in this milestone):**
   - An owner action to re-pay a refunded cross-chain week through a fresh, checked 1Click quote (today a refunded week is parked for the owner with a plain explanation, but there's no automated re-quote path).
@@ -322,6 +322,7 @@ Record each decision with date, reason and the doc line relied on.
   - Keep 1Click's own destination-chain explorer URL (`Outcome.txUrl`) so a cross-chain receipt links the destination transaction, not only the Sui withdrawal.
   - The locks are per **process**, not cross-process: the setup lock, the sweep lock around `shieldArrivals()`, the daily fee locks (`withFeeLock`, `apps/web/lib/sui.ts`) and the owner's pending approvals. Fine for the single app instance the Sui edition runs as today, but they would need to move into the database before running more than one instance.
   - A try cut short (the process stopped while a payment was "paying") used to stay "paying" for ever; fixed in the final review with the lease above.
+  - Changing someone's payout used to reset all their failed payments to a new key. Now (final review, 7 Dec) one delivered to the wrong details is never reset, and on Sui each failed one's current key is asked of the vault first: used means sent, unreadable leaves it failed (`changePayout`, `apps/web/lib/owner-actions.ts`). A payment parked with the owner keeps its `owner:*` code even when the vault can't be asked; only its `retryAt` moves.
   - 0.5 test USDC is left in a test vault from the first `sui:app:e2e` run (run 1 stopped before its withdraw step). Test money only; nothing to recover.
   - A business owner changing their time zone around a period boundary can expose roughly 3 days' worth of standing-order keys to the daily fee budget; recorded as an accepted risk, not fixed, the same way the 4 Dec decisions recorded the related period-boundary risks.
   - The `UpgradeCap` must be destroyed (`make_immutable`) before any deposit touches a mainnet vault, per the 4 Dec mainnet checklist; this milestone did not touch mainnet, so it remains to do.

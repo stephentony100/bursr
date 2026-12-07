@@ -1,9 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAccount, ActionOutcome, ActionRequest } from "./agent-account";
 import type { Payout } from "./domain";
-import { PAYING_LEASE_MS, payItem, reclaimStuckPays, waitForOwner } from "./pay";
+import { holdSuiItem, PAYING_LEASE_MS, payItem, reclaimStuckPays, waitForOwner } from "./pay";
 import { telegramOwnerSession } from "./owner";
-import { retryPayment } from "./owner-actions";
+import { changePayout, retryPayment } from "./owner-actions";
 import { getPlan, type PlanItemView } from "./plans";
 import type { quotePayout } from "./quotes";
 import { suiUsdcToken } from "./sui-network";
@@ -562,6 +562,99 @@ describe("a try cut short (the process stopped while the payment was 'paying')",
     await t.db.planItem.update({ where: { id: item.id }, data: { payCode: null } });
     expect(await reclaimStuckPays(t.db, stellar, LATER)).toEqual({ sent: 0, back: 0 });
     expect((await row(item.id)).payStatus).toBe("paying");
+  });
+});
+
+describe("changing someone's payout never re-pays money that may already have left the wallet", () => {
+  const owner = () => telegramOwnerSession(`sui:${OWNER}`);
+  async function failedBen(payCode: string | null = "final") {
+    const item = await planItem({ kind: "one_off", payeeId: "p_ben", payeeName: "Ben", payout: sui(BEN), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "failed", payCode, payReason: "Blocked.", attempts: 1 } });
+    return item;
+  }
+
+  it("a payment delivered to the wrong details isn't reset: it stays failed for the owner", async () => {
+    const item = await failedBen("delivery_mismatch");
+    const { account } = fakeAccount();
+    const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => null);
+    account.alreadyPaid = alreadyPaid;
+    await changePayout(t.db, owner(), "p_ben", sui(CY), WED, { account });
+    expect(alreadyPaid).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "failed", payCode: "delivery_mismatch", attempts: 1, payout: JSON.stringify(sui(BEN)) });
+  });
+
+  it("a failed payment whose current key was used is marked sent (to the old address), not reset under a new key", async () => {
+    const item = await failedBen();
+    const { account } = fakeAccount();
+    const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => "already-paid:k1");
+    account.alreadyPaid = alreadyPaid;
+    await changePayout(t.db, owner(), "p_ben", sui(CY), WED, { account });
+    expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:withdraw:1`);
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 1, payout: JSON.stringify(sui(BEN)), references: JSON.stringify(["already-paid:k1"]) });
+  });
+
+  it("a normal failed payment is still tried again at the new address, under a new key", async () => {
+    const item = await failedBen();
+    const { account } = fakeAccount();
+    await changePayout(t.db, owner(), "p_ben", sui(CY), WED, { account });
+    expect(await row(item.id)).toMatchObject({ payStatus: "planned", payCode: null, attempts: 2, payout: JSON.stringify(sui(CY)) });
+  });
+
+  it("the wallet can't say: it stays failed (never reset while it may have been paid)", async () => {
+    const item = await failedBen();
+    const { account } = fakeAccount();
+    account.alreadyPaid = async () => {
+      throw new Error("timed out");
+    };
+    await changePayout(t.db, owner(), "p_ben", sui(CY), WED, { account });
+    expect(await row(item.id)).toMatchObject({ payStatus: "failed", attempts: 1, payout: JSON.stringify(sui(BEN)) });
+    expect((await t.db.payee.findUniqueOrThrow({ where: { id: "p_ben" } })).payout).toBe(JSON.stringify(sui(CY)));
+  });
+});
+
+describe("a payment parked with the owner keeps its code when the wallet can't be asked", () => {
+  const offline = () => {
+    const { account, execute } = fakeAccount();
+    const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => {
+      throw new Error("timed out");
+    });
+    account.alreadyPaid = alreadyPaid;
+    return { account, execute, alreadyPaid };
+  };
+
+  it("parked as owner:*: payItem and holdSuiItem leave it with the owner", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: "owner:unlisted", payReason: "Pay it yourself." } });
+    const { account, execute } = offline();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+    await holdSuiItem(t.db, account, item, { via: "owner", kind: "unlisted", reason: "Pay it yourself." }, WED);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", payReason: "Pay it yourself." });
+  });
+
+  it("parked by another run while this one asked the wallet: keeps owner:*, only when to ask again moves", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "waiting", payCode: "transient" } });
+    const { account } = offline();
+    account.alreadyPaid = async () => {
+      await t.db.planItem.update({ where: { id: item.id }, data: { payCode: "owner:unlisted", payReason: "Pay it yourself." } });
+      throw new Error("timed out");
+    };
+    const view = (await getPlan(t.db, (await row(item.id)).planId))!.items[0];
+    expect(await payItem(t.db, account, view, noQuote, WED)).toBe("waiting");
+    const r = await row(item.id);
+    expect(r).toMatchObject({ payStatus: "waiting", payCode: "owner:unlisted", payReason: "Pay it yourself.", attempts: 0 });
+    expect(r.retryAt!.getTime()).toBeGreaterThan(WED.getTime());
+  });
+
+  it("being paid by the owner (owner_paying:*): untouched, its claim's lease included", async () => {
+    const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
+    const until = new Date(WED.getTime() + 5 * 60_000);
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: "owner_paying:unlisted|c0ffee|", retryAt: until } });
+    const { account } = offline();
+    await payItem(t.db, account, item, noQuote, WED);
+    expect(await reclaimStuckPays(t.db, account, new Date(until.getTime() + PAYING_LEASE_MS))).toEqual({ sent: 0, back: 0 });
+    expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: "owner_paying:unlisted|c0ffee|", retryAt: until });
   });
 });
 
