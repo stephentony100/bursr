@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- fakes that reach into the Sui SDK client and its transaction builder internals (resolver data, call arguments), which the tests only poke at */
 import { Transaction } from "@mysten/sui/transactions";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
-import { ObjectError, TransactionError } from "@mysten/sui/client";
+import { ObjectError, SimulationError, TransactionError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
@@ -19,6 +19,7 @@ import {
   sponsorChargeOf,
   sponsorSpentToday,
   buildAgentSponsored,
+  simulateSponsored,
   SUI_SWEEP_MAX_PAGES,
   SUI_DAILY_SWEEP_BUDGET,
   dailySweepBudget,
@@ -117,6 +118,8 @@ function fakeClient(
     getTransaction?: () => Promise<unknown>;
     /** Pages of coins at the vault's address, read with a cursor (instead of `coins`). */
     pages?: Coin[][];
+    /** What the resolver throws while building: the real gRPC client simulates there and throws SimulationError. */
+    resolveThrows?: Error;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -139,6 +142,7 @@ function fakeClient(
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         calls.push({ method: "resolve", args: null });
+        if (opts.resolveThrows) throw opts.resolveThrows;
         data.gasData.price ??= "1000";
         data.expiration ??= {
           $kind: "ValidDuring",
@@ -277,6 +281,41 @@ describe("buildSponsored", () => {
   });
 
   const failedSim = (error: unknown) => ({ $kind: "FailedTransaction", FailedTransaction: { digest: "SIM", status: { success: false, error } } });
+
+  // The real gRPC client simulates while it builds (testnet, M4 Task 7): a refusal surfaces as the SDK's
+  // SimulationError from tx.build, before Bursr's own simulation. It must read the same as one from that simulation.
+  const atBuild = (executionError: unknown) =>
+    new SimulationError("Transaction resolution failed: MoveAbort in 1st command, abort code: 14", { executionError: executionError as never });
+  const abortAtBuild = (code: string) =>
+    atBuild({ $kind: "MoveAbort", message: "abort", command: 0, MoveAbort: { abortCode: code, location: { package: suiNetwork().packageId, module: "vault", functionName: "agent_spend" } } });
+
+  it("refuses, without signing, what the vault turns down while the network builds it (SimulationError)", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: abortAtBuild("9") }).client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.code).toBe(9);
+    expect(err.message).toBe("Not enough money in your Bursr wallet.");
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("at build, too little gas is SuiFeeTooHigh and any other failure is the plain 'wouldn't accept'; other build errors pass through", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const gas = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InsufficientGas", Unknown: null }) }).client, sponsor }).catch((e) => e);
+    expect(gas).toBeInstanceOf(SuiFeeTooHigh);
+    const other = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InputObjectDeleted", Unknown: null }) }).client, sponsor }).catch((e) => e);
+    expect(other.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+    expect(other).not.toBeInstanceOf(SuiVaultRefusal);
+    // Not a simulation (the network couldn't be reached): thrown as it was, so callers still treat it as "not sent, try again".
+    const down = new Error("connect ECONNREFUSED");
+    expect(await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: down }).client, sponsor }).catch((e) => e)).toBe(down);
+  });
+
+  it("simulateSponsored (the agent's preview) reads a refusal at build the same way", async () => {
+    const err = await simulateSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: abortAtBuild("14") }).client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.code).toBe(14);
+  });
 
   it("a simulation that runs out of gas means too much for one approval (SuiFeeTooHigh), not a refusal", async () => {
     const sponsor = Ed25519Keypair.generate();
@@ -958,6 +997,20 @@ describe("buildAgentSponsored: the agent's one door", () => {
     const { client } = fakeClient();
     const err = await buildAgentSponsored(tx, OWNER, A(), { client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err.cause.message).toMatch(/package/);
+  });
+
+  it("a vault refusal while building (code 14, the week already paid) is a SuiVaultRefusal: nothing signed, nothing held", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const executionError = { $kind: "MoveAbort", message: "abort", command: 0, MoveAbort: { abortCode: "14", location: { package: suiNetwork().packageId, module: "vault", functionName: "agent_spend" } } };
+    const { client } = fakeClient({ resolveThrows: new SimulationError("Transaction resolution failed", { executionError: executionError as never }) });
+    const err = await buildAgentSponsored(agentTx("pay_order"), OWNER, A(), { client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiVaultRefusal);
+    expect(err.code).toBe(14);
+    expect(sign).not.toHaveBeenCalled();
+    // Nothing of today's allowance is held by it: the whole allowance is still there.
+    const hold = await sponsorBudgetCheck(A(), dailyFeeBudget());
+    hold.release();
   });
 
   it("refuses the sponsor as the agent", async () => {

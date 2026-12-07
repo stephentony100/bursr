@@ -1,5 +1,5 @@
 import { SuiGrpcClient } from "@mysten/sui/grpc";
-import { ObjectError, TransactionError, type SuiClientTypes } from "@mysten/sui/client";
+import { ObjectError, SimulationError, TransactionError, type SuiClientTypes } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
@@ -344,15 +344,35 @@ const OUT_OF_GAS = /insufficient\s*gas|gas budget|out of gas/i;
 /** Why a simulation failed, in the owner's words: the vault's refusal, too big for one approval's fee, or not accepted. Always throws. */
 function simulationRefused(result: AnyResult & { $kind: "FailedTransaction" }, ceiling: bigint): never {
   const failed = result.FailedTransaction;
-  const error = failed.status.success ? null : failed.status.error;
+  refusedFor(failed.status.success ? null : failed.status.error, failed.digest, ceiling);
+}
+
+function refusedFor(error: SuiClientTypes.ExecutionError | null, digest: string, ceiling: bigint): never {
   const abort = error ? vaultAbort(error) : null;
   if (abort) {
     const refusal = refusalForSuiVaultError(abort.code);
-    throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason);
+    throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, digest, refusal.reason);
   }
   const name = error && error.$kind !== "Unknown" ? JSON.stringify(error) : "";
   if (OUT_OF_GAS.test(`${error?.message ?? ""} ${name}`)) throw new SuiFeeTooHigh(ceiling);
   throw new Error("The network wouldn't accept this change. Nothing was sent.", { cause: new Error(error?.message ?? "unknown error") });
+}
+
+/**
+ * tx.build, reading a failure the way simulationRefused does. The gRPC client simulates while it builds (its resolver
+ * has the network fill the transaction in) and throws the SDK's SimulationError when it would fail, so a vault refusal
+ * (a week already paid, not enough money, a key already used) surfaces here, before Bursr's own simulation: read the
+ * same way, it is a SuiVaultRefusal, never "couldn't reach the network". Anything else is thrown as it was. Seen live
+ * on testnet (M4 Task 7): without this, the vault's code 14 reached the agent as a network error.
+ */
+async function buildReading(tx: Transaction, client: SuiGrpcClient, what: string, ceiling: bigint): Promise<Uint8Array> {
+  try {
+    return await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, what);
+  } catch (err) {
+    // No digest: the network refused it before there was a transaction to name.
+    if (err instanceof SimulationError && err.executionError) refusedFor(err.executionError, "", ceiling);
+    throw err;
+  }
 }
 
 /**
@@ -530,7 +550,7 @@ async function buildAndSponsor(
   tx.setGasPayment([]); // pay from the sponsor's SUI address balance, no gas coins
   const ceiling = maxSponsoredGas();
   tx.setGasBudget(ceiling);
-  const draft = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
+  const draft = await buildReading(tx, client, "prepare the transaction", ceiling);
 
   // What it would cost: simulate (a stand-in gas coin, so the sponsor's balance doesn't limit the estimate), then +30%.
   const simulated = await withTimeout(
@@ -544,7 +564,7 @@ async function buildAndSponsor(
   const estimate = ((BigInt(used.computationCost) + BigInt(used.storageCost)) * GAS_MARGIN_TENTHS + 9n) / 10n;
   if (estimate > ceiling) throw new SuiFeeTooHigh(estimate);
   tx.setGasBudget(estimate);
-  const bytes = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
+  const bytes = await buildReading(tx, client, "prepare the transaction", ceiling);
 
   // Check what is about to be signed, after the network filled in the rest.
   checkBeforeSigning(Transaction.from(bytes).getData(), sender, sponsorAddress, onlyCalls);
@@ -622,7 +642,7 @@ export async function simulateSponsored(tx: Transaction, sender: string, options
   tx.setGasPayment([]);
   const ceiling = maxSponsoredGas();
   tx.setGasBudget(ceiling);
-  const bytes = await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, "prepare the transaction");
+  const bytes = await buildReading(tx, client, "prepare the transaction", ceiling);
   const simulated = await withTimeout(
     client.core.simulateTransaction({ transaction: bytes, include: { effects: true }, doGasSelection: false } as never),
     BUILD_TIMEOUT_MS,
