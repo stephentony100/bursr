@@ -40,6 +40,7 @@ import {
 import { chat, confirmCard, type ChatReply, type ChatTurn } from "@/lib/agent/chat";
 import { clearChat, markCardDone, saveChatTurn } from "@/lib/chat-log";
 import { runAgent } from "@/lib/agent/engine";
+import { paydayRunWords } from "@/lib/agent/payday-words";
 import { followPayments, kickAgent } from "@/lib/agent/loop";
 import { payApprovedPlan } from "@/lib/pay";
 import { prepareWeeklyPlan } from "@/lib/plans";
@@ -443,13 +444,7 @@ export async function runPaydayNowAction(): Promise<FormResult> {
     followPayments();
     revalidatePath("/", "layout");
     if (!r.ran) return r.note ?? "The agent is busy; try again in a moment.";
-    const parts = [
-      r.sent ? `sent ${r.sent}` : "",
-      r.waiting ? `${r.waiting} waiting (it will retry)` : "",
-      r.needsOwner ? `${r.needsOwner} need your OK` : "",
-      r.failed ? `${r.failed} need you` : "",
-    ].filter(Boolean);
-    return parts.length ? `The agent ${parts.join(", ")}. See what it did below.` : "Nothing is due yet. The agent will pay each payment on its day.";
+    return paydayRunWords(r);
   });
 }
 

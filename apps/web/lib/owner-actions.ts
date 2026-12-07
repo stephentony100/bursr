@@ -325,6 +325,8 @@ export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId
   const item = await db.planItem.findUnique({ where: { id: itemId }, include: { plan: true } });
   if (!item || item.placement !== "in" || !["failed", "refunded", "waiting"].includes(item.payStatus)) throw new Error("This payment can't be tried again.");
   if (isSuiOwnerCode(item.payCode)) throw new Error("Use 'Pay it yourself' for this one.");
+  // Delivered to details other than the saved ones (lib/pay.ts DELIVERY_MISMATCH): never tried again.
+  if (item.payCode === "delivery_mismatch") throw new Error("This payment went to different details than the ones you saved, so it can't be tried again. Check this person's details, then add a new payment.");
   if (amountUsd !== undefined && amountUsd <= 0n) throw new Error("The amount must be more than zero.");
   // Only a set-up vault ("sui", not "sui-pending") can have paid anything.
   if (item.payStatus !== "refunded" && (await getAccountRecord(db))?.backend === "sui") {
@@ -341,8 +343,9 @@ export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId
   }
   const payee = item.payeeId ? await getPayee(db, item.payeeId) : null;
   if (item.kind !== "fee" && !payee) throw new Error("This person isn't on your list any more. Add them again to pay them.");
-  await db.planItem.update({
-    where: { id: itemId },
+  // Only as it was read: if the agent took it, or anything else changed it meanwhile, the key isn't moved on.
+  const { count } = await db.planItem.updateMany({
+    where: { id: itemId, payStatus: item.payStatus, payCode: item.payCode, attempts: item.attempts },
     data: {
       payStatus: "planned",
       payReason: null,
@@ -356,6 +359,7 @@ export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId
       quoteError: null,
     },
   });
+  if (count === 0) throw new Error("This payment changed while you were asking to try it again. Have a look at it again.");
   if (item.plan.status === "done") await db.plan.update({ where: { id: item.planId }, data: { status: "approved" } });
   await audit(db, owner, "plan_item_approved", `You asked the agent to try paying ${item.payeeName} again${amountUsd !== undefined ? ` (${formatUsd(amountUsd)})` : ""}`, { itemId });
 }

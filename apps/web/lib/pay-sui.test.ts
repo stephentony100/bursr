@@ -430,6 +430,29 @@ describe("payItem, Sui edition", () => {
       expect(await row(other.id)).toMatchObject({ payStatus: "waiting", attempts: 0 });
     });
 
+    it("'Try again' is refused for a payment delivered to details other than the saved ones", async () => {
+      const item = await unclear();
+      await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "failed", payCode: "delivery_mismatch" } });
+      const { account } = fakeAccount();
+      const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => null);
+      account.alreadyPaid = alreadyPaid;
+      await expect(retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), item.id, undefined, { account })).rejects.toThrow(/can't be tried again/);
+      expect(alreadyPaid).not.toHaveBeenCalled();
+      expect(await row(item.id)).toMatchObject({ payStatus: "failed", payCode: "delivery_mismatch", attempts: 0 });
+    });
+
+    it("'Try again' moves the key on only if the payment is still as it was read", async () => {
+      const item = await unclear();
+      const { account } = fakeAccount();
+      // While the wallet is asked, the agent takes it for a try under the current key.
+      account.alreadyPaid = async () => {
+        await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", retryAt: new Date(WED.getTime() + PAYING_LEASE_MS) } });
+        return null;
+      };
+      await expect(retryPayment(t.db, telegramOwnerSession(`sui:${OWNER}`), item.id, undefined, { account })).rejects.toThrow(/changed while/);
+      expect(await row(item.id)).toMatchObject({ payStatus: "paying", attempts: 0 });
+    });
+
     it("'Try again' never releases a payment handed to the owner", async () => {
       const item = await planItem({ kind: "one_off", payeeId: "p_cy", payeeName: "Cy", payout: sui(CY), amountUsd: 20n * M });
       const { account } = fakeAccount();

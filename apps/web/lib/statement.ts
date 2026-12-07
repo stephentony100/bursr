@@ -88,7 +88,9 @@ export async function statementLines(db: PrismaClient): Promise<StatementLine[]>
   return lines;
 }
 
-const CSV_HEADERS = ["Date (UTC)", "Paid to", "For", "Amount (USD)", "Sent from Bursr wallet", "They received", "Network fee (paid by you)", "Where it went", "Status", "Approved", "Payment list", "References", "Receipt", "Note"];
+const CSV_HEADERS = ["Date (UTC)", "Paid to", "For", "Amount (USD)", "Sent from Bursr wallet", "They received", "Network fee (paid by you)", "Where it went", "Status", "Approved", "Payment list", "References", "Note"];
+/** The Sui edition adds its receipt (lib/sui-receipt.ts) before the note; the other editions' CSV stays as it was. */
+const SUI_CSV_HEADERS = [...CSV_HEADERS.slice(0, -1), "Receipt", "Note"];
 
 function cell(v: string): string {
   // Quote every cell; neutralise spreadsheet formulas (a value starting with = + - @).
@@ -97,6 +99,7 @@ function cell(v: string): string {
 }
 
 export function statementCsv(lines: StatementLine[]): string {
+  const sui = isSuiEdition();
   const rows = lines.filter(byBursr).map((l) => [
     l.date.toISOString().slice(0, 19).replace("T", " "),
     l.payee,
@@ -110,8 +113,8 @@ export function statementCsv(lines: StatementLine[]): string {
     l.approval,
     l.planId,
     l.references,
-    l.receipt,
+    ...(sui ? [l.receipt] : []),
     l.note,
   ]);
-  return [CSV_HEADERS, ...rows].map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";
+  return [sui ? SUI_CSV_HEADERS : CSV_HEADERS, ...rows].map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";
 }

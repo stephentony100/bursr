@@ -47,8 +47,10 @@ describe("statement", () => {
     const csv = statementCsv(lines);
     const rows = csv.trim().split("\r\n");
     expect(rows).toHaveLength(7);
-    expect(rows[0]).toBe('"Date (UTC)","Paid to","For","Amount (USD)","Sent from Bursr wallet","They received","Network fee (paid by you)","Where it went","Status","Approved","Payment list","References","Receipt","Note"');
+    expect(rows[0]).toBe('"Date (UTC)","Paid to","For","Amount (USD)","Sent from Bursr wallet","They received","Network fee (paid by you)","Where it went","Status","Approved","Payment list","References","Note"');
     expect(csv).toContain('"Mama Put Farms Ltd","Invoice #MPF-0412","118.00"');
+    // Practice mode (and NEAR, Stellar): no Receipt column, the CSV as it always was.
+    expect(rows[1].split('","')).toHaveLength(13);
   });
 
   it("the monthly summary is computed from the records, not by the AI", async () => {
@@ -104,7 +106,9 @@ describe("statement, Sui edition", () => {
     const lines = await statementLines(ts.db);
     expect(lines).toHaveLength(1);
     expect(lines[0].receipt).toBe(`https://suiscan.xyz/testnet/tx/${DIGEST}`);
-    expect(statementCsv(lines)).toContain(`https://suiscan.xyz/testnet/tx/${DIGEST}`);
+    const csv = statementCsv(lines).trim().split("\r\n");
+    expect(csv[0]).toBe('"Date (UTC)","Paid to","For","Amount (USD)","Sent from Bursr wallet","They received","Network fee (paid by you)","Where it went","Status","Approved","Payment list","References","Receipt","Note"');
+    expect(csv[1]).toContain(`"https://suiscan.xyz/testnet/tx/${DIGEST}",""`);
   });
 
   it("already paid: no link, just says so", async () => {
