@@ -147,37 +147,37 @@ Every payment emits an event with the payee or standing-order id, the key and th
 
 **Paying people. Every payment leaves the vault on Sui:**
 
-| Paid in | Route |
-|---|---|
-| USDC to a Sui address | straight from the vault |
-| Stablecoins on another chain | 1Click quote with Sui USDC (`nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near`) as the origin, `depositMode: SIMPLE` (an address, no memo); the vault pays the deposit address; the agent polls status to "received" and keeps a receipt |
-| Naira to a Nigerian bank | Linq cash-out from USDC on Sui; the vault pays Linq's one-time address; orders queue one at a time (about one per minute, $1–$500 each) |
+| Paid in | Route | Status |
+|---|---|---|
+| USDC to a Sui address | straight from the vault | **Done** — direct `vault::pay`/`vault::pay_order`, live on testnet, checked 7 Dec 2026 (`npm run sui:app:e2e` 17/17) |
+| Stablecoins on another chain | 1Click quote with Sui USDC (`nep141:sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near`) as the origin, `depositMode: SIMPLE` (an address, no memo); the vault pays the deposit address; the agent polls status to "received" and keeps a receipt | **Built, for mainnet.** Code and tests done (`lib/oneclick.ts`, `lib/sui-route.ts`, `lib/pay-sui-cross.ts`); `suiNetwork()` refuses mainnet today, so on testnet every cross-chain payout is handed to the owner ("Pay it yourself") instead of sent — owner's decision, 6 Dec 2026. Goes live only on mainnet, with the owner's OK. 3% headroom added to standing orders for the slippage buffer and destination withdraw fee (owner's decision; see DECISIONS 6–7 Dec for the open question on whether it's enough for small payments) |
+| Naira to a Nigerian bank | Linq cash-out from USDC on Sui; the vault pays Linq's one-time address; orders queue one at a time (about one per minute, $1–$500 each) | **Out of scope for this milestone** (Milestone 5; naira stays Stellar-only in the Sui edition for now) |
 
-- **Refunds:** 1Click and Linq refund to the vault object. A Sui object can receive coins sent to it; the agent pulls them into the balance with `receive_refund` (**confirmed on testnet, 5 Dec 2026**: `npm run sui:app:e2e` step 8 sent 0.01 USDC to the vault's address and `shieldArrivals()` pulled it into the balance — same explorer link as above). The exact mechanism is `transfer::public_receive`, as in the Sui vault's `receive_refund` function.
+- **Refunds:** 1Click and Linq refund to the vault object. A Sui object can receive coins sent to it; the agent pulls them into the balance with `receive_refund` (**confirmed on testnet, 5 Dec 2026**: `npm run sui:app:e2e` step 8 sent 0.01 USDC to the vault's address and `shieldArrivals()` pulled it into the balance — same explorer link as above). The exact mechanism is `transfer::public_receive`, as in the Sui vault's `receive_refund` function. **Done**, and exercised again this milestone for 1Click's cross-chain refund path (code, not yet live — see above).
 
-**Naira pay is fixed in naira** (the owner's choice, option A):
+**Naira pay is fixed in naira** (the owner's choice, option A): **out of scope for this milestone**, carried to Milestone 5 with the rest of naira on Sui.
 - The owner enters, for example, ₦80,000 every Friday, and the agent buys exactly that each payday.
 - The standing order holds a dollar ceiling: today's rate plus 5%.
 - If the naira weakens past it, the agent asks in the chat before paying ("₦80,000 now costs $53, up from $50. Pay it?"). Approving updates the standing order.
 
-**Adding money:**
+**Adding money:** **Done** (Milestone 3, confirmed on testnet).
 - **From the owner's Sui wallet:** one tap, then approve in the wallet. This reuses the wallet connection on the `multichain-sui` branch, pointed at the vault's deposit function.
-- **From naira:**
+- **From naira:** out of scope for this milestone (Milestone 5).
   - A Linq bank transfer that delivers USDC on Sui to the vault.
   - If testing shows Linq cannot deliver to Sui, it lands on Stellar as now and 1Click moves it to Sui automatically.
   - The owner sees "₦50,000 → $X added" either way.
 
 ## 5. When things go wrong
 
-| Event | What the agent does |
-|---|---|
-| The wallet is short on payday | pays whoever fits in full, holds the rest, posts the amount to add with **Add money**, and pays the rest by itself once money arrives |
-| A 1Click or Linq payout fails or is refunded | the money returns to the vault; the card or feed says "Didn't reach Tunde, money is back in your wallet" with **Try again**; regular pay is retried once automatically, then the agent asks |
-| Linq is busy or rate-limited | keeps the payment queued and sends it on the next free slot |
-| The naira rate moved more than 5% | asks in the chat before paying |
-| A delivery doesn't match the saved details | freezes the agent, tells the owner, and pays nothing more until the owner unfreezes |
-| The server was down on payday | catches up and says who was paid late and why |
-| A standing order or cap blocks a payment | says so plainly and never tries to work around it |
+| Event | What the agent does | Status |
+|---|---|---|
+| The wallet is short on payday | pays whoever fits in full, holds the rest, posts the amount to add with **Add money**, and pays the rest by itself once money arrives | Carried over from earlier milestones; **done** |
+| A 1Click or Linq payout fails or is refunded | the money returns to the vault; the card or feed says "Didn't reach Tunde, money is back in your wallet" with **Try again**; regular pay is retried once automatically, then the agent asks | **Done, with one recorded exception.** A refunded cross-chain week is parked for the owner with a plain explanation rather than retried once automatically, because the vault's once-per-period rule has already consumed that period (`EPeriodPaid`). A mainnet-milestone follow-up adds an owner action to re-pay it through a fresh, checked 1Click quote (see DECISIONS 6–7 Dec). Linq refunds are out of scope this milestone (naira is Milestone 5) |
+| Linq is busy or rate-limited | keeps the payment queued and sends it on the next free slot | Out of scope this milestone (naira is Milestone 5) |
+| The naira rate moved more than 5% | asks in the chat before paying | Out of scope this milestone (naira is Milestone 5) |
+| A delivery doesn't match the saved details | freezes the agent, tells the owner, and pays nothing more until the owner unfreezes | **Done** (`stopForDeliveryMismatch`, checked against 1Click's own echo of the request; built this milestone, task 5) |
+| The server was down on payday | catches up and says who was paid late and why | Carried over from earlier milestones; **done** |
+| A standing order or cap blocks a payment | says so plainly and never tries to work around it | **Done** — the owner hand-off kinds (`owner:unlisted`, `owner:over_max`, `owner:past`, `owner:memo`, `owner:unsigned`, …) built in Milestone 4, each with its own plain reason and, where the wallet can pay it, a **Pay it yourself** button |
 
 ## Testing
 

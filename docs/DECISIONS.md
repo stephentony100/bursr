@@ -282,6 +282,52 @@ Record each decision with date, reason and the doc line relied on.
     - The recorded vault fixture (`apps/web/lib/fixtures/sui-vault-object.json`, a `Vault<SUI>` from the first package) is kept; its parsing test points `SUI_VAULT_PACKAGE_ID`/`SUI_VAULT_ORIGINAL_PACKAGE_ID` at the package it was recorded from, so the exact-type check still runs. Re-recording from the new `Vault<USDC>` would have changed the values five other tests rely on.
   - **Test counts** (after the final review fixes): `npm test` 652/652 (80 files), Move tests 93/93, `npm run lint` 0 errors.
 
+- 6–7 Dec 2026 (Sui Milestone 4: the agent pays bills from the Sui vault). Plan approved by the owner 6 Dec 2026.
+
+  **Owner decisions (approved 6 Dec 2026):**
+  - Other-chain payments (stablecoins on a chain other than Sui, through a NEAR Intents 1Click quote) are built now, but go live on mainnet only; on testnet a cross-chain payout is always handed to the owner.
+  - One-offs, invoices to an address not yet on the wallet's list, and catch-up payments for a past week or month, each need the owner's passkey every time — never the agent.
+  - Other-chain standing orders carry 3% headroom over the amount owed, to cover 1Click's slippage buffer and the destination chain's withdraw fee.
+  - The agent's own network-fee allowance is 0.2 SUI a day per business (`SUI_DAILY_FEE_BUDGET`). Pulling money sent straight to the wallet's address into it (the sweep) has its own, smaller allowance, 0.05 SUI a day (`SUI_DAILY_SWEEP_BUDGET`), kept separate so stray coins can never hold up payday. Neither allowance ever blocks an owner's own approval.
+
+  **Decisions the controller made while building this milestone (owner-reviewable):**
+  - "Not this time" on regular pay skips that week or month for good; it is not retried, and the person's next regular payday is unaffected. On a one-off or an invoice, "Not this time" leaves it waiting rather than skipping it, since there's no next payday to catch it.
+  - "I paid this another way" is left out of Bursr's own totals and statements (Records still shows it, plainly marked), but it counts as paid, so the vault's once-per-period rule means the agent (or the owner, through "Pay it yourself") can never also pay that same week or month.
+
+  **Security design:**
+  - Every one of the agent's own transactions is built by one function, `buildAgentSponsored` (`apps/web/lib/sui.ts`), which allows only the vault calls `pay`, `pay_order` and `freeze_payments`, in USDC only, and is the only place the daily fee budget is checked and spent. No other code path can get the agent's key to sign a Sui transaction.
+  - A payment's key is never changed after a try whose outcome is unclear, until the vault itself confirms that key is unused (`alreadyPaid`). This stops a slow or dropped response from causing a double payment under a fresh key.
+  - A payment parked for the owner (any `owner:*` payCode) is never re-routed back to the agent except by an explicit owner action (**Pay it yourself**, **I paid this another way**, **Not this time**), or, for a payment parked as "unsigned" (a signed order whose max no longer matches the rule in force), by the owner confirming the pending change that caused it.
+  - An owner's claim on a payment (`owner_paying`) is written with a conditional update that only succeeds while the item is still in its waiting state, so it is atomic and can never be silently overwritten by an agent write racing it.
+  - Vault refusal code 14 ("already paid for this period") is treated as a true double-pay only together with a paid twin found in Bursr's own records (a Bursr twin); without one, it is read as "a later period was already paid" and handed to the owner, never guessed at.
+  - A 1Click quote is checked before any money is sent (`checkSuiCrossQuote`, `apps/web/lib/sui-route.ts`, a pure function): the recipient, the destination asset, the amount out, the per-payment cap and the weekly max, the deposit address, the echoed request types (`recipientType`/`refundType`/`depositType`), and that the API base URL is `https:`. 1Click's signed quote (its `signature`, `timestamp`, `correlationId` and the whole response) is kept on the plan item and in the payment's audit event, per the docs' own instruction to keep it for disputes.
+  - A delivery that doesn't match the saved payout (a different recipient address or a different asset than what was requested) freezes the agent: it calls the vault's `freeze_payments`, sets Bursr's own `rules.frozen`, and tells the owner plainly. The agent never pays again until the owner unfreezes.
+
+  **1Click doc differences** (from the task 5 report; doc lines quoted from https://docs.near-intents.org/llms.txt and the OpenAPI 1Click Swap API 0.1.10 pages fetched 6 Dec 2026):
+  - There is no `quote.recipient` field on the OpenAPI `Quote` object. The recipient is only in the echoed request, `QuoteResponse.quoteRequest.recipient` (and under `quoteResponse.quoteRequest` in the status response). Bursr's check uses that echo, not a `quote.recipient` field that doesn't exist.
+  - `quoteWaitingTimeMs`: the `near-intents` skill says the default is 3000; the OpenAPI spec says "Defaults to 0ms delay". Bursr sends `3000` explicitly either way, so the difference doesn't change behaviour.
+  - The status enum has a seventh value, `KNOWN_DEPOSIT_TX`, beyond the six the brief listed (`PENDING_DEPOSIT, INCOMPLETE_DEPOSIT, PROCESSING, SUCCESS, REFUNDED, FAILED`). Bursr maps it to pending, the same as `PENDING_DEPOSIT`.
+  - `POST /v0/deposit/submit`: the docs call it optional — "Optionally notifies the 1Click service that a deposit has been sent ... This step can speed up swap processing" — so Bursr does not call it. (A best-effort call could be added later, see follow-ups below.)
+  - `QuoteResponse.signature`: "Must be saved on the client side (along with the whole quote) in order to resolve any disputes or mistakes." Bursr keeps it, per the security design above.
+
+  **Testnet results:**
+  - App live check (`npm run sui:app:e2e`): 17/17, with suiscan.xyz links on every step (task 7 report).
+  - Contract: 93 Move tests pass (`npm run vault:sui:test`).
+  - Full web suite, run by the controller with the crash-tolerant runner at the end of this milestone: 968/968 (91 files). `tsc --noEmit -p apps/web` and `npm run lint -w apps/web` both clean.
+
+  **Mainnet-milestone follow-ups (not built in this milestone):**
+  - An owner action to re-pay a refunded cross-chain week through a fresh, checked 1Click quote (today a refunded week is parked for the owner with a plain explanation, but there's no automated re-quote path).
+  - Check, with real stablecoin pairs that charge a flat withdraw fee, whether 3% headroom is enough for small payments; it may need to be a `min(amountIn, max)` rule or a lower slippage setting instead.
+  - Keep 1Click's own destination-chain explorer URL (`Outcome.txUrl`) so a cross-chain receipt links the destination transaction, not only the Sui withdrawal.
+  - The setup lock and the sweep lock around `shieldArrivals()` are per **process**, not cross-process: fine for the single app instance the Sui edition runs as today, but would need to move into the database before running more than one instance.
+  - A business owner changing their time zone around a period boundary can expose roughly 3 days' worth of standing-order keys to the daily fee budget; recorded as an accepted risk, not fixed, the same way the 4 Dec decisions recorded the related period-boundary risks.
+  - The `UpgradeCap` must be destroyed (`make_immutable`) before any deposit touches a mainnet vault, per the 4 Dec mainnet checklist; this milestone did not touch mainnet, so it remains to do.
+  - The `$100 → $1` top-up display bug (fixed on this branch and on `sui-m3`/`sui-m4` by the 4 Dec fix, commit `127d0f9`) is still present on `main` and on the `stellar` branch and has not been ported there.
+
+  **Spec status (`docs/superpowers/specs/2026-12-02-sui-edition-design.md`):**
+  - §4 "Money out and money in": the "Paying people" table is done for all three rows on testnet (direct USDC, other-chain 1Click, naira is out of scope for the Sui edition per earlier decisions). Other-chain is **built for mainnet**, not live, per the owner's decision above. Refunds are done (confirmed 5 Dec, used again this milestone for cross-chain refunds). Naira pay and naira adding money stay out of scope for the Sui edition.
+  - §5 "When things go wrong": every row is done — the short-wallet row and the Linq rows carry over from earlier milestones (naira is Stellar-only); "a 1Click payout fails or is refunded" is done (the refunded-week handling above); "a delivery doesn't match the saved details" is done (the freeze above); "a standing order or cap blocks a payment" is done (the owner hand-off kinds). The one line not literally true is "regular pay is retried once automatically" for a refunded cross-chain week: that case is handed straight to the owner instead of being retried once by the agent, because the vault's once-per-period rule has already consumed the period; this is recorded as a mainnet-milestone follow-up above, not silently diverged from.
+
 ## Still open
 
 - [x] Human: Agent API demo key in `.env` (checked 5 Nov: quota 100 agents/day); OK to create one unfunded mainnet agent owned by `stephentony.near` (HOT Wallet) for the M1 rule-rejection test
