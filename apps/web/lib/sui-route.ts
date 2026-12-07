@@ -27,9 +27,11 @@ import { suiPeriodFor, suiPeriodIndex, suiTzShifted } from "./sui-vault";
  * releases it. "unsigned" alone is also handed back to the agent when the owner confirms their changes in Bursr
  * (lib/sui-state.ts releaseUnsignedWaits): confirming is choosing the agent's way. "mismatch" (the period no longer
  * matches their regular pay) is parked like the rest. "rate" (pay fixed in naira now costs more than the ceiling the
- * owner signed) is released only by the owner's "Pay it" (lib/sui-owner.ts rate_update), which signs a new ceiling.
+ * owner signed) is released only by the owner's "Pay it" (lib/sui-owner.ts rate_update), which signs a new ceiling. "naira" (a one-off or an invoice to
+ * someone paid in naira to a bank: the agent pays only regular naira pay) is paid by the owner's "Pay it yourself"
+ * (lib/sui-owner.ts pay_naira_owner).
  */
-export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch" | "memo" | "rate";
+export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch" | "memo" | "rate" | "naira";
 
 export type SuiRoute =
   | { via: "direct"; to: string }
@@ -78,6 +80,8 @@ export const SUI_NEEDS_MEMO = "This payout needs a memo, which the exchange serv
 export const SUI_OTHER_CHAINS_LATER = "Paying people on other chains starts when Bursr on Sui goes live.";
 const ONLY_USDC = "Bursr on Sui pays in USDC on Sui only, so the agent can't pay this. Pay it yourself.";
 const UNCLEAR_PERIOD = "This payment's week or month doesn't match their regular pay any more, so the agent can't pay it. Pay it yourself.";
+/** The agent pays people in naira only their regular pay, under the standing order the owner signed. */
+export const SUI_NAIRA_OWNER = "The agent only pays regular pay in naira. Pay this one yourself.";
 
 const owner = (kind: SuiOwnerKind, reason: string): SuiRoute => ({ via: "owner", kind, reason });
 
@@ -109,7 +113,11 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
   const payout = payee.payout;
   const onSui = payout.token.chain === "sui";
   // Regular pay to someone paid in naira goes by their standing order (its memo is the bank's account name, not a memo).
-  const nairaPay = isNairaPayout(payout) && item.kind === "wages" && !!item.payPeriod;
+  const naira = isNairaPayout(payout);
+  const nairaPay = naira && item.kind === "wages" && !!item.payPeriod;
+  // Anything else to someone paid in naira (a one-off, an invoice, older pay with no period) is the owner's, on any
+  // network: it is paid through the naira provider with the owner's passkey, never to an address on the list.
+  if (naira && !nairaPay) return owner("naira", SUI_NAIRA_OWNER);
   // On testnet nobody on another chain can be paid from the vault, by the agent or by the owner.
   if (!onSui && !nairaPay && network !== "mainnet") return owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER);
   if (!onSui && !nairaPay && payout.memo?.trim()) return owner("memo", SUI_NEEDS_MEMO);

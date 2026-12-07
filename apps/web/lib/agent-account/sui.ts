@@ -30,6 +30,8 @@ import {
   type SuiSponsored,
 } from "../sui";
 import { suiNetwork, suiUsdcToken } from "../sui-network";
+import { linqFromEnv } from "../linq";
+import { LINQ_REF, linqOutcome } from "../sui-naira";
 import { refusalForSuiVaultError, SUI_VAULT_ERRORS, suiPaymentKey, suiPersonKey, suiTzShifted } from "../sui-vault";
 import type { ActionRequest, Refusal } from "./evaluate";
 import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./types";
@@ -63,6 +65,8 @@ export interface SuiVaultConfig {
   /** Tests only: the network client and the sponsor key (lib/sui.ts reads both from .env otherwise). */
   client?: SuiGrpcClient;
   sponsor?: Ed25519Keypair;
+  /** Tests only: Linq's order status (GET /b2b/status), for a naira payout's bank side. lib/linq.ts otherwise. */
+  linqStatus?: (orderId: string) => Promise<{ status: string }>;
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -407,6 +411,12 @@ export class SuiVaultAccount implements AgentAccount {
     if (correlationId.startsWith(ALREADY_PAID)) return { state: "done" };
     // A payment to someone on another chain: 1Click's status for the deposit address the vault paid.
     if (correlationId.startsWith(ONECLICK_REF)) return oneClickOutcome(await getStatus(correlationId.slice(ONECLICK_REF.length)));
+    // A naira payout (the vault paid Linq's deposit address): Linq's status says how the bank payout ended.
+    if (correlationId.startsWith(LINQ_REF)) {
+      const id = correlationId.slice(LINQ_REF.length);
+      const status = this.cfg.linqStatus ?? ((orderId: string) => linqFromEnv().status(orderId));
+      return linqOutcome((await status(id)).status);
+    }
     // `<digest>@<maxEpoch>`: past its last epoch and unknown to the network, it can never run (failed, nothing sent).
     const [digest, maxEpoch] = correlationId.split("@");
     const options: { client?: SuiGrpcClient; maxEpoch?: string } = {};

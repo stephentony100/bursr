@@ -373,7 +373,20 @@ describe("pay fixed in naira: the ceiling the owner signed", () => {
     expect(route({ item: wages("2026-12-07", 51n * M), payee: ada(naira, dollars) })).toMatchObject({ via: "owner", kind: "over_max" });
   });
 
-  it("one-offs to someone paid in naira are routed as before", () => {
-    expect(route({ item: oneOff(), payee: ada(naira, nairaWeekly), signed: signedNaira() })).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
+  const NAIRA_OWNER = "The agent only pays regular pay in naira. Pay this one yourself.";
+
+  it("one-offs and invoices to someone paid in naira are the owner's own ('owner:naira'), on testnet and mainnet", () => {
+    for (const network of ["testnet", "mainnet"] as const) {
+      expect(route({ item: oneOff(), payee: ada(naira, nairaWeekly), signed: signedNaira(), network })).toEqual({ via: "owner", kind: "naira", reason: NAIRA_OWNER });
+      expect(route({ item: invoice(), payee: ada(naira, null), signed: signedNaira(), network })).toEqual({ via: "owner", kind: "naira", reason: NAIRA_OWNER });
+    }
+    // Older pay rows with no saved period are not regular pay: the owner's too.
+    expect(route({ item: wages(null), payee: ada(naira, nairaWeekly), signed: signedNaira() })).toEqual({ via: "owner", kind: "naira", reason: NAIRA_OWNER });
+    expect(isSuiOwnerCode(suiOwnerCode("naira"))).toBe(true);
+  });
+
+  it("regular naira pay goes by the naira route on mainnet too, never as another chain", () => {
+    expect(nairaRoute(50n * M, { network: "mainnet" })).toEqual({ via: "naira", payout: naira, person: "p_ada", period: 2971, max: 525n * M / 10n });
+    expect(effectiveSuiRoute(nairaRoute(50n * M, { network: "testnet" }), "testnet").via).toBe("naira");
   });
 });

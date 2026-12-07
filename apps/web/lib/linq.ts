@@ -58,6 +58,9 @@ const Offramp = z.object({
   amountNGN: Num,
   rate: Num,
   status: z.string(),
+  // The bank details, if Linq echoes them back: checked against what was asked (Sui).
+  bankAccount: z.union([z.string(), z.number()]).transform(String).optional(),
+  bankCode: z.union([z.string(), z.number()]).transform(String).optional(),
 });
 export type LinqOfframp = z.infer<typeof Offramp>;
 const Status = z.object({ id: z.string(), status: z.string(), amountStableCoin: Num.optional(), amountNGN: Num.optional() });
@@ -182,6 +185,10 @@ function checkSuiOfframp(o: LinqOfframp, r: SuiOfframpRequest, usdcType: string)
   if (o.chain !== "sui") throw new LinqError(`Linq gave an address on "${o.chain ?? "an unknown chain"}", not Sui. ${NOT_SENT}`, 502);
   if (!sameType(o.coinType, usdcType)) throw new LinqError(`The naira service asked for an asset other than Circle's USDC on Sui. ${NOT_SENT}`, 502);
   if (!isValidSuiAddress(o.walletAddress)) throw new LinqError(`The naira service's deposit address isn't a Sui address. ${NOT_SENT}`, 502);
+  // Where the naira goes: if Linq says, it must be the very account asked for.
+  if ((o.bankAccount !== undefined && o.bankAccount.trim() !== r.bankAccount) || (o.bankCode !== undefined && o.bankCode.trim() !== r.bankCode)) {
+    throw new LinqError(`The naira service's order is for a different bank account than asked. ${NOT_SENT}`, 502);
+  }
   const usdcUnits = usdcUnitsCeil(o.amountStableCoin, SUI_USDC_DECIMALS);
   if (usdcUnits <= 0n) throw new LinqError(`The naira service asked for no USDC. ${NOT_SENT}`, 502);
   // Exact naira: Linq's naira must be the kobo asked for, to the kobo. Exact USDC: Linq's naira (USDC times its rate) is shown, rounded down.

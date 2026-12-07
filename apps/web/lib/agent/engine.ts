@@ -256,6 +256,8 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
   try {
     // Refused for money inside payItem in this run: they wait for a top-up, never a retry on the next check.
     const refusedThisRun = new Set<string>();
+    // Sui, naira pay: at most one new naira order per business per run (lib/pay.ts payNaira; Linq takes 10 a minute).
+    const linqRun = { linqOrders: 0 };
     for (const row of ready) {
       // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
       // Sui: their regular pay is checked against the ceiling the owner signed first (below).
@@ -316,11 +318,7 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
           else if (route.via === "owner") report.needsOwner++;
           continue;
         }
-        // Naira pay within what the owner signed: not paid from here yet (the naira provider pays it).
-        if (naira) {
-          report.needsOwner++;
-          continue;
-        }
+        // Naira pay within what the owner signed is paid by the agent through the naira provider (lib/pay.ts payNaira).
       }
       // Only payments not tried yet (or last refused for money, or waiting for their week) need the wallet's money
       // now. One already under way (e.g. its exchange ran) may send what it already holds: payItem decides, and
@@ -337,7 +335,7 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       report.attempted++;
       const where = item.payout ? ` in ${item.payout.token.symbol} on ${chainName(item.payout.token.chain)}` : "";
       await say(db, "payment_started", `${row.attempts > 0 ? "Started again: paying" : "Started paying"} ${item.payeeName} ${formatUsd(item.amountUsd)} (${item.forWhat})${where}…`, { itemId: item.id });
-      const status = await payItem(db, account, item, quote, now);
+      const status = await payItem(db, account, item, quote, now, { run: linqRun });
       if (status === "sent") report.sent++;
       else if (status === "waiting") report.waiting++;
       else if (status === "failed") report.failed++;

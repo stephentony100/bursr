@@ -194,6 +194,18 @@ describe("cash-out on Sui", () => {
     }
   });
 
+  it("refuses an answer that names another bank account than asked, and takes one that names the same", async () => {
+    for (const bad of [{ bankAccount: "1234567891" }, { bankCode: "058" }, { bankAccount: 1234567899 }]) {
+      vi.stubGlobal("fetch", reply(201, { ...good, ...bad }));
+      await expect(ask(), JSON.stringify(bad)).rejects.toThrow(/different bank account/);
+    }
+    vi.stubGlobal("fetch", reply(201, { ...good, bankAccount: "1234567890", bankCode: "033" }));
+    expect(await ask()).toMatchObject({ id: "s1", bankAccount: "1234567890", bankCode: "033" });
+    // No bank in the answer (Linq's documented reply): nothing to compare.
+    vi.stubGlobal("fetch", reply(201, good));
+    expect((await ask()).id).toBe("s1");
+  });
+
   it("asks nothing of Linq when this build can't name Sui's USDC (no order left behind)", async () => {
     const f = reply(201, good);
     vi.stubGlobal("fetch", f);

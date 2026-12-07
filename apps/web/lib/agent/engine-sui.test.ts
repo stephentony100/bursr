@@ -12,8 +12,10 @@ import { rules } from "../test-fixtures";
 // the owner (only "confirm your changes first" goes back to the agent, once
 // the owner confirms). A week that hasn't started yet just waits for it.
 
-const fake = vi.hoisted(() => ({ account: null as AgentAccount | null }));
+const fake = vi.hoisted(() => ({ account: null as AgentAccount | null, ramp: null as unknown }));
 vi.mock("../agent-account", async (orig) => ({ ...(await orig<typeof import("../agent-account")>()), agentAccount: async () => fake.account! }));
+// The naira provider (Linq, faked: no network): each order's deposit address and amounts.
+vi.mock("../ramp-orders", async (orig) => ({ ...(await orig<typeof import("../ramp-orders")>()), rampProvider: () => fake.ramp }));
 
 import { runAgent } from "./engine";
 import { needsYou } from "./view";
@@ -296,10 +298,11 @@ describe("pay fixed in naira, Sui edition", () => {
     // ₦80,000 signed at ₦1,600 per $1: ceiling $52.50.
     await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_ada: { kind: 0, max: (50n * M).toString() }, p_kemi: { kind: 0, max: "52500000", ngn: "8000000", koboPerUsd: "160000" } } });
   });
-  async function kemiWeek(amountUsd: bigint, dueOn = "2026-12-11") {
+  async function kemiWeek(amountUsd: bigint, dueOn = "2026-12-11", payeeId = "p_kemi") {
     const plan = await t.db.plan.findFirstOrThrow();
+    const quote = JSON.stringify({ amountIn: amountUsd.toString(), minAmountIn: amountUsd.toString(), amountOut: "8000000", withdrawFee: "0", timeEstimateSec: 60, at: NOW.toISOString(), rate: "160000", ngnKobo: "8000000" });
     return t.db.planItem.create({
-      data: { planId: plan.id, kind: "wages", payeeId: "p_kemi", payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: amountUsd.toString(), payout: JSON.stringify(naira), placement: "in", dueKey: `p_kemi@${dueOn}`, dueOn, payPeriod: "2026-12-07" },
+      data: { planId: plan.id, kind: "wages", payeeId, payeeName: payeeId === "p_kemi" ? "Kemi" : "Tolu", forWhat: "Weekly pay", amountUsd: amountUsd.toString(), payout: JSON.stringify(naira), placement: "in", dueKey: `${payeeId}@${dueOn}`, dueOn, payPeriod: "2026-12-07", quote },
     });
   }
 
@@ -316,11 +319,29 @@ describe("pay fixed in naira, Sui edition", () => {
     expect((await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).payCode).toBe("owner:rate");
   });
 
-  it("within the ceiling it isn't parked (and isn't paid from the vault here)", async () => {
-    const item = await kemiWeek(50_000_000n);
+  it("within the ceiling the agent pays it through the naira provider, one new naira order per run (Linq takes 10 a minute)", async () => {
+    const DEPOSIT = `0x${"de".repeat(32)}`;
+    const startOffRamp = vi.fn(async (p: { orderId: string; ngnKobo: bigint }) => ({ depositAddress: DEPOSIT, providerOrderId: `ord_${p.orderId}`, usdMicros: 50_000_000n, ngnKobo: p.ngnKobo, koboPerUsd: 160_000n }));
+    fake.ramp = { name: "linq", chain: "sui", startOffRamp, quote: vi.fn(), startOnRamp: vi.fn(), accountName: vi.fn() };
+    await t.db.payee.create({
+      data: { id: "p_tolu", name: "Tolu", category: "staff", payout: JSON.stringify(naira), recurring: JSON.stringify({ amountUsd: (50n * M).toString(), amountNgn: "8000000", every: "week" }), trustedAt: new Date("2026-11-01T00:00:00Z"), addedAt: new Date("2026-11-01T00:00:00Z") },
+    });
+    const signed = { tzShifted: 840, orders: { p_ada: { kind: 0 as const, max: (50n * M).toString() }, p_kemi: { kind: 0 as const, max: "52500000", ngn: "8000000", koboPerUsd: "160000" }, p_tolu: { kind: 0 as const, max: "52500000", ngn: "8000000", koboPerUsd: "160000" } } };
+    await saveSignedSuiState(t.db, signed);
+    const kemi = await kemiWeek(50_000_000n);
+    const tolu = await kemiWeek(50_000_000n, "2026-12-11", "p_tolu");
     await runAgent(t.db, { now: NOW });
-    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "planned", payCode: null });
+    expect(startOffRamp).toHaveBeenCalledTimes(1);
+    expect(startOffRamp.mock.calls[0][0]).toMatchObject({ orderId: `${kemi.id}:linq`, chain: "sui", exactNgn: true, ngnKobo: 8_000_000n });
+    const paid = execute.mock.calls.find(([req]) => "recipient" in req && req.recipient === DEPOSIT)!;
+    expect(paid[0]).toMatchObject({ amount: 50_000_000n, order: { person: "p_kemi", period: 2971 } });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: kemi.id } })).toMatchObject({ payStatus: "sent", references: JSON.stringify(["digest2@900", `linq:ord_${kemi.id}:linq`]) });
+    // Tolu waits a minute for the next run, with the same key: nothing asked of Linq, nothing tried.
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: tolu.id } })).toMatchObject({ payStatus: "planned", attempts: 0, retryAt: new Date(NOW.getTime() + 60_000) });
     expect(execute.mock.calls.some(([req]) => "recipient" in req && req.recipient === naira.address)).toBe(false);
+    await runAgent(t.db, { now: new Date(NOW.getTime() + 60_000) });
+    expect(startOffRamp).toHaveBeenCalledTimes(2);
+    expect((await t.db.planItem.findUniqueOrThrow({ where: { id: tolu.id } })).payStatus).toBe("sent");
   });
 
   it("the agent's plan prices the payday in dollars at today's rate, with the rate on the line, and asks no exchange for a price", async () => {

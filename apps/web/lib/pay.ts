@@ -31,6 +31,23 @@ import {
   type SuiRoute,
 } from "./sui-route";
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
+import { isRateLimited, LinqError } from "./linq";
+import { formatNaira, nairaRateCardText, nairaToUsdMicros } from "./naira-pay";
+import { RampError, type OffRampOrder, type RampProvider } from "./ramp";
+import { rampProvider } from "./ramp-orders";
+import {
+  LINQ_REF,
+  LINQ_WINDOW_MS,
+  linqOrderFresh,
+  nairaBankFor,
+  releaseSuiSetupFee,
+  savedLinqOrder,
+  suiEarningsAddress,
+  suiNairaFees,
+  withLinqSlot,
+  type LinqOrderSaved,
+  type SavedLinqOrder,
+} from "./sui-naira";
 
 // Pays an approved plan, item by item, through the agent account
 // (lib/agent-account.ts). Bursr re-checks each item against the payee record
@@ -271,8 +288,13 @@ export async function settleLandedTry(
   // deposit address. That key can only have been used if its quote was saved first (payItem saves before paying).
   const crossKey = stepKey(item.id, row.attempts, CROSS_CHAIN_STEP);
   const live = savedLiveQuote(row.quote, crossKey);
-  const steps: { key: string; live: LiveSuiQuote | null }[] = [{ key: stepKey(item.id, row.attempts, "withdraw"), live: null }];
+  const steps: { key: string; live: LiveSuiQuote | null; naira?: LinqOrderSaved | null }[] = [{ key: stepKey(item.id, row.attempts, "withdraw"), live: null }];
   if (live) steps.push({ key: crossKey, live });
+  // Regular naira pay: the payment to the naira order's deposit address. Its key can only have been used if its order
+  // was saved first (payNaira saves before paying).
+  const nairaKey = stepKey(item.id, row.attempts, NAIRA_STEP);
+  const naira = savedLinqOrder(row.quote, "linq", nairaKey);
+  if (naira) steps.push({ key: nairaKey, live: null, naira: naira.order ?? null });
   for (const step of steps) {
     let paid: string | null;
     try {
@@ -281,6 +303,10 @@ export async function settleLandedTry(
       return "unsure";
     }
     if (!paid) continue;
+    if (step.naira !== undefined) {
+      await markPaidEarlier(db, item, step.naira?.id ? [paid, `${LINQ_REF}${step.naira.id}`] : [paid], now, null, step.naira, account);
+      return "sent";
+    }
     await markPaidEarlier(db, item, step.live ? [paid, `${ONECLICK_REF}${step.live.depositAddress}`] : [paid], now, step.live);
     return "sent";
   }
@@ -319,10 +345,13 @@ async function markPaidEarlier(
   references: string[],
   now: Date,
   live: LiveSuiQuote | null = null,
+  naira: LinqOrderSaved | null = null,
+  account: AgentAccount | null = null,
 ): Promise<"sent"> {
   const amountOut = item.payout ? amountOutFor(item.amountUsd, item.payout.token) : null;
-  const amounts =
-    amountOut === null
+  const amounts = naira
+    ? { amountSent: naira.usdcUnits, amountReceived: naira.ngnKobo, networkFee: "0" }
+    : amountOut === null
       ? {}
       : live && item.payout
         ? { ...crossChainAmounts(live, item.payout.token, amountOut), amountReceived: amountOut.toString() }
@@ -348,7 +377,71 @@ async function markPaidEarlier(
       data: JSON.stringify({ itemId: item.id, references, ...(live ? { quote: live.raw } : {}) }),
     },
   });
+  // A naira payout whose fee may not have been taken yet: its own key (`<id>:fee`) pays it at most once.
+  if (naira && account) await payNairaFee(db, account, item, BigInt(naira.usdcUnits));
   return "sent";
+}
+
+/** Sui: the step that pays a naira order's deposit address, for regular pay to someone paid in naira (lib/sui-naira.ts). */
+export const NAIRA_STEP = "linq";
+/** The agent pays a naira order only while it has at least 3 minutes of its 10-minute window left. */
+const AGENT_LINQ_MAX_AGE_MS = LINQ_WINDOW_MS - 3 * MINUTE;
+const NAIRA_UNAVAILABLE = "Paying people in naira isn't available here yet, so nothing was sent.";
+const NAIRA_BUSY = "The naira service is busy just now (it takes a few orders a minute), so nothing was sent. I'll try again in a minute.";
+const NAIRA_EXPIRED = "The naira order ran out of time before it was paid, so nothing was sent. I'll make a new one and try again.";
+const NAIRA_WRONG_BANK = "The naira service's order wasn't for their saved bank account, so nothing was sent.";
+const NAIRA_CHANGED = "Their pay in naira changed after this payment was set up, so it wasn't paid. It comes back at their new pay.";
+/** The agent pays people in naira only their regular pay (lib/sui-route.ts SUI_NAIRA_OWNER). */
+const NAIRA_OWNER_ONLY = "The agent only pays regular pay in naira. Pay this one yourself.";
+
+/**
+ * Bursr's fee on a naira payout the agent made (owner decision 2, M5 plan): 0.5% of what the vault sent plus, once per
+ * business, the $0.50 setup fee, paid with vault::pay to Bursr's Sui earnings address under the key `<id>:fee`, so it
+ * is paid at most once. Only to an address on the owner's signed list; when there is none, or it isn't on the list,
+ * the fee is skipped (logged). Never throws: the fee never holds up or undoes the payout.
+ */
+export async function payNairaFee(db: PrismaClient, account: AgentAccount, item: Pick<PlanItemView, "id" | "payeeName" | "forWhat">, paidUnits: bigint): Promise<void> {
+  try {
+    const to = suiEarningsAddress();
+    if (!to) {
+      console.warn(`[bursar] no Bursr fee on the naira payout ${item.id}: BURSR_SUI_EARNINGS_ADDRESS isn't set.`);
+      return;
+    }
+    const record = await getAccountRecord(db);
+    if (!record || !suiPayees(record.policy).includes(to)) {
+      console.warn(`[bursar] no Bursr fee on the naira payout ${item.id}: Bursr's fee address isn't on the wallet's signed list yet.`);
+      return;
+    }
+    const fees = await suiNairaFees(db, item.id, paidUnits);
+    if (fees.totalMicros <= 0n) return;
+    const usdc = suiUsdcToken();
+    const amount = rescale(fees.totalMicros, USD_DECIMALS, usdc.decimals);
+    const r = await account.execute({ kind: "withdraw", asset: usdc.assetId, amount, chain: "sui", recipient: to, memo: null }, `${item.id}:fee`);
+    if (r.status === "refused") {
+      // Certainly not paid: the setup fee goes with a later payment instead.
+      if (!r.refusal.keepKey && fees.setupMicros > 0n) await releaseSuiSetupFee(db, item.id);
+      console.warn(`[bursar] Bursr's fee on the naira payout ${item.id} wasn't paid: ${r.refusal.message}`);
+      return;
+    }
+    await db.auditEvent.create({
+      data: {
+        kind: "bursr_fee",
+        actor: "agent",
+        message: `Bursr's fee for paying ${item.payeeName} in naira (${item.forWhat}): ${formatUsd(fees.totalMicros)}${fees.setupMicros > 0n ? `, with the one-time ${formatUsd(fees.setupMicros)} setup` : ""}.`,
+        data: JSON.stringify({ itemId: item.id, correlationId: r.correlationId, feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString() }),
+      },
+    });
+  } catch (e) {
+    console.error(`[bursar] Bursr's fee on the naira payout ${item.id}:`, e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** payItem's options: the naira provider (tests pass their own) and the agent run it is part of. */
+export interface PayOptions {
+  /** The naira provider (lib/ramp-orders.ts rampProvider). */
+  ramp?: () => RampProvider | null;
+  /** One agent run (lib/agent/engine.ts): at most one new naira order per business per run (Linq takes 10 a minute per key). */
+  run?: { linqOrders: number };
 }
 
 /** Sui: how long the agent's own "paying" claim on an item lasts before it counts as cut short (reclaimStuckPays). */
@@ -410,9 +503,11 @@ export async function payItem(
   item: PlanItemView,
   quote: typeof quotePayout = quotePayout,
   now = new Date(),
+  opts: PayOptions = {},
 ): Promise<PlanItemView["payStatus"]> {
   // People paid in naira to a bank: only the owner pays them, all at once (lib/ramp-orders.ts startNairaPayouts).
-  if (isNairaPayout(item.payout)) return item.payStatus;
+  // Sui: the agent pays their regular pay itself, through the naira provider (payNaira below); the rest is the owner's.
+  if (isNairaPayout(item.payout) && account.backend !== "sui") return item.payStatus;
   const row = await db.planItem.findUnique({ where: { id: item.id }, select: { attempts: true, payCode: true, payStatus: true } });
   // The copy passed in may be stale: only a payment still planned or waiting, and not one the owner is paying, is tried.
   if (row && (!["planned", "waiting"].includes(row.payStatus) || isSuiOwnerPayingCode(row.payCode))) return row.payStatus as PlanItemView["payStatus"];
@@ -580,6 +675,181 @@ export async function payItem(
     return "sent";
   };
 
+  /**
+   * Sui, regular pay to someone paid in naira: a Linq order for exactly their naira (older dollar pay: exactly its
+   * dollars), made right before paying with this payment's key as its idempotency key and saved on the item before the
+   * vault pays it; then the vault pays its deposit address under their standing order (vault::pay_order), and Bursr's
+   * fee goes to its earnings address. Linq's status follows the bank payout (refreshLivePayments).
+   */
+  const payNaira = async (route: Extract<SuiRoute, { via: "naira" }>, recurring: Payee["recurring"] | undefined): Promise<PlanItemView["payStatus"]> => {
+    const business = (await getBusiness(db))!;
+    const rules = business.rules;
+    const usdc = suiUsdcToken();
+    const k = key(NAIRA_STEP);
+    const record = await getAccountRecord(db);
+    if (!record?.agentId) return stop({ kind: "final", keepKey: true, message: "There's no Bursr wallet to pay from." });
+    const vaultId = record.agentId;
+    const provider = (opts.ramp ?? rampProvider)();
+    if (!provider || provider.chain !== "sui") return stop({ kind: "final", keepKey: true, message: NAIRA_UNAVAILABLE });
+    const bank = nairaBankFor(route.payout, provider);
+    if (!bank) return stop({ kind: "final", keepKey: true, message: `${item.payeeName}'s bank isn't one Bursr can pay yet, so nothing was sent.` });
+
+    // What they're owed: pay fixed in naira is exactly this payday's naira (the plan's price); older dollar pay, its dollars.
+    const ngn = item.quote?.ngnKobo ? BigInt(item.quote.ngnKobo) : null;
+    if (recurring?.amountNgn && ngn?.toString() !== recurring.amountNgn) return stop({ kind: "final", keepKey: true, message: NAIRA_CHANGED });
+    const units = rescale(item.amountUsd, USD_DECIMALS, usdc.decimals);
+    if (ngn === null && units % 10_000n !== 0n) return stop({ kind: "final", keepKey: true, message: "This pay isn't in whole cents, which the naira service needs, so nothing was sent." });
+
+    const raw = (await db.planItem.findUnique({ where: { id: item.id }, select: { quote: true } }))?.quote ?? null;
+    let saved: SavedLinqOrder | null = savedLinqOrder(raw, "linq", k);
+    let order: LinqOrderSaved | null = saved?.order ?? null;
+    const vaultSays = async (): Promise<string | null | "unsure"> => {
+      try {
+        return account.alreadyPaid ? await account.alreadyPaid(k) : null;
+      } catch {
+        return "unsure";
+      }
+    };
+    const unsure = () => stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+    if (saved) {
+      // An order saved under this key: an earlier try may have paid it. Ask the vault first, whatever the item's state.
+      const paid = await vaultSays();
+      if (paid === "unsure") return unsure();
+      if (paid) return markPaidEarlier(db, item, order?.id ? [paid, `${LINQ_REF}${order.id}`] : [paid], now, null, order, account);
+      // Its window has (nearly) run out: never paid late. The vault just said nothing went out under this key, so the
+      // next try moves to a new key and a new order.
+      if (!linqOrderFresh(saved, now, AGENT_LINQ_MAX_AGE_MS)) return stop({ kind: "transient", message: NAIRA_EXPIRED, definite: true, soon: true });
+    }
+
+    if (!order) {
+      // Linq takes "10 orders per minute per API key": one new order per business per agent run; the rest wait a minute.
+      if (opts.run && opts.run.linqOrders >= 1) {
+        await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { retryAt: new Date(now.getTime() + MINUTE) } });
+        return statusNow(db, item.id);
+      }
+      if (!saved) {
+        // When Bursr asked, written first: the order (made now or on a retry) can never be older than this.
+        saved = { key: k, requestedAt: now.toISOString() };
+        const { count } = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { quote: withLinqSlot(raw, "linq", saved) } });
+        if (count === 0) return statusNow(db, item.id);
+      }
+      if (opts.run) opts.run.linqOrders++;
+      let placed: OffRampOrder;
+      try {
+        placed = await provider.startOffRamp({
+          orderId: k,
+          chain: "sui",
+          exactNgn: ngn !== null,
+          ngnKobo: ngn ?? 0n,
+          usdMicros: ngn === null ? units : 0n,
+          bank,
+          customerRef: business.id,
+          refundAddress: vaultId,
+        });
+      } catch (e) {
+        // Too many orders this minute: wait, with the same key (Linq gives back the same order for it).
+        if (isRateLimited(e)) return stop({ kind: "transient", keepKey: true, definite: false, until: new Date(now.getTime() + MINUTE), message: NAIRA_BUSY });
+        if (e instanceof LinqError && e.status === 409) {
+          // Linq's order under this key ran out or moved on, so it is never paid. The key moves on only once the vault
+          // says it was never used.
+          const paid = await vaultSays();
+          if (paid === "unsure") return unsure();
+          if (paid) return markPaidEarlier(db, item, [paid], now);
+          return stop({ kind: "transient", message: NAIRA_EXPIRED, definite: true, soon: true });
+        }
+        if (e instanceof RampError) return stop({ kind: "final", keepKey: true, message: `${e.message} Nothing was sent.` });
+        // Linq answered, but not with an order Bursr can pay: nothing went out under this key (a saved key was just
+        // checked; an unsaved one can't have been used), so the next try may ask afresh.
+        if (e instanceof LinqError) return stop({ kind: "transient", message: e.message, definite: true });
+        // No clear answer (a timeout): the same key again brings back the same order.
+        throw e;
+      }
+      order = {
+        id: placed.providerOrderId,
+        depositAddress: placed.depositAddress,
+        usdcUnits: placed.usdMicros.toString(),
+        ngnKobo: placed.ngnKobo.toString(),
+        koboPerUsd: placed.koboPerUsd.toString(),
+        bankCode: bank.bankCode,
+        accountNumber: bank.accountNumber,
+        exactNgn: ngn !== null,
+      };
+      if (placed.bank && (placed.bank.bankCode !== bank.bankCode || placed.bank.accountNumber !== bank.accountNumber)) {
+        return stop({ kind: "final", keepKey: true, message: NAIRA_WRONG_BANK });
+      }
+      // Saved with its key BEFORE anything is paid: a later try under this key follows this order and no other.
+      const { count } = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { quote: withLinqSlot(raw, "linq", { ...saved, order }) } });
+      if (count === 0) return statusNow(db, item.id);
+    }
+
+    // Checked before any money moves: their saved bank account, the naira asked for, the ceiling the owner signed, the
+    // largest single payment and the week's limit.
+    if (order.bankCode !== bank.bankCode || order.accountNumber !== bank.accountNumber) return stop({ kind: "final", keepKey: true, message: NAIRA_WRONG_BANK });
+    if (ngn !== null && BigInt(order.ngnKobo) !== ngn) return stop({ kind: "final", keepKey: true, message: NAIRA_CHANGED });
+    const cost = BigInt(order.usdcUnits);
+    if (cost <= 0n || (ngn === null && cost !== units)) return stop({ kind: "final", keepKey: true, message: "The naira service's order was for another amount, so nothing was sent." });
+    const costUsd = rescale(cost, usdc.decimals, USD_DECIMALS);
+    if (cost > route.max) {
+      // Today's naira costs more than the ceiling the owner signed: it waits for their "Pay it", with nothing paid.
+      if (ngn === null) return waitForOwner(db, item, "over_max", `This costs ${formatUsd(costUsd)} today, more than your wallet lets the agent pay them. Pay it yourself.`);
+      const signedRate = (await signedSuiState(db))?.orders[route.person]?.koboPerUsd;
+      const then = signedRate ? nairaToUsdMicros(ngn, BigInt(signedRate)) : rescale(route.max, usdc.decimals, USD_DECIMALS);
+      return waitForOwner(db, item, "rate", nairaRateCardText(ngn, costUsd, then));
+    }
+    if (costUsd > BigInt(rules.perPaymentCapUsd)) {
+      return stop({
+        kind: "final",
+        message: `This costs ${formatUsd(costUsd)} today, more than your largest single payment (${formatUsd(BigInt(rules.perPaymentCapUsd))}), so nothing was sent. Raise the limit on the Limits page.`,
+      });
+    }
+    const usage = await account.status();
+    if (usage.spentThisWeekUsd + costUsd > BigInt(rules.weeklyCapUsd)) {
+      return stop({ kind: "budget", message: "Your weekly limit is used up. I'll pay it when the limit refills.", until: usage.weekResetsAt });
+    }
+
+    const taken = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { payStatus: "paying", retryAt: payingLease(now) } });
+    if (taken.count === 0) return statusNow(db, item.id);
+    const naira = formatNaira(BigInt(order.ngnKobo));
+    await step("payment_sending", `Sending ${naira} to ${item.payeeName}'s bank (${formatUsd(costUsd)} from your Bursr wallet)…`);
+    needed = costUsd;
+    const paid = await account.execute(
+      { kind: "withdraw", asset: usdc.assetId, amount: cost, chain: "sui", recipient: order.depositAddress, memo: null, order: { person: route.person, period: route.period } },
+      k,
+    );
+    if (paid.status === "refused" && paid.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, account, item, { person: route.person, period: route.period });
+    if (paid.status === "refused" && paid.refusal.code === "period_past") {
+      return waitForOwner(db, item, "past", suiPastReason(item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week"));
+    }
+    if (paid.status === "refused") return stop(problemFromRefusal(paid, usage.weekResetsAt));
+
+    const references = [paid.correlationId, ...(order.id ? [`${LINQ_REF}${order.id}`] : [])];
+    await db.planItem.update({
+      where: { id: item.id },
+      data: {
+        payStatus: "sent",
+        payReason: null,
+        payCode: null,
+        retryAt: null,
+        neededUsd: null,
+        sentAt: now,
+        amountSent: order.usdcUnits,
+        amountReceived: order.ngnKobo,
+        networkFee: "0",
+        references: JSON.stringify(references),
+      },
+    });
+    await db.auditEvent.create({
+      data: {
+        kind: "payment_sent",
+        actor: "agent",
+        message: `Sent ${item.payeeName} ${naira} (${item.forWhat}) to their bank: ${formatUsd(costUsd)} from your Bursr wallet.`,
+        data: JSON.stringify({ itemId: item.id, references }),
+      },
+    });
+    await payNairaFee(db, account, item, cost);
+    return "sent";
+  };
+
   try {
     // Sui: an unclear last try may have gone through. Ask the vault about the CURRENT key before anything else, even
     // the checks on the person below: a payment that landed is marked sent, never failed (which would let a later
@@ -633,9 +903,10 @@ export async function payItem(
       if (route.via === "not-yet") return waitForItsPeriod(db, item, route.reason);
       // Someone on another chain (mainnet only: effectiveSuiRoute): the vault pays 1Click's deposit address.
       if (route.via === "cross-chain") return await payAcrossChains(route);
-      // Naira pay goes through the naira provider, not a vault payment to the saved address (payItem returns before
-      // here for anyone paid in naira; this keeps a naira route from ever reaching the vault payment below).
-      if (route.via === "naira") return statusNow(db, item.id);
+      // Regular naira pay goes through the naira provider, never as a vault payment to the saved "address".
+      if (route.via === "naira") return await payNaira(route, "recurring" in payee ? payee.recurring : undefined);
+      // Anyone else paid in naira is the owner's (lib/sui-route.ts "naira"): never a vault payment below.
+      if (isNairaPayout(planned)) return waitForOwner(db, item, "naira", NAIRA_OWNER_ONLY);
       sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
     }
 
@@ -787,7 +1058,7 @@ async function alreadyPaidForPeriod(
     // is a mainnet-milestone follow-up.)
     const cameBack = item.payPeriod
       ? await db.planItem.findFirst({
-          where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id, references: { contains: ONECLICK_REF } }] },
+          where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id, references: { contains: ONECLICK_REF } }, { id: item.id, references: { contains: LINQ_REF } }] },
           select: { id: true },
         })
       : null;
@@ -869,15 +1140,15 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
   const last = ids.at(-1);
   if (!last) return;
   let o: Outcome;
-  if (last.startsWith(ONECLICK_REF)) {
-    // Through 1Click (Sui, other chains): the vault's payment to the deposit address first (if it failed, nothing was
-    // sent), then 1Click's delivery.
+  if (last.startsWith(ONECLICK_REF) || last.startsWith(LINQ_REF)) {
+    // Through 1Click (Sui, other chains) or Linq (Sui, naira to a bank): the vault's payment to the deposit address
+    // first (if it failed, nothing was sent), then the delivery.
     const vaultPaid = ids.length > 1 ? await account.outcome(ids[ids.length - 2]) : null;
     if (vaultPaid?.state === "pending") return;
     o = vaultPaid && vaultPaid.state !== "done" ? vaultPaid : await account.outcome(last);
     // Spec §5: a delivery that doesn't match the saved details freezes the agent and tells the owner.
     const payout = JSON.parse(i.payout) as Payout;
-    if (o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
+    if (last.startsWith(ONECLICK_REF) && o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
       await stopForDeliveryMismatch(db, account, i, refs, o);
       return;
     }

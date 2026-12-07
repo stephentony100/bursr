@@ -136,6 +136,12 @@ const EnvSchema = z.object({
   // The network fees Bursr pays in a day, per business, to pull in coins sent to its vault's address, in MIST.
   // Kept apart from the agent's allowance so nobody can use that up by sending dust. Empty means 0.05 SUI (50000000).
   SUI_DAILY_SWEEP_BUDGET: optional,
+  // Bursr's own Sui address for its naira fees (0.5% plus a one-time $0.50 setup). When set, it goes on a wallet's
+  // approved list with the owner's confirm once someone is paid in naira, so the agent can pay Bursr's fee on naira pay.
+  // Empty: no naira fee is taken on Sui. Public, not a secret.
+  BURSR_SUI_EARNINGS_ADDRESS: optional.refine((v) => v === undefined || /^0x[0-9a-fA-F]{64}$/.test(v), {
+    message: "BURSR_SUI_EARNINGS_ADDRESS must be a Sui address: 0x and 64 hex characters.",
+  }),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

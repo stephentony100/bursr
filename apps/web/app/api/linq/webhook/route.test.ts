@@ -1,9 +1,16 @@
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const calls = vi.hoisted(() => ({ update: vi.fn(async () => {}), onramp: vi.fn(async () => {}), refunds: vi.fn(async () => {}) }));
+const calls = vi.hoisted(() => ({
+  update: vi.fn(async () => {}),
+  onramp: vi.fn(async () => {}),
+  refunds: vi.fn(async () => {}),
+  sui: vi.fn(async () => {}),
+  isSui: vi.fn(async () => false),
+}));
 vi.mock("@/lib/db", () => ({ db: () => ({}) }));
 vi.mock("@/lib/ramp-orders", () => ({ applyLinqUpdate: calls.update, applyLinqOnrampUpdate: calls.onramp, returnRefunds: calls.refunds }));
+vi.mock("@/lib/sui-naira", () => ({ applySuiLinqUpdate: calls.sui, isSuiLinqOrder: calls.isSui }));
 
 import { POST } from "./route";
 
@@ -22,17 +29,41 @@ afterEach(() => {
 });
 
 describe("Linq webhook", () => {
-  it.each(["usdsui", "sui", "stellar", null, undefined])("applies a signed event for an order on chain %s", async (chain) => {
+  it.each(["stellar", null, undefined])("a Stellar order (chain %s) goes to the Stellar handlers as before", async (chain) => {
     const res = await POST(signed({ ...event, chain }));
     expect(res.status).toBe(200);
     expect(calls.update).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
     expect(calls.onramp).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
+    expect(calls.sui).not.toHaveBeenCalled();
   });
 
-  it("returns refunds after a failed order", async () => {
-    const res = await POST(signed({ ...event, event: "order.failed", status: "failed" }));
+  it("returns refunds after a failed Stellar order", async () => {
+    const res = await POST(signed({ ...event, chain: "stellar", event: "order.failed", status: "failed" }));
     expect(res.status).toBe(200);
     expect(calls.refunds).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["usdsui", "sui"])("a Sui order (chain %s) goes only to the Sui handler: never the Stellar ones, never their refunds", async (chain) => {
+    for (const e of [event, { ...event, event: "order.failed", status: "failed" }]) {
+      const res = await POST(signed({ ...e, chain }));
+      expect(res.status).toBe(200);
+    }
+    expect(calls.sui).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
+    expect(calls.sui).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "failed", "order.failed");
+    expect(calls.update).not.toHaveBeenCalled();
+    expect(calls.onramp).not.toHaveBeenCalled();
+    expect(calls.refunds).not.toHaveBeenCalled();
+  });
+
+  it("a Sui naira payout is found by its order even when the event names no chain (or another): Sui handler only", async () => {
+    calls.isSui.mockResolvedValue(true);
+    const res = await POST(signed({ ...event, chain: null, event: "order.failed", status: "failed" }));
+    expect(res.status).toBe(200);
+    expect(calls.isSui).toHaveBeenCalledWith(expect.anything(), "ord_sui_1");
+    expect(calls.sui).toHaveBeenCalledTimes(1);
+    expect(calls.refunds).not.toHaveBeenCalled();
+    expect(calls.update).not.toHaveBeenCalled();
+    calls.isSui.mockResolvedValue(false);
   });
 
   it("refuses an unsigned or wrongly signed event", async () => {

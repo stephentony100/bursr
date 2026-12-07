@@ -1,0 +1,426 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// lib/pay.ts in the Sui edition, paying someone in naira to a bank (M5 Task 3): the agent pays their regular pay
+// through the naira provider (Linq, faked here: no network, never a real order). The order is made right before
+// paying, with the payment's key as its idempotency key, saved on the item before the vault pays its deposit address
+// under the person's standing order; Bursr's fee then goes to its earnings address. The M4 rules hold: the vault is
+// asked about a key before it ever moves, and nothing is paid that doesn't match what the owner signed.
+
+import type { AgentAccount, ActionOutcome, ActionRequest } from "./agent-account";
+import type { Outcome } from "./agent-account/types";
+import { LinqError } from "./linq";
+import { NAIRA_BANK } from "./naira-payee";
+import { payItem, refreshLivePayments, type PayOptions } from "./pay";
+import { getPlan, type PlanItemView } from "./plans";
+import type { quotePayout } from "./quotes";
+import { RampError, type OffRampOrder, type OffRampRequest, type RampProvider } from "./ramp";
+import { applySuiLinqUpdate, linqOutcome, savedLinqOrder } from "./sui-naira";
+import { suiUsdcToken } from "./sui-network";
+import { saveSignedSuiState } from "./sui-state";
+import { createTestDb } from "./test-db";
+import { rules, usd } from "./test-fixtures";
+
+const t = createTestDb();
+afterAll(() => t.close());
+
+const USDC = suiUsdcToken();
+const M = 1_000_000n;
+const VAULT = `0x${"5a".repeat(32)}`;
+const DEPOSIT = `0x${"de".repeat(32)}`;
+const OWNER = `0x${"0e".repeat(32)}`;
+const EARNINGS = `0x${"ee".repeat(32)}`;
+// Wednesday 9 Dec 2026: the week of Monday 7 Dec (index 2971).
+const WED = new Date("2026-12-09T10:00:00Z");
+const MIN = 60_000;
+const naira = { token: NAIRA_BANK, address: "058:0123456789", memo: "KEMI ADE" };
+// ₦80,000 a week, signed at ₦1,600 per $1: $50.00, ceiling $52.50.
+const NGN = 8_000_000n;
+
+let ordersMade: OffRampRequest[];
+let answer: (p: OffRampRequest) => Promise<OffRampOrder>;
+const provider = (): RampProvider => ({
+  name: "linq",
+  chain: "sui",
+  quote: vi.fn(),
+  startOnRamp: vi.fn(),
+  accountName: vi.fn(),
+  startOffRamp: async (p) => {
+    ordersMade.push(p);
+    return answer(p);
+  },
+});
+const order = (over: Partial<OffRampOrder> = {}) => async (p: OffRampRequest): Promise<OffRampOrder> => ({
+  depositAddress: DEPOSIT,
+  providerOrderId: `ord_${p.orderId}`,
+  usdMicros: 50_010_000n,
+  ngnKobo: p.ngnKobo,
+  koboPerUsd: 159_970n,
+  ...over,
+});
+const opts = (over: PayOptions = {}): PayOptions => ({ ramp: provider, ...over });
+
+async function setPolicy(list: string[]) {
+  const policy = { frozen: false, destinations: { mode: "only", list: list.map((address) => ({ action: "withdraw", chain: "sui", address, memo: null })) } };
+  await t.db.agentAccount.upsert({ where: { id: "main" }, create: { backend: "sui", agentId: VAULT, policy: JSON.stringify(policy) }, update: { policy: JSON.stringify(policy) } });
+}
+
+beforeEach(async () => {
+  ordersMade = [];
+  answer = order();
+  vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+  await t.reset();
+  const r = rules({ treasury: USDC, payoutTokens: [USDC], timeZone: "UTC" });
+  await t.db.business.create({ data: { id: "main", name: "Stak", ownerAccountId: `sui:${OWNER}`, rules: JSON.stringify(r) } });
+  const trusted = new Date("2026-11-01T00:00:00Z");
+  await t.db.payee.create({
+    data: { id: "p_kemi", name: "Kemi", category: "staff", payout: JSON.stringify(naira), recurring: JSON.stringify({ amountUsd: usd(50), amountNgn: NGN.toString(), every: "week" }), trustedAt: trusted, addedAt: trusted },
+  });
+  await setPolicy([OWNER]);
+  await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_kemi: { kind: 0, max: "52500000", ngn: NGN.toString(), koboPerUsd: "160000" } } });
+});
+afterEach(() => vi.unstubAllEnvs());
+
+async function kemiItem(over: Record<string, unknown> = {}): Promise<PlanItemView> {
+  const quote = JSON.stringify({ amountIn: "50000000", minAmountIn: "50000000", amountOut: NGN.toString(), withdrawFee: "0", timeEstimateSec: 60, at: WED.toISOString(), rate: "160000", ngnKobo: NGN.toString() });
+  const plan = await t.db.plan.create({
+    data: {
+      capLeftUsd: "0",
+      status: "approved",
+      items: { create: [{ kind: "wages", payeeId: "p_kemi", payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: usd(50), payout: JSON.stringify(naira), placement: "in", payPeriod: "2026-12-07", quote, ...over }] },
+    },
+  });
+  return (await getPlan(t.db, plan.id))!.items[0];
+}
+
+function fakeAccount(pay: (req: ActionRequest, key: string) => ActionOutcome | Promise<ActionOutcome> = () => ({ status: "accepted", correlationId: "D1@812", simulated: false })) {
+  const execute = vi.fn<(req: ActionRequest, key: string) => Promise<ActionOutcome>>(async (req, key) => pay(req, key));
+  const alreadyPaid = vi.fn<NonNullable<AgentAccount["alreadyPaid"]>>(async () => null);
+  const outcome = vi.fn<AgentAccount["outcome"]>(async () => ({ state: "pending" }));
+  const account: AgentAccount = {
+    backend: "sui",
+    status: async () => ({ backend: "sui", agentId: VAULT, frozen: false, policy: {} as never, policyRevision: 1, spentThisWeekUsd: 0n, weekResetsAt: null, balances: { [USDC.assetId]: 500n * M } }),
+    execute,
+    preview: async () => ({ status: "accepted", correlationId: "preview", simulated: false }),
+    outcome,
+    alreadyPaid,
+  };
+  return { account, execute, alreadyPaid, outcome };
+}
+
+const noQuote = vi.fn<typeof quotePayout>(async () => {
+  throw new Error("naira pay asks no exchange for a price");
+});
+const row = (id: string) => t.db.planItem.findUniqueOrThrow({ where: { id } });
+const view = async (id: string) => (await getPlan(t.db, (await row(id)).planId))!.items.find((i) => i.id === id)!;
+const saved = async (id: string, key: string) => savedLinqOrder((await row(id)).quote, "linq", key);
+
+describe("the route for each naira case reaches payItem as it should", () => {
+  it("a one-off to someone paid in naira is the owner's ('owner:naira'): no order, nothing paid", async () => {
+    const item = await kemiItem({ kind: "one_off", payPeriod: null, dueKey: "oneoff:kemi" });
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("waiting");
+    expect(await row(item.id)).toMatchObject({ payCode: "owner:naira", payReason: "The agent only pays regular pay in naira. Pay this one yourself." });
+    expect(ordersMade).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("other editions are unchanged: a naira payment is never paid by the agent there", async () => {
+    const item = await kemiItem();
+    const { account, execute } = fakeAccount();
+    const stellar = { ...account, backend: "stellar" as const };
+    expect(await payItem(t.db, stellar, item, noQuote, WED, opts())).toBe("planned");
+    expect(ordersMade).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("the agent pays regular naira pay through Linq", () => {
+  it("makes one exact-naira order under the payment's key, saves it, then the vault pays its deposit address under the standing order", async () => {
+    const item = await kemiItem();
+    const { account, execute } = fakeAccount(async (_req, key) => {
+      // Saved BEFORE the vault pays it.
+      expect((await saved(item.id, key))?.order).toMatchObject({ id: `ord_${item.id}:linq`, depositAddress: DEPOSIT, usdcUnits: "50010000", ngnKobo: NGN.toString() });
+      return { status: "accepted", correlationId: "D1@812", simulated: false };
+    });
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("sent");
+    expect(ordersMade).toEqual([
+      expect.objectContaining({ orderId: `${item.id}:linq`, chain: "sui", exactNgn: true, ngnKobo: NGN, refundAddress: VAULT, customerRef: "main", bank: { bankCode: "058", bankName: "GTBank", accountNumber: "0123456789", accountName: "KEMI ADE" } }),
+    ]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const [req, key] = execute.mock.calls[0];
+    expect(req).toEqual({ kind: "withdraw", asset: USDC.assetId, amount: 50_010_000n, chain: "sui", recipient: DEPOSIT, memo: null, order: { person: "p_kemi", period: 2971 } });
+    expect(key).toBe(`${item.id}:linq`);
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", amountSent: "50010000", amountReceived: NGN.toString(), networkFee: "0", references: JSON.stringify(["D1@812", `linq:ord_${item.id}:linq`]) });
+    expect(noQuote).not.toHaveBeenCalled();
+  });
+
+  it("a retry under the same key reuses the saved order (no second order), after asking the vault whether the key was used", async () => {
+    const item = await kemiItem();
+    const first = fakeAccount(() => {
+      throw new Error("socket hang up");
+    });
+    expect(await payItem(t.db, first.account, item, noQuote, WED, opts())).toBe("waiting");
+    expect(await row(item.id)).toMatchObject({ attempts: 0 });
+    const again = fakeAccount();
+    expect(await payItem(t.db, again.account, await view(item.id), noQuote, new Date(WED.getTime() + MIN), opts())).toBe("sent");
+    expect(ordersMade).toHaveLength(1);
+    expect(again.alreadyPaid).toHaveBeenCalledWith(`${item.id}:linq`);
+    expect(again.execute.mock.calls[0][1]).toBe(`${item.id}:linq`);
+  });
+
+  it("an earlier try under this key went through: marked sent with Linq's order, never paid again", async () => {
+    const item = await kemiItem();
+    await payItem(t.db, fakeAccount(() => ({ status: "refused", refusal: { code: "network_error", layer: "request", message: "down" } })).account, item, noQuote, WED, opts());
+    // A replay of the saved order: the vault says its key was used.
+    await t.db.planItem.update({ where: { id: item.id }, data: { attempts: 0, payStatus: "waiting", payCode: "transient" } });
+    const { account, execute, alreadyPaid } = fakeAccount();
+    alreadyPaid.mockImplementation(async (k) => (k === `${item.id}:linq` ? "already-paid:ab" : null));
+    expect(await payItem(t.db, account, await view(item.id), noQuote, WED, opts())).toBe("sent");
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", amountSent: "50010000", amountReceived: NGN.toString(), references: JSON.stringify(["already-paid:ab", `linq:ord_${item.id}:linq`]) });
+  });
+
+  it("a saved order too near the end of its 10-minute window is never paid: the key moves on only after the vault says it is unused", async () => {
+    const item = await kemiItem();
+    answer = order();
+    await payItem(t.db, fakeAccount(() => ({ status: "refused", refusal: { code: "network_error", layer: "request", message: "down", keepKey: true } })).account, item, noQuote, WED, opts());
+    expect(await row(item.id)).toMatchObject({ attempts: 0 });
+    const later = new Date(WED.getTime() + 8 * MIN);
+    const { account, execute, alreadyPaid } = fakeAccount();
+    expect(await payItem(t.db, account, await view(item.id), noQuote, later, opts())).toBe("waiting");
+    expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:linq`);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", attempts: 1 });
+    // If the vault can't say, the key stays.
+    const item2 = await kemiItem({ dueKey: "k2" });
+    await payItem(t.db, fakeAccount(() => ({ status: "refused", refusal: { code: "network_error", layer: "request", message: "down", keepKey: true } })).account, item2, noQuote, WED, opts());
+    const unsure = fakeAccount();
+    unsure.alreadyPaid.mockRejectedValue(new Error("unreadable"));
+    await payItem(t.db, unsure.account, await view(item2.id), noQuote, later, opts());
+    expect(await row(item2.id)).toMatchObject({ attempts: 0 });
+  });
+
+  it("a 409 (Linq's order under this key ran out): the key moves on only after the vault says it is unused", async () => {
+    const item = await kemiItem();
+    answer = async () => {
+      throw new LinqError("That order has expired or moved on.", 409);
+    };
+    const { account, execute, alreadyPaid } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("waiting");
+    expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:linq`);
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ attempts: 1 });
+
+    // The vault says it was used: marked sent, the key never moves.
+    const used = await kemiItem({ dueKey: "k2" });
+    const paidAccount = fakeAccount();
+    paidAccount.alreadyPaid.mockResolvedValue("already-paid:cd");
+    expect(await payItem(t.db, paidAccount.account, used, noQuote, WED, opts())).toBe("sent");
+    expect(await row(used.id)).toMatchObject({ attempts: 0, payStatus: "sent" });
+  });
+
+  it("a 429 (too many orders this minute): waits about a minute with the same key, not counted as a try", async () => {
+    const item = await kemiItem();
+    answer = async () => {
+      throw new LinqError("Too many requests", 429);
+    };
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("waiting");
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "transient", attempts: 0, retryAt: new Date(WED.getTime() + MIN) });
+    // The next try asks Linq again under the same key.
+    answer = order();
+    expect(await payItem(t.db, fakeAccount().account, await view(item.id), noQuote, new Date(WED.getTime() + MIN), opts())).toBe("sent");
+    expect(ordersMade.map((o) => o.orderId)).toEqual([`${item.id}:linq`, `${item.id}:linq`]);
+  });
+
+  it("over the ceiling the owner signed: parked as 'owner:rate' with the plain card, nothing paid", async () => {
+    const item = await kemiItem();
+    answer = order({ usdMicros: 53_340_000n }); // ₦1,500 per $1 today
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("waiting");
+    expect(execute).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:rate", payReason: "₦80,000 now costs $53.34, up from $50.00. Pay it?" });
+  });
+
+  it("an order for another bank account than their saved one is refused: nothing paid", async () => {
+    const item = await kemiItem();
+    answer = order({ bank: { bankCode: "058", accountNumber: "9999999999" } });
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("failed");
+    expect(execute).not.toHaveBeenCalled();
+    expect((await row(item.id)).payReason).toBe("The naira service's order wasn't for their saved bank account, so nothing was sent.");
+  });
+
+  it("an order above the largest single payment isn't paid", async () => {
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify(rules({ treasury: USDC, payoutTokens: [USDC], timeZone: "UTC", perPaymentCapUsd: usd(40), approvalThresholdUsd: usd(40) })) } });
+    const item = await kemiItem();
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("failed");
+    expect(execute).not.toHaveBeenCalled();
+    expect((await row(item.id)).payReason).toMatch(/more than your largest single payment/);
+  });
+
+  it("no naira provider here (or a practice one that can't pay yet): nothing paid, said plainly", async () => {
+    const item = await kemiItem();
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, { ramp: () => null })).toBe("failed");
+    expect((await row(item.id)).payReason).toBe("Paying people in naira isn't available here yet, so nothing was sent.");
+    const item2 = await kemiItem({ dueKey: "k2" });
+    answer = async () => {
+      throw new RampError("Practice payouts of an exact naira amount aren't ready yet.");
+    };
+    expect(await payItem(t.db, account, item2, noQuote, WED, opts())).toBe("failed");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("at most one new naira order per agent run: the next waits a minute, same key", async () => {
+    const run = { linqOrders: 0 };
+    const a = await kemiItem();
+    const b = await kemiItem({ dueKey: "k2" });
+    const { account } = fakeAccount();
+    expect(await payItem(t.db, account, a, noQuote, WED, opts({ run }))).toBe("sent");
+    expect(await payItem(t.db, account, b, noQuote, WED, opts({ run }))).toBe("planned");
+    expect(ordersMade).toHaveLength(1);
+    expect(await row(b.id)).toMatchObject({ payStatus: "planned", attempts: 0, retryAt: new Date(WED.getTime() + MIN) });
+  });
+});
+
+describe("Bursr's fee on naira pay (0.5% plus the one-time $0.50 setup, to its earnings address)", () => {
+  it("is paid with vault::pay to the earnings address on the signed list, under `<id>:fee`; the setup fee only once", async () => {
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    await setPolicy([OWNER, EARNINGS]);
+    const { account, execute } = fakeAccount();
+    const item = await kemiItem();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("sent");
+    expect(execute).toHaveBeenCalledTimes(2);
+    const [fee, key] = execute.mock.calls[1];
+    // 0.5% of $50.01 is $0.25 (whole cents, down), plus $0.50 setup.
+    expect(fee).toEqual({ kind: "withdraw", asset: USDC.assetId, amount: 750_000n, chain: "sui", recipient: EARNINGS, memo: null });
+    expect(key).toBe(`${item.id}:fee`);
+    expect("order" in fee).toBe(false);
+    expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee" } })).message).toBe("Bursr's fee for paying Kemi in naira (Weekly pay): $0.75, with the one-time $0.50 setup.");
+
+    const next = await kemiItem({ dueKey: "k2", payPeriod: "2026-12-14" });
+    await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_kemi: { kind: 0, max: "52500000", ngn: NGN.toString(), koboPerUsd: "160000" } } });
+    const second = fakeAccount();
+    expect(await payItem(t.db, second.account, next, noQuote, WED, opts())).toBe("sent");
+    expect(second.execute.mock.calls[1][0]).toMatchObject({ recipient: EARNINGS, amount: 250_000n });
+  });
+
+  it("is skipped (and logged) when no earnings address is set, or it isn't on the signed list: the payout still goes", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, await kemiItem(), noQuote, WED, opts())).toBe("sent");
+    expect(execute).toHaveBeenCalledTimes(1);
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    const other = fakeAccount();
+    expect(await payItem(t.db, other.account, await kemiItem({ dueKey: "k2" }), noQuote, WED, opts())).toBe("sent");
+    expect(other.execute).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+
+  it("a refused fee never blocks or undoes the payout, and its setup fee goes with a later payment", async () => {
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    await setPolicy([OWNER, EARNINGS]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { account } = fakeAccount((req) =>
+      req.kind === "withdraw" && req.recipient === EARNINGS ? { status: "refused", refusal: { code: "spend_budget_exceeded", layer: "budget", message: "Weekly limit" } } : { status: "accepted", correlationId: "D1@812", simulated: false },
+    );
+    const item = await kemiItem();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("sent");
+    expect((await row(item.id)).payStatus).toBe("sent");
+    expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
+    warn.mockRestore();
+  });
+});
+
+describe("following a naira payout (refreshLivePayments, Linq's webhook)", () => {
+  async function sentItem() {
+    const item = await kemiItem();
+    await payItem(t.db, fakeAccount().account, item, noQuote, WED, opts());
+    return item;
+  }
+
+  it("maps Linq's statuses: disbursed or settled is delivered, failed is refunded, a timeout failed, anything else still on its way", () => {
+    expect(linqOutcome("disbursed").state).toBe("done");
+    expect(linqOutcome("Settled in treasury").state).toBe("done");
+    expect(linqOutcome("failed").state).toBe("refunded");
+    expect(linqOutcome("timeout: no deposit received").state).toBe("failed");
+    for (const s of ["initiated", "processing: wallet worker on it..", "processing: in bank queue"]) expect(linqOutcome(s).state).toBe("pending");
+    expect(linqOutcome("", "order.completed").state).toBe("done");
+    expect(linqOutcome("", "order.failed").state).toBe("refunded");
+  });
+
+  it.each([
+    ["disbursed", "delivered"],
+    ["failed", "refunded"],
+    ["timeout: no deposit received", "failed"],
+    ["processing: in bank queue", "sent"],
+  ] as const)("Linq says %s: the payment is %s (the vault's own payment first)", async (status, next) => {
+    const item = await sentItem();
+    const outcome = vi.fn<AgentAccount["outcome"]>(async (ref: string): Promise<Outcome> => (ref.startsWith("linq:") ? linqOutcome(status) : { state: "done", txHash: "D1" }));
+    await refreshLivePayments(t.db, { ...fakeAccount().account, outcome });
+    expect(outcome.mock.calls.map(([ref]) => ref)).toEqual(["D1@812", `linq:ord_${item.id}:linq`]);
+    expect((await row(item.id)).payStatus).toBe(next);
+  });
+
+  it("the vault's payment that failed means nothing was sent: Linq isn't asked", async () => {
+    const item = await sentItem();
+    const outcome = vi.fn<AgentAccount["outcome"]>(async () => ({ state: "failed", reason: "aborted" }));
+    await refreshLivePayments(t.db, { ...fakeAccount().account, outcome });
+    expect(outcome).toHaveBeenCalledTimes(1);
+    expect((await row(item.id)).payStatus).toBe("failed");
+  });
+
+  it("one status that can't be read leaves that payment sent; the rest go on", async () => {
+    const broken = await sentItem();
+    const next = await kemiItem({ dueKey: "k2" });
+    await payItem(t.db, fakeAccount().account, next, noQuote, WED, opts());
+    const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const outcome = vi.fn<AgentAccount["outcome"]>(async (ref: string) => {
+      if (ref === `linq:ord_${broken.id}:linq`) throw new LinqError("not found", 404);
+      return ref.startsWith("linq:") ? linqOutcome("disbursed") : { state: "done" };
+    });
+    await refreshLivePayments(t.db, { ...fakeAccount().account, outcome });
+    expect((await row(broken.id)).payStatus).toBe("sent");
+    expect((await row(next.id)).payStatus).toBe("delivered");
+    err.mockRestore();
+  });
+
+  it("Linq's webhook moves the Sui payout the same way, once, and says so", async () => {
+    const item = await sentItem();
+    await applySuiLinqUpdate(t.db, `ord_${item.id}:linq`, "failed", "order.failed");
+    await applySuiLinqUpdate(t.db, `ord_${item.id}:linq`, "disbursed", "order.completed");
+    expect(await row(item.id)).toMatchObject({ payStatus: "refunded" });
+    expect(await t.db.auditEvent.count({ where: { actor: "linq" } })).toBe(1);
+    const other = await kemiItem({ dueKey: "k2" });
+    await payItem(t.db, fakeAccount().account, other, noQuote, WED, opts());
+    await applySuiLinqUpdate(t.db, `ord_${other.id}:linq`, "processing: in bank queue", "order.processing");
+    expect((await row(other.id)).payStatus).toBe("sent");
+    await applySuiLinqUpdate(t.db, `ord_${other.id}:linq`, "disbursed", "order.completed");
+    expect((await row(other.id)).payStatus).toBe("delivered");
+  });
+});
+
+describe("the wallet account and the owner's screens", () => {
+  it("the Sui account reads a 'linq:' reference from Linq's status", async () => {
+    const { SuiVaultAccount } = await import("./agent-account/sui");
+    const linqStatus = vi.fn(async () => ({ status: "disbursed" }));
+    const account = new SuiVaultAccount({ vaultId: VAULT, agentSecret: "", policy: {} as never, policyRevision: 1, linqStatus });
+    expect(await account.outcome("linq:ord_1")).toEqual({ state: "done" });
+    expect(linqStatus).toHaveBeenCalledWith("ord_1");
+    linqStatus.mockResolvedValueOnce({ status: "failed" });
+    expect((await account.outcome("linq:ord_1")).state).toBe("refunded");
+  });
+
+  it("a parked naira payment offers 'Pay it yourself' in naira; the agent can be let back only for regular pay", async () => {
+    const { suiParkedChoices } = await import("./agent/view");
+    const base = { kind: "one_off", payPeriod: null, payout: naira };
+    expect(suiParkedChoices({ ...base, payCode: "owner:naira" })).toEqual({ payKind: "pay_naira_owner", canRelease: false });
+    expect(suiParkedChoices({ kind: "wages", payPeriod: "2026-11-30", payout: naira, payCode: "owner:past" })).toEqual({ payKind: "pay_naira_owner", canRelease: false });
+    expect(suiParkedChoices({ kind: "wages", payPeriod: "2026-12-07", payout: naira, payCode: "owner:unsigned" })).toEqual({ payKind: "pay_naira_owner", canRelease: true });
+    expect(suiParkedChoices({ kind: "wages", payPeriod: "2026-12-07", payout: naira, payCode: "owner:rate" })).toEqual({ payKind: "rate_update", canRelease: false });
+  });
+});

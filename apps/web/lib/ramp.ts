@@ -49,6 +49,8 @@ export interface OffRampOrder {
   usdMicros: bigint;
   ngnKobo: bigint;
   koboPerUsd: bigint;
+  /** The bank account the provider says the order pays, when it says (Sui: checked against the request by lib/linq.ts and again by lib/pay.ts). */
+  bank?: { bankCode: string; accountNumber: string };
 }
 
 /** A cash-out order to place. */
@@ -205,6 +207,7 @@ export function makeLinqRamp(linq: LinqClient, chain: RampChain = "stellar"): Ra
           usdMicros: o.usdcUnits, // what the vault sends, rounded up
           ngnKobo: o.ngnKobo, // exact naira: checked equal to what was asked
           koboPerUsd: BigInt(Math.round(Number(o.rate) * 100)), // shown to the owner; the payout is amountNGN
+          ...(o.bankAccount !== undefined || o.bankCode !== undefined ? { bank: { bankCode: (o.bankCode ?? bank.bankCode).trim(), accountNumber: (o.bankAccount ?? bank.accountNumber).trim() } } : {}),
         };
       }
       const o = await linq.createOfframp({ amountStableCoin: cents(usdMicros), bankAccount: bank.accountNumber, bankCode: bank.bankCode, bankName: bank.bankName, accountName: bank.accountName, refundAddress, customerRef, idempotencyKey: orderId });
