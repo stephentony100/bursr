@@ -165,6 +165,43 @@ describe("the agent's pay loop, Sui edition", () => {
     expect(await cy()).toMatchObject({ payStatus: "sent", references: JSON.stringify(["already-paid:cc"]) });
   });
 
+  describe("a try cut short (the process stopped while the payment was 'paying')", () => {
+    const ben = () => t.db.planItem.findFirstOrThrow({ where: { payeeId: "p_ben" } });
+    const stuck = async (lease: Date) => {
+      const item = await ben();
+      await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "paying", payCode: null, retryAt: lease } });
+      return item;
+    };
+
+    it("its lease not run out: left alone, not paid again", async () => {
+      await stuck(new Date(NOW.getTime() + 5 * 60_000));
+      await runAgent(t.db, { now: NOW });
+      expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === BEN)).toBe(false);
+      expect((await ben()).payStatus).toBe("paying");
+    });
+
+    it("lease run out, the key used: recorded as sent, not paid again", async () => {
+      const item = await stuck(new Date(NOW.getTime() - 60_000));
+      const alreadyPaid = vi.fn(async () => "already-paid:bb");
+      fake.account!.alreadyPaid = alreadyPaid;
+      const r = await runAgent(t.db, { now: NOW });
+      expect(alreadyPaid).toHaveBeenCalledWith(`${item.id}:withdraw`);
+      expect(execute.mock.calls.some(([req]) => req.kind === "withdraw" && req.recipient === BEN)).toBe(false);
+      expect(r.sent).toBe(1);
+      expect(await ben()).toMatchObject({ payStatus: "sent", references: JSON.stringify(["already-paid:bb"]) });
+    });
+
+    it("lease run out, the key not used: tried again in the same run under the same key", async () => {
+      const item = await stuck(new Date(NOW.getTime() - 60_000));
+      fake.account!.alreadyPaid = async () => null;
+      await runAgent(t.db, { now: NOW });
+      const paidBen = execute.mock.calls.filter(([req]) => req.kind === "withdraw" && req.recipient === BEN);
+      expect(paidBen).toHaveLength(1);
+      expect(paidBen[0][1]).toBe(`${item.id}:withdraw`);
+      expect(await ben()).toMatchObject({ payStatus: "sent", attempts: 0 });
+    });
+  });
+
   it("a payday twin already paid is set aside before any route is asked", async () => {
     // Two of Ada's pay for the same (past) week: the non-atomic dueKey check let both in, and the first was sent.
     // Routed first, the twin would be handed to the owner as a past week.

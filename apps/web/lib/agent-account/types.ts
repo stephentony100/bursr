@@ -55,6 +55,11 @@ export interface AgentAccount {
    */
   alreadyPaid?(idempotencyKey: string): Promise<string | null>;
   /**
+   * Sui only: a person's standing order as the wallet keeps it: whether a week or month was paid, and the latest one
+   * (its period index). Null when they have none. Throws when it can't be read.
+   */
+  standingOrder?(person: string): Promise<{ paid: boolean; lastPeriod: number } | null>;
+  /**
    * Sui only: the agent pauses all payments in the wallet itself (vault::freeze_payments; only the owner can turn them
    * back on). Throws when it can't.
    */

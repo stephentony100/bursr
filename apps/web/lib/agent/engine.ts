@@ -4,7 +4,7 @@ import { PayoutSchema, type Payout } from "../domain";
 import { isNairaPayout } from "../naira-payee";
 import type { PrismaClient } from "../generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "../money";
-import { AGENT_MAY_CHANGE, closeFinishedPlans, DELIVERY_MISMATCH, holdSuiItem, payItem, refreshPayments, suiAgentRoute } from "../pay";
+import { AGENT_MAY_CHANGE, closeFinishedPlans, DELIVERY_MISMATCH, holdSuiItem, payItem, reclaimStuckPays, refreshPayments, suiAgentRoute } from "../pay";
 import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
@@ -126,6 +126,13 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       await settleOwnerPays(db, { now });
     } catch (e) {
       console.error("[bursar] settling the owner's own payments:", e instanceof Error ? e.message : String(e));
+    }
+    // The agent's own tries cut short (the process stopped mid-try): once their lease runs out, the wallet says whether
+    // they went through (sent) or not (back to waiting with the same key, tried again below).
+    try {
+      report.sent += (await reclaimStuckPays(db, account, now)).sent;
+    } catch (e) {
+      console.error("[bursar] picking up tries cut short:", e instanceof Error ? e.message : String(e));
     }
   }
 

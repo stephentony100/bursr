@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   sweepIntoVault: vi.fn(),
   transactionStatus: vi.fn(),
   vaultKeyUsed: vi.fn(),
+  readVaultOrderRecords: vi.fn(),
   getStatus: vi.fn(),
 }));
 vi.mock("../sui", async (importOriginal) => {
@@ -25,6 +26,7 @@ vi.mock("../sui", async (importOriginal) => {
     sweepIntoVault: h.sweepIntoVault,
     transactionStatus: h.transactionStatus,
     vaultKeyUsed: h.vaultKeyUsed,
+    readVaultOrderRecords: h.readVaultOrderRecords,
   };
 });
 
@@ -879,5 +881,25 @@ describe("a business set up in the Sui edition shows its vault balance", () => {
     h.readVault.mockResolvedValue(fixtureVault({ balance: 12_340_000n }));
     const s = await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 }).status();
     expect(s.balances[business.rules.treasury.assetId]).toBe(12_340_000n);
+  });
+});
+
+describe("SuiVaultAccount.standingOrder: the wallet's own record of a person's regular pay", () => {
+  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
+  const ORDERS = "0x" + "0d".repeat(32);
+
+  it("reads whether a period was paid and the latest one", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ ordersTable: ORDERS }));
+    h.readVaultOrderRecords.mockResolvedValue({ p_ada: { kind: 0, max: 50n, paid: true, lastPeriod: 2971, paidThroughDay: 20800 } });
+    expect(await account().standingOrder("p_ada")).toEqual({ paid: true, lastPeriod: 2971 });
+    expect(h.readVaultOrderRecords).toHaveBeenCalledWith(ORDERS, ["p_ada"], {});
+  });
+
+  it("is null for someone with no order, and throws when the orders can't be found", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ ordersTable: ORDERS }));
+    h.readVaultOrderRecords.mockResolvedValue({});
+    expect(await account().standingOrder("p_ben")).toBeNull();
+    h.readVault.mockResolvedValue(fixtureVault({ ordersTable: null }));
+    await expect(account().standingOrder("p_ben")).rejects.toThrow(/standing orders/);
   });
 });

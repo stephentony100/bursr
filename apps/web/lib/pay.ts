@@ -350,6 +350,58 @@ async function markPaidEarlier(
   return "sent";
 }
 
+/** Sui: how long the agent's own "paying" claim on an item lasts before it counts as cut short (reclaimStuckPays). */
+export const PAYING_LEASE_MS = 10 * MINUTE;
+const payingLease = (now: Date) => new Date(now.getTime() + PAYING_LEASE_MS);
+
+/** The agent's own "paying" claim (not the owner's "Pay it yourself", whose code starts with SUI_OWNER_PAYING). */
+const AGENT_PAYING = { payStatus: "paying", OR: [{ payCode: null }, { NOT: { payCode: { startsWith: SUI_OWNER_PAYING } } }] };
+
+const CUT_SHORT = "My last try to pay this stopped before I heard back, and your Bursr wallet shows it wasn't paid. I'll try again with the same payment, so it can't be paid twice.";
+
+/**
+ * Sui: the agent's own tries cut short. A try takes the item as "paying" with a lease (PAYING_LEASE_MS); if the process
+ * stopped before writing "sent" or why it stopped, nothing else would ever pick it up. Once the lease has run out, the
+ * vault is asked whether the try's key was used: if it was, the payment is marked sent; if not, it goes back to waiting
+ * with the SAME key (a replay can't pay twice); if the vault can't say, the lease is extended and it is asked again.
+ * (A claim with no lease at all predates the lease and counts as run out.) The owner's own claims are never touched.
+ */
+export async function reclaimStuckPays(db: PrismaClient, account: AgentAccount, now = new Date()): Promise<{ sent: number; back: number }> {
+  const done = { sent: 0, back: 0 };
+  if (account.backend !== "sui") return done;
+  const expired = { OR: [{ retryAt: null }, { retryAt: { lte: now } }] };
+  const stuck = await db.planItem.findMany({ where: { AND: [AGENT_PAYING, expired] }, select: { id: true, planId: true } });
+  for (const row of stuck) {
+    const item = (await getPlan(db, row.planId))?.items.find((i) => i.id === row.id);
+    if (!item) continue;
+    const landed = await settleLandedTry(db, account, item, now, { always: true });
+    if (landed === "sent") {
+      done.sent++;
+      continue;
+    }
+    if (landed === "unsure") {
+      await db.planItem.updateMany({ where: { id: row.id, AND: [AGENT_PAYING, expired] }, data: { retryAt: new Date(now.getTime() + 5 * MINUTE) } });
+      continue;
+    }
+    // Same key (attempts unchanged): only a try that certainly sent nothing moves the key on.
+    const { count } = await db.planItem.updateMany({
+      where: { id: row.id, AND: [AGENT_PAYING, expired] },
+      data: { payStatus: "waiting", payCode: "transient", payReason: CUT_SHORT, retryAt: now },
+    });
+    if (count === 0) continue;
+    done.back++;
+    await db.auditEvent.create({
+      data: {
+        kind: "payment_waiting",
+        actor: "agent",
+        message: `Waiting to pay ${item.payeeName} (${item.forWhat}). ${CUT_SHORT}`,
+        data: JSON.stringify({ itemId: item.id, problem: "transient", retryAt: now }),
+      },
+    });
+  }
+  return done;
+}
+
 /** Where a payment stands after one try: paid, waiting for the agent's next try, or failed (the owner decides). */
 export async function payItem(
   db: PrismaClient,
@@ -479,7 +531,7 @@ export async function payItem(
     // overwritten under its own key: a later try under that key reuses it (above), and only a new key saves another.
     const taken = await db.planItem.updateMany({
       where: { id: item.id, ...AGENT_MAY_CHANGE },
-      data: { payStatus: "paying", ...(reused ? {} : { quote: withLiveQuote(saved?.quote, live, k, now) }) },
+      data: { payStatus: "paying", retryAt: payingLease(now), ...(reused ? {} : { quote: withLiveQuote(saved?.quote, live, k, now) }) },
     });
     if (taken.count === 0) return statusNow(db, item.id);
 
@@ -493,7 +545,7 @@ export async function payItem(
       { kind: "withdraw", asset: usdc.assetId, amount: live.amountIn, chain: "sui", recipient: live.depositAddress, memo: null, order: { person: route.person, period: route.period } },
       k,
     );
-    if (paid.status === "refused" && paid.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, item);
+    if (paid.status === "refused" && paid.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, account, item, { person: route.person, period: route.period });
     if (paid.status === "refused" && paid.refusal.code === "period_past") {
       return waitForOwner(db, item, "past", suiPastReason(item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week"));
     }
@@ -527,6 +579,17 @@ export async function payItem(
   };
 
   try {
+    // Sui: an unclear last try may have gone through. Ask the vault about the CURRENT key before anything else, even
+    // the checks on the person below: a payment that landed is marked sent, never failed (which would let a later
+    // "Try again" or new details move to a new key and pay it twice), and never handed to the owner.
+    const isSui = account.backend === "sui";
+    if (isSui) {
+      const landed = await settleLandedTry(db, account, item, now);
+      if (landed === "sent") return "sent";
+      if (landed === "unsure") return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+    }
+    // Sui keeps the key even on these: the vault was just asked about it, and only the owner's own action moves it on.
+    const suiKeep = isSui ? ({ keepKey: true } as const) : {};
     const business = (await getBusiness(db))!;
     const planned = item.payout;
     if (!planned) return stop({ kind: "final", message: "No payee to pay." });
@@ -535,13 +598,13 @@ export async function payItem(
         ? business.rules.fee && { payout: business.rules.fee.payout, payoutChangedAt: null }
         : (await listPayees(db)).find((p) => p.id === item.payeeId);
     if (!payee) {
-      return stop({ kind: "final", message: item.kind === "fee" ? "Bursr's fee was removed from your rules, so it wasn't paid." : "You removed this person, so they weren't paid." });
+      return stop({ ...suiKeep, kind: "final", message: item.kind === "fee" ? "Bursr's fee was removed from your rules, so it wasn't paid." : "You removed this person, so they weren't paid." });
     }
     if (!samePayout(payee.payout, planned)) {
-      return stop({ kind: "final", message: "Their payment details changed after this payment was set up, so it wasn't paid. It will come back with their new details." });
+      return stop({ ...suiKeep, kind: "final", message: "Their payment details changed after this payment was set up, so it wasn't paid. It will come back with their new details." });
     }
     if (isOnPayoutHold(payee, now)) {
-      return stop({ kind: "final", message: "Their payment details changed recently and are on a 48-hour safety hold, so they weren't paid." });
+      return stop({ ...suiKeep, kind: "final", message: "Their payment details changed recently and are on a 48-hour safety hold, so they weren't paid." });
     }
 
     const rules = business.rules;
@@ -554,12 +617,11 @@ export async function payItem(
     let sui: { recipient: string; order?: { person: string; period: number } } | null = null;
     if (account.backend === "sui") {
       const route = await routeFor(db, item, "id" in payee ? { id: payee.id, payout: payee.payout, recurring: payee.recurring } : { payout: payee.payout }, rules, now);
-      if (route.via === "owner" || route.via === "not-yet") return holdSuiItem(db, account, item, route, now);
-      // An unclear last try may have gone through: its payment is already in the vault's week, so Bursr's own limit
-      // checks below would refuse it, count a try and move to a new key that pays again. Ask the vault first.
-      const landed = await settleLandedTry(db, account, item, now);
-      if (landed === "sent") return "sent";
-      if (landed === "unsure") return stop({ kind: "transient", message: UNSURE, definite: false, until: new Date(now.getTime() + 5 * MINUTE) });
+      // (The vault was asked above whether an unclear last try went through, so these are handed over or wait as they are.
+      // Had it landed, its payment would already be in the vault's week, and Bursr's own limit checks below would refuse
+      // it, count a try and move to a new key that pays again.)
+      if (route.via === "owner") return waitForOwner(db, item, route.kind, route.reason);
+      if (route.via === "not-yet") return waitForItsPeriod(db, item, route.reason);
       // Someone on another chain (mainnet only: effectiveSuiRoute): the vault pays 1Click's deposit address.
       if (route.via === "cross-chain") return await payAcrossChains(route);
       sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
@@ -605,8 +667,9 @@ export async function payItem(
       return stop({ kind: "payee", message: `${item.payeeName}'s Stellar wallet can't receive USDC yet. Ask them to add USDC to it (in Freighter: Manage assets, then add USDC by Circle). I'll check again every day.` });
     }
 
-    // Taken for this try only if nothing else took it since (the owner's own payment above all).
-    const taken = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { payStatus: "paying" } });
+    // Taken for this try only if nothing else took it since (the owner's own payment above all). Sui: with a lease, so a
+    // try cut short (the process stopped) is picked up again (reclaimStuckPays), never left "paying" for ever.
+    const taken = await db.planItem.updateMany({ where: { id: item.id, ...AGENT_MAY_CHANGE }, data: { payStatus: "paying", ...(isSui ? { retryAt: payingLease(now) } : {}) } });
     if (taken.count === 0) return statusNow(db, item.id);
     const references: string[] = [];
     let amountSent = amountOut;
@@ -650,7 +713,7 @@ export async function payItem(
         : { kind: "withdraw", asset: token.assetId, amount: withdrawAmount, chain: token.chain, recipient: planned.address, memo: planned.memo },
       key("withdraw"),
     );
-    if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, item);
+    if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_already_paid") return alreadyPaidForPeriod(db, account, item, sui.order);
     // The week or month ended between the route and the payment (a boundary): the owner pays it, like any past period.
     if (withdraw.status === "refused" && sui?.order && withdraw.refusal.code === "period_past") {
       return waitForOwner(db, item, "past", suiPastReason(item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week"));
@@ -692,10 +755,16 @@ export async function payItem(
  * Sui: the vault refused with EPeriodPaid (code 14). Nothing was sent. Its record only moves up, so this means THIS
  * week or month OR A LATER ONE was paid (this item's own earlier try would have come back as paid,
  * lib/agent-account/sui.ts). Only when Bursr has this period's payment for them (sent or delivered) is the item set
- * aside as done, like a twin for the same payday (lib/agent/engine.ts). Otherwise a later period was paid first and
- * this one would be skipped silently: it goes to the owner, whose owner_pay_order can still pay it.
+ * aside as done, like a twin for the same payday (lib/agent/engine.ts). Otherwise it goes to the owner, told which from
+ * the wallet's record of the order: a later period paid first (owner_pay_order can still pay this one), or exactly this
+ * period paid with no record in Bursr (check with the person, then mark it paid another way).
  */
-async function alreadyPaidForPeriod(db: PrismaClient, item: PlanItemView): Promise<PlanItemView["payStatus"]> {
+async function alreadyPaidForPeriod(
+  db: PrismaClient,
+  account: AgentAccount,
+  item: PlanItemView,
+  order: { person: string; period: number },
+): Promise<PlanItemView["payStatus"]> {
   const period = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
   const paid = item.payPeriod
     ? await db.planItem.findFirst({ where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: { in: ["sent", "delivered"] } }, select: { id: true } })
@@ -718,7 +787,26 @@ async function alreadyPaidForPeriod(db: PrismaClient, item: PlanItemView): Promi
         `The money for this ${period} came back because the exchange service couldn't deliver it. The agent can't pay this ${period} again: pay them another way, then mark it paid.`,
       );
     }
-    return waitForOwner(db, item, "past", `The agent can't pay this ${period} any more because a later ${period} was already paid. Pay it yourself.`);
+    // Which: the wallet's own record of their order says whether exactly this period, or a later one, was paid.
+    let last: number | null = null;
+    try {
+      const record = account.standingOrder ? await account.standingOrder(order.person) : null;
+      last = record?.paid ? record.lastPeriod : null;
+    } catch {
+      /* unreadable: say it without guessing which */
+    }
+    if (last === order.period) {
+      return waitForOwner(db, item, "past", `The wallet shows this ${period} already paid, but Bursr has no record of it. Check with the person, then mark it paid another way.`);
+    }
+    if (last !== null && last > order.period) {
+      return waitForOwner(db, item, "past", `The agent can't pay this ${period} any more because a later ${period} was already paid. Pay it yourself.`);
+    }
+    return waitForOwner(
+      db,
+      item,
+      "past",
+      `The agent can't pay this ${period}: the wallet shows this ${period} or a later one already paid. Check with the person, then pay it yourself or mark it paid another way.`,
+    );
   }
   const reason = `Already paid for that ${period}.`;
   await db.planItem.update({ where: { id: item.id }, data: { placement: "held", reason, payStatus: "planned", payReason: null, payCode: null, retryAt: null, neededUsd: null } });

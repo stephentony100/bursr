@@ -15,6 +15,7 @@ import {
   isRejection,
   maxEpochOf,
   readVault,
+  readVaultOrderRecords,
   recordSponsorSpend,
   simulateSponsored,
   sponsorChargeOf,
@@ -384,6 +385,15 @@ export class SuiVaultAccount implements AgentAccount {
     if (!v.usedKeysTable) throw new Error("Bursr couldn't read your wallet's payment records just now.");
     const used = await vaultKeyUsed(v.usedKeysTable, key, this.cfg.client ? { client: this.cfg.client } : {});
     return used ? `${ALREADY_PAID}${hex(key)}` : null;
+  }
+
+  /** The person's standing order as the vault keeps it (vault.move StandingOrder): paid at all, and the latest period. */
+  async standingOrder(person: string): Promise<{ paid: boolean; lastPeriod: number } | null> {
+    const opts = this.cfg.client ? { client: this.cfg.client } : {};
+    const v = await readVault(this.cfg.vaultId, opts);
+    if (!v.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders.");
+    const order = (await readVaultOrderRecords(v.ordersTable, [person], opts))[person];
+    return order ? { paid: order.paid, lastPeriod: order.lastPeriod } : null;
   }
 
   /**
