@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- fakes that reach into the Sui SDK client and the decoded transaction's inputs, which the tests only poke at */
 import type { Policy } from "@near-intents-agent-api/sdk";
 import { bcs } from "@mysten/sui/bcs";
+import { SimulationError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Inputs, Transaction } from "@mysten/sui/transactions";
@@ -156,7 +157,7 @@ const sponsorKey = Ed25519Keypair.generate();
 
 type Call = { method: string; args: any };
 
-function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; executed?: unknown; executeThrows?: unknown } = {}) {
+function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; executed?: unknown; executeThrows?: unknown; resolveThrows?: Error } = {}) {
   const calls: Call[] = [];
   const success = (digest: string) => ({
     $kind: "Transaction",
@@ -165,6 +166,8 @@ function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; execute
   const client = {
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
+        // The real gRPC client simulates while it builds, and throws SimulationError when the vault would refuse.
+        if (opts.resolveThrows) throw opts.resolveThrows;
         // What the network would say: the vault is a shared object; the gas price and the expiry.
         data.inputs.forEach((input: any, i: number) => {
           if (input.$kind === "UnresolvedObject") {
@@ -359,6 +362,33 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     } finally {
       sign.mockRestore();
     }
+  });
+
+  // The real gRPC client: the vault's refusal arrives while the transaction is built (SimulationError), before any
+  // simulation of Bursr's own. Seen live on testnet (M4 Task 7).
+  const atBuild = (code: number) => new SimulationError(`Transaction resolution failed: abort code: ${code}`, { executionError: abort(code).FailedTransaction.status.error as never });
+
+  it("a used key (5) while building is accepted as already paid: nothing signed, sent or held", async () => {
+    const { client, calls } = fakeClient({ resolveThrows: atBuild(5) });
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+      expect(out).toEqual({ status: "accepted", correlationId: `already-paid:${hex(suiPaymentKey("item-1:withdraw"))}`, simulated: false });
+      expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
+  it.each([2, 3, 4, 19])("refusal %i while building keeps the key, like the same refusal after sending", async (code) => {
+    const out = await payingAccount({ client: fakeClient({ resolveThrows: atBuild(code) }).client }).execute(withdraw(), "item-1:withdraw");
+    expect(out).toMatchObject({ status: "refused", refusal: { message: word(code), keepKey: true } });
+  });
+
+  it("14 while building is 'already paid for that week or month', never a network error", async () => {
+    const out = await payingAccount({ client: fakeClient({ resolveThrows: atBuild(14) }).client }).execute(withdraw({ order: { person: "p_ben", period: 2971 } }), "item-1:withdraw");
+    expect(out).toEqual({ status: "refused", refusal: { code: "period_already_paid", layer: "policy", message: "Already paid for that week or month." } });
   });
 
   it("an already-used key (vault error 5) is accepted as already paid: an earlier try went through", async () => {

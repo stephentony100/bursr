@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- fakes that reach into the Sui SDK client and its transaction builder internals (resolver data, call arguments), which the tests only poke at */
 import { bcs } from "@mysten/sui/bcs";
+import { SimulationError } from "@mysten/sui/client";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
@@ -11,7 +12,7 @@ import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
-import { settleOwnerPays } from "./sui-owner-pay";
+import { ownerAlreadyPaidRef, settleOwnerPays } from "./sui-owner-pay";
 import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
 import { onboardingState } from "./onboarding";
 import { policyNeedsSigning } from "./owner-actions";
@@ -52,6 +53,8 @@ const h = vi.hoisted(() => ({
   chain: null as unknown as Chain,
   /** Build transactions with no expiry (maxEpochOf gives null). */
   noExpiry: false,
+  /** Thrown once by the next build, as the real gRPC client does when the network's simulation fails (SimulationError). */
+  resolveThrows: null as Error | null,
 }));
 
 vi.mock("./sui", async (importOriginal) => {
@@ -63,6 +66,9 @@ vi.mock("./sui", async (importOriginal) => {
   const client = {
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
+        const fail = h.resolveThrows;
+        h.resolveThrows = null;
+        if (fail) throw fail;
         data.gasData.price ??= "1000";
         if (h.noExpiry) data.expiration = { $kind: "None", None: true };
         data.expiration ??= {
@@ -987,6 +993,18 @@ describe("pay it yourself", () => {
 
     // Marked as being paid by the owner, so the agent's loop skips it.
     expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: expect.stringMatching(/^owner_paying:past\|/), references: "[]" });
+  });
+
+  it("a used key (5) while the network builds it: an earlier approval went through, so it's recorded as paid, once", async () => {
+    const item = await parked();
+    h.resolveThrows = new SimulationError("Transaction resolution failed: abort code: 5", {
+      executionError: { $kind: "MoveAbort", message: "abort", command: 0, MoveAbort: { abortCode: "5", location: { package: suiNetwork().packageId, module: "vault", functionName: "owner_pay_order" } } } as never,
+    });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow("This payment was already paid.");
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", payCode: null, references: JSON.stringify([ownerAlreadyPaidRef(item.id, 0)]) });
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_pay_order_owner" } })).toBe(1);
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(/already paid/i);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_pay_order_owner" } })).toBe(1);
   });
 
   it("pay_owner: owner_pay(vault, key, to, amount) for a one-off to an address not on the list", async () => {

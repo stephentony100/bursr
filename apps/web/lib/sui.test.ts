@@ -311,6 +311,51 @@ describe("buildSponsored", () => {
     expect(await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: down }).client, sponsor }).catch((e) => e)).toBe(down);
   });
 
+  it("at build, a failed simulation with no error detail is 'wouldn't accept'; a transport failure (with a cause) passes through", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const build = (resolveThrows: Error) => buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows }).client, sponsor }).catch((e) => e);
+    // gRPC core: a failed status whose error it couldn't parse (no executionError, no cause).
+    const noDetail = await build(new SimulationError("Transaction resolution failed: Transaction failed"));
+    expect(noDetail.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+    expect(noDetail).not.toBeInstanceOf(SuiVaultRefusal);
+    // The core resolver: a failed status, the simulation result itself as the cause (not an Error).
+    const withResult = await build(new SimulationError("Transaction resolution failed: Unknown error", { cause: { $kind: "FailedTransaction" } }));
+    expect(withResult.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+    // gRPC core: the simulate call itself failed (the network couldn't be reached): thrown as it was.
+    const down = new SimulationError("connect ECONNREFUSED", { cause: new Error("connect ECONNREFUSED") });
+    expect(await build(down)).toBe(down);
+  });
+
+  it("at build, an abort in another package is never read as one of the vault's codes", async () => {
+    const executionError = { $kind: "MoveAbort", message: "abort", command: 0, MoveAbort: { abortCode: "14", location: { package: "0x" + "ba".repeat(32), module: "vault", functionName: "agent_spend" } } };
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild(executionError) }).client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    expect(err).not.toBeInstanceOf(SuiVaultRefusal);
+    expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+  });
+
+  it("the second build (at the estimated fee) running out of gas is 'wouldn't accept', not 'costs more than Bursr pays'", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const outOfGas = atBuild({ $kind: "Unknown", message: "InsufficientGas", Unknown: null });
+    // The SDK only resolves (and so simulates) again when something is left to fill in, so the second build is made
+    // to fail directly: the first goes through as usual.
+    const realBuild = Transaction.prototype.build;
+    let builds = 0;
+    const build = vi.spyOn(Transaction.prototype, "build").mockImplementation(function (this: Transaction, ...args: Parameters<Transaction["build"]>) {
+      builds += 1;
+      return builds === 2 ? Promise.reject(outOfGas) : realBuild.apply(this, args);
+    });
+    try {
+      const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient().client, sponsor }).catch((e) => e);
+      expect(builds).toBe(2);
+      expect(err).not.toBeInstanceOf(SuiFeeTooHigh);
+      expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      build.mockRestore();
+    }
+  });
+
   it("simulateSponsored (the agent's preview) reads a refusal at build the same way", async () => {
     const err = await simulateSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: abortAtBuild("14") }).client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiVaultRefusal);

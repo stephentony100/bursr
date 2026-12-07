@@ -347,15 +347,20 @@ function simulationRefused(result: AnyResult & { $kind: "FailedTransaction" }, c
   refusedFor(failed.status.success ? null : failed.status.error, failed.digest, ceiling);
 }
 
-function refusedFor(error: SuiClientTypes.ExecutionError | null, digest: string, ceiling: bigint): never {
+/**
+ * `ceiling`: the fee limit the simulation ran with, when running out of gas means the change costs more than Bursr
+ * pays for one transaction (SuiFeeTooHigh); null when it ran with Bursr's own estimate, where running out of gas only
+ * means the network turned it down (the plain "wouldn't accept").
+ */
+function refusedFor(error: SuiClientTypes.ExecutionError | null, digest: string, ceiling: bigint | null, detail?: string): never {
   const abort = error ? vaultAbort(error) : null;
   if (abort) {
     const refusal = refusalForSuiVaultError(abort.code);
     throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, digest, refusal.reason);
   }
   const name = error && error.$kind !== "Unknown" ? JSON.stringify(error) : "";
-  if (OUT_OF_GAS.test(`${error?.message ?? ""} ${name}`)) throw new SuiFeeTooHigh(ceiling);
-  throw new Error("The network wouldn't accept this change. Nothing was sent.", { cause: new Error(error?.message ?? "unknown error") });
+  if (ceiling !== null && OUT_OF_GAS.test(`${error?.message ?? ""} ${name}`)) throw new SuiFeeTooHigh(ceiling);
+  throw new Error("The network wouldn't accept this change. Nothing was sent.", { cause: new Error(error?.message ?? detail ?? "unknown error") });
 }
 
 /**
@@ -365,12 +370,15 @@ function refusedFor(error: SuiClientTypes.ExecutionError | null, digest: string,
  * same way, it is a SuiVaultRefusal, never "couldn't reach the network". Anything else is thrown as it was. Seen live
  * on testnet (M4 Task 7): without this, the vault's code 14 reached the agent as a network error.
  */
-async function buildReading(tx: Transaction, client: SuiGrpcClient, what: string, ceiling: bigint): Promise<Uint8Array> {
+async function buildReading(tx: Transaction, client: SuiGrpcClient, what: string, ceiling: bigint | null): Promise<Uint8Array> {
   try {
     return await withTimeout(tx.build({ client }), BUILD_TIMEOUT_MS, what);
   } catch (err) {
-    // No digest: the network refused it before there was a transaction to name.
-    if (err instanceof SimulationError && err.executionError) refusedFor(err.executionError, "", ceiling);
+    // The SDK throws SimulationError for two things (grpc/core.mjs): the simulate call itself failing, with that
+    // Error as its cause (a transport failure: thrown as it was, so it stays "not sent, try again"); or the simulation
+    // running and failing, with the parsed executionError when there is one, and no Error cause. The second is the
+    // network turning the transaction down. No digest: there was no transaction yet to name.
+    if (err instanceof SimulationError && (err.executionError || !(err.cause instanceof Error))) refusedFor(err.executionError ?? null, "", ceiling, err.message);
     throw err;
   }
 }
@@ -564,7 +572,8 @@ async function buildAndSponsor(
   const estimate = ((BigInt(used.computationCost) + BigInt(used.storageCost)) * GAS_MARGIN_TENTHS + 9n) / 10n;
   if (estimate > ceiling) throw new SuiFeeTooHigh(estimate);
   tx.setGasBudget(estimate);
-  const bytes = await buildReading(tx, client, "prepare the transaction", ceiling);
+  // Built with Bursr's estimate, not the ceiling: running out of gas here isn't "costs more than Bursr pays".
+  const bytes = await buildReading(tx, client, "prepare the transaction", null);
 
   // Check what is about to be signed, after the network filled in the rest.
   checkBeforeSigning(Transaction.from(bytes).getData(), sender, sponsorAddress, onlyCalls);
