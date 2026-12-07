@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatNgn, makeLinqRamp, ngnFor, PRACTICE_KOBO_PER_USD, practiceRamp, RampError } from "./ramp";
+import { formatNgn, makeLinqRamp, makePracticeRamp, ngnFor, PRACTICE_KOBO_PER_USD, practiceRamp, RampError } from "./ramp";
 
 describe("naira amounts", () => {
   it("rounds in Bursr's disfavour: the owner pays at most, and receives at least, the exact amount less a kobo", () => {
@@ -69,6 +69,10 @@ describe("Linq ramp", () => {
 
   it("is a Stellar provider unless told otherwise, and refuses a Sui order or exact naira there", async () => {
     expect(linq.chain).toBe("stellar");
+    let sunk = 0;
+    const practice = makePracticeRamp(() => (sunk++, "0xsink"), "sui");
+    await expect(practice.startOffRamp({ orderId: "o", usdMicros: 1_000_000n, ngnKobo: 160_000n, bank: { bankCode: "000", bankName: "P", accountNumber: "0123456789", accountName: "A" }, customerRef: "b", refundAddress: "GFEE", exactNgn: true })).rejects.toBeInstanceOf(RampError);
+    expect(sunk).toBe(0);
     const bank = { bankCode: "033", bankName: "UBA", accountNumber: "1234567890", accountName: "John Doe" };
     await expect(linq.startOffRamp({ orderId: "ord_1", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: "GFEE", chain: "sui" })).rejects.toBeInstanceOf(RampError);
     await expect(linq.startOffRamp({ orderId: "ord_1", usdMicros: 5_000_000n, ngnKobo: 800_000n, bank, customerRef: "b1", refundAddress: "GFEE", exactNgn: true })).rejects.toBeInstanceOf(RampError);

@@ -127,9 +127,8 @@ export function makePracticeRamp(sink: () => string, chain: RampChain = "stellar
     },
     async startOffRamp(p) {
       checkOffRampChain(chain, p);
-      const depositAddress = sink();
       if (p.exactNgn) throw new RampError("Practice payouts of an exact naira amount aren't ready yet.");
-      return { depositAddress, providerOrderId: null, usdMicros: p.usdMicros, ngnKobo: p.ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
+      return { depositAddress: sink(), providerOrderId: null, usdMicros: p.usdMicros, ngnKobo: p.ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
     },
     async accountName(_bankCode, accountNumber) {
       checkAccountNumber(accountNumber);
