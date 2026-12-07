@@ -22,6 +22,10 @@ export interface PayoutQuote {
   withdrawFee: string;
   timeEstimateSec: number;
   at: string;
+  /** Sui, pay fixed in naira (lib/naira-pay.ts nairaQuote): the rate it was priced at, kobo per $1. */
+  rate?: string;
+  /** Sui, pay fixed in naira: the naira it pays, in kobo. */
+  ngnKobo?: string;
 }
 
 export type QuoteResult = { ok: true; quote: PayoutQuote } | { ok: false; reason: string };

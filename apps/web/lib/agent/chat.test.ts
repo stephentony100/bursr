@@ -5,7 +5,8 @@ import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } f
 import { createTestDb } from "../test-db";
 import type { quotePayout } from "../quotes";
 import { amountOutFor } from "../quotes";
-import { chat, confirmCard, ownerWords, ownerWroteAmount, runToolForTest } from "./chat";
+import { chat, chatTools, confirmCard, ownerWords, ownerWroteAmount, runToolForTest } from "./chat";
+import { NAIRA_BANK } from "../naira-payee";
 import { runAgent } from "./engine";
 
 const fakeQuote: typeof quotePayout = async (_t, payout, amountUsd) => {
@@ -202,5 +203,78 @@ describe("chat with the agent", () => {
     await markCardDone(t.db, extraToken, r.message);
     await expect(confirmCard(t.db, owner, earlyToken, fakeQuote)).rejects.toThrow(/already used/i);
     await expect(confirmCard(t.db, owner, extraToken, fakeQuote)).rejects.toThrow(/already used/i);
+  });
+});
+
+describe("Sui edition: asking in naira for people paid in naira", () => {
+  const suiUsdc = { assetId: "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC", symbol: "USDC", chain: "sui", decimals: 6 };
+  let kemi = "";
+  beforeEach(async () => {
+    const b = (await t.db.business.findUniqueOrThrow({ where: { id: "main" } }));
+    await t.db.business.update({ where: { id: "main" }, data: { rules: JSON.stringify({ ...JSON.parse(b.rules), treasury: suiUsdc, payoutTokens: [suiUsdc], fee: null }) } });
+    kemi = (await t.db.payee.create({
+      data: {
+        name: "Kemi Ade",
+        category: "staff",
+        payout: JSON.stringify({ token: NAIRA_BANK, address: "058:0123456789", memo: "KEMI ADE" }),
+        recurring: JSON.stringify({ amountUsd: "50000000", amountNgn: "8000000", every: "month", day: 28 }),
+        trustedAt: new Date("2026-11-01"),
+      },
+    })).id;
+  });
+  const NOW = new Date("2026-11-11T10:00:00Z");
+
+  it("'Pay Kemi ₦50,000' makes a card in naira, with the dollar cost at today's rate", async () => {
+    for (const words of ["Pay Kemi ₦50,000", "pay kemi N50,000", "Pay Kemi 50,000 naira"]) {
+      const { out, cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50,000" }, words, NOW);
+      expect(out).toMatchObject({ card: "shown to the owner", amount: "₦50,000 (about $31.25 at today's rate)" });
+      expect(cards[0]).toMatchObject({ title: "Pay Kemi Ade ₦50,000", detail: "Extra pay. About $31.25 from your Bursr wallet at today's rate (₦1,600 per $1)." });
+    }
+  });
+
+  it("confirming keeps the naira and the rate on the payment", async () => {
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50,000" }, "Pay Kemi ₦50,000", NOW);
+    const r = await confirmCard(t.db, owner, cards[0].token, fakeQuote, { runAgent: async () => ({ newPayments: 0, attempted: 0, sent: 0, waiting: 0, failed: 0, needsOwner: 0 }) as never });
+    const item = await t.db.planItem.findUniqueOrThrow({ where: { id: r.itemId! } });
+    expect(item.amountUsd).toBe("31250000");
+    expect(JSON.parse(item.quote!)).toMatchObject({ ngnKobo: "5000000", rate: "160000" });
+  });
+
+  it("never invents naira, never reads naira as dollars, and naira only for people paid in naira", async () => {
+    // Not in the owner's words.
+    expect((await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "60,000" }, "Pay Kemi ₦50,000", NOW)).out).toMatchObject({ error: expect.stringMatching(/didn't write ₦60,000/) });
+    // Written without a naira mark: not naira.
+    expect((await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50,000" }, "Pay Kemi 50,000", NOW)).out).toMatchObject({ error: expect.any(String) });
+    // Badly formed.
+    expect((await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_ngn: "50,00" }, "Pay Kemi ₦50,00", NOW)).out).toMatchObject({ error: expect.any(String) });
+    // A naira figure as dollars.
+    const asDollars = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "50000" }, "Pay Kemi ₦50,000", NOW);
+    expect(asDollars.out).toMatchObject({ error: expect.stringMatching(/naira/) });
+    expect(asDollars.cards).toEqual([]);
+    // Naira for someone paid in dollars.
+    const usdPerson = (await t.db.payee.findFirstOrThrow({ where: { NOT: { id: kemi } } })).name;
+    const wrong = await runToolForTest(t.db, owner, "propose_payment", { payee_name: usdPerson, amount_ngn: "50,000" }, `Pay ${usdPerson} ₦50,000`, NOW);
+    expect(wrong.out).toMatchObject({ error: expect.stringMatching(/not naira/) });
+    expect(wrong.cards).toEqual([]);
+  });
+
+  it("dollars still work for people paid in naira", async () => {
+    const { cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: "Kemi", amount_usd: "20" }, "Pay Kemi $20", NOW);
+    expect(cards[0].title).toBe("Pay Kemi Ade $20.00");
+  });
+
+  it("the model is offered amount_ngn only in the Sui edition", () => {
+    const params = (sui: boolean) => JSON.stringify(chatTools(sui).find((x) => x.type === "function" && x.function.name === "propose_payment"));
+    expect(params(true)).toMatch(/amount_ngn/);
+    expect(params(false)).not.toMatch(/amount_ngn/);
+  });
+});
+
+describe("other editions: naira is still refused, as before", () => {
+  it("a naira figure is never read as dollars", async () => {
+    const p = (await t.db.payee.findFirstOrThrow({ where: { recurring: { not: "null" } } })).name;
+    const { out, cards } = await runToolForTest(t.db, owner, "propose_payment", { payee_name: p, amount_usd: "50000", amount_ngn: "50,000" }, `Pay ${p} ₦50,000`);
+    expect(out).toMatchObject({ error: expect.stringMatching(/Payments are set in US dollars/) });
+    expect(cards).toEqual([]);
   });
 });

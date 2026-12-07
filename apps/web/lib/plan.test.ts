@@ -262,3 +262,36 @@ describe("weekly plan", () => {
     expect(placement(buildPlan(input({ payees: [farm, fresh] })), "Weekly pay")).toMatchObject({ needsOwnTap: true, ownTapReason: "Needs your own tap: first payment to Bisi." });
   });
 });
+
+describe("Sui edition: pay fixed in naira is priced each payday at today's rate", () => {
+  const suiUsdc = { assetId: "0xa1ec::usdc::USDC", symbol: "USDC" as const, chain: "sui", decimals: 6 };
+  const suiRules = rules({ treasury: suiUsdc, payoutTokens: [suiUsdc] });
+  const naira = { token: { assetId: "ngn:bank", symbol: "NGN" as const, chain: "ngn-bank", decimals: 2 }, address: "058:0123456789", memo: "ADA OBI" };
+  // ₦80,000 a week; the dollar figure saved with it ($50) is only an estimate.
+  const ada = payee({ id: "ada", name: "Ada", category: "staff", addedAt: OLD, payout: naira, recurring: { amountUsd: usd(50), amountNgn: "8000000", every: "week" } });
+
+  it("₦80,000 at ₦1,655 per $1 costs $48.34 (rounded up to the cent), with the rate kept on the line", () => {
+    const plan = buildPlan(input({ payees: [ada], rules: suiRules, koboPerUsd: 165_500n }));
+    const line = plan.items.find((i) => i.payeeId === "ada")!;
+    expect(line).toMatchObject({ placement: "in", amountUsd: 48_340_000n, naira: { ngnKobo: 8_000_000n, koboPerUsd: 165_500n } });
+  });
+
+  it("with no rate today, their pay waits (never paid at a guessed price)", () => {
+    const plan = buildPlan(input({ payees: [ada], rules: suiRules, koboPerUsd: null }));
+    expect(plan.items.find((i) => i.payeeId === "ada")).toMatchObject({ placement: "held", reason: expect.stringMatching(/naira rate/) });
+  });
+
+  it("older records of people paid in naira with dollar pay keep their dollar pay", () => {
+    const { amountNgn: _n, ...dollars } = ada.recurring!;
+    void _n;
+    const plan = buildPlan(input({ payees: [{ ...ada, recurring: dollars }], rules: suiRules, koboPerUsd: 165_500n }));
+    expect(plan.items.find((i) => i.payeeId === "ada")).toMatchObject({ placement: "in", amountUsd: 50_000_000n });
+    expect(plan.items.find((i) => i.payeeId === "ada")!.naira).toBeUndefined();
+  });
+
+  it("other editions never price in naira", () => {
+    const plan = buildPlan(input({ payees: [ada], rules: rules(), koboPerUsd: 165_500n }));
+    expect(plan.items.find((i) => i.payeeId === "ada")).toMatchObject({ amountUsd: 50_000_000n });
+    expect(plan.items.find((i) => i.payeeId === "ada")!.naira).toBeUndefined();
+  });
+});

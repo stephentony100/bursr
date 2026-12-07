@@ -20,8 +20,11 @@ export function SuiOwnerPay({
   compact = false,
 }: {
   itemId: string;
-  /** null: the wallet can't pay this one (e.g. someone paid on another chain). */
-  payKind: "pay_order_owner" | "pay_owner" | null;
+  /**
+   * null: the wallet can't pay this one (e.g. someone paid on another chain). "rate_update": naira pay whose rate moved
+   * past the ceiling the owner signed; "Pay it" signs a new ceiling at today's rate and the agent pays.
+   */
+  payKind: "pay_order_owner" | "pay_owner" | "rate_update" | null;
   canRelease: boolean;
   compact?: boolean;
 }) {
@@ -39,7 +42,7 @@ export function SuiOwnerPay({
               disabled={a.locked}
               className={`rounded-xl bg-ledger font-semibold text-white hover:bg-indigo disabled:opacity-60 ${small}`}
             >
-              {a.busy ? "Preparing…" : a.checking ? "Checking…" : "Pay it yourself"}
+              {a.busy ? "Preparing…" : a.checking ? "Checking…" : payKind === "rate_update" ? "Pay it" : "Pay it yourself"}
             </button>
           )}
           <ActionForm action={paidOutsideAction} submit="I paid this another way" tone="quiet" inline>

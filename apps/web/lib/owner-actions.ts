@@ -4,10 +4,11 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { memoAllowed, NO_MEMO_ON_SUI, normaliseAddress, PayoutSchema, PriceItemSchema, RulesSchema, type Payee, type Payout, type PriceItem, type Rules } from "./domain";
 import { isNairaPayout } from "./naira-payee";
+import { formatNaira, nairaPayProblem, nairaQuote, nairaToUsdMicros, paysInNaira, suiNairaRate } from "./naira-pay";
 import { addressProblem } from "./address";
 import type { PrismaClient } from "./generated/prisma/client";
 import { isOwnerSession, type OwnerSession } from "./owner";
-import { formatUsd } from "./money";
+import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { buildPolicy } from "./policy";
 import { MIN_FEE_USD } from "./plan";
 import { ownerHome } from "./home";
@@ -15,7 +16,7 @@ import { dueKeyTaken, handledDueKeys } from "./plans";
 import { paySwitchDates, paySwitchMessage } from "./pay-switch";
 import { addDays, localDay, mayPayOn, paidDatesByPayee, paydayOnOrAfter, payPeriodOf } from "./schedule";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
-import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateFor } from "./sui-state";
+import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, suiStateNow } from "./sui-state";
 import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
@@ -62,7 +63,7 @@ export async function policyNeedsSigning(db: PrismaClient): Promise<boolean> {
   if (!isSuiBackend(have.backend)) return false;
   const business = (await getBusiness(db))!;
   const names = { person: (id: string) => id, address: (a: string) => a };
-  const state = suiStateFor(business.rules, await listPayees(db));
+  const state = await suiStateNow(db, business.rules, await listPayees(db));
   return suiStateChanges({ policy: want, state }, { policy: have.policy, state: await signedSuiState(db) }, await maybeSignedSuiState(db), names).lines.length > 0;
 }
 
@@ -146,6 +147,19 @@ function cleanPayout(rules: Rules, payout: Payout): Payout {
   return { ...p, address: normaliseAddress(p.address), memo: p.memo?.trim() || null };
 }
 
+/**
+ * Pay fixed in naira (Sui edition, lib/naira-pay.ts): checked both ways round, and its dollar figure worked out at
+ * today's rate (an estimate for totals: each payday is priced at that day's rate). `before`: their pay as it was; if
+ * the naira didn't change, its dollar figure stays as it was.
+ */
+async function withNairaPay(rules: Rules, payout: Payout, recurring: Payee["recurring"], before?: Payee["recurring"]): Promise<Payee["recurring"]> {
+  const problem = nairaPayProblem(rules, payout, recurring);
+  if (problem) throw new Error(problem);
+  if (!recurring?.amountNgn) return recurring;
+  if (before?.amountNgn === recurring.amountNgn) return { ...recurring, amountUsd: before.amountUsd };
+  return { ...recurring, amountUsd: nairaToUsdMicros(BigInt(recurring.amountNgn), await suiNairaRate()).toString() };
+}
+
 /** The agent's wallet holds at most 256 payout addresses ("The list holds up to 256 entries": Agent API policies-and-limits). */
 export const MAX_ADDRESSES = 256;
 
@@ -164,6 +178,7 @@ export async function addPayee(db: PrismaClient, owner: OwnerSession, input: Pay
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   const business = await assertOwner(db, owner);
   const payout = cleanPayout(business.rules, input.payout);
+  const recurring = await withNairaPay(business.rules, payout, input.recurring);
   const count = await addressesWith(db, business.rules, [payout]);
   if (count > MAX_ADDRESSES) throw new Error(tooManyText(count));
   const row = await db.payee.create({
@@ -172,7 +187,7 @@ export async function addPayee(db: PrismaClient, owner: OwnerSession, input: Pay
       category: input.category,
       payout: JSON.stringify(payout),
       prices: JSON.stringify(input.prices.map((p) => PriceItemSchema.parse(p))),
-      recurring: JSON.stringify(input.recurring),
+      recurring: JSON.stringify(recurring),
       oneTime: input.oneTime ?? false,
     },
   });
@@ -185,7 +200,11 @@ export async function addPayee(db: PrismaClient, owner: OwnerSession, input: Pay
 export async function addPayees(db: PrismaClient, owner: OwnerSession, inputs: PayeeInput[]): Promise<string[]> {
   const business = await assertOwner(db, owner);
   if (inputs.length === 0) throw new Error("There's nobody to add.");
-  const clean = inputs.map((input) => ({ ...input, name: input.name.trim(), payout: cleanPayout(business.rules, input.payout) }));
+  const clean: PayeeInput[] = [];
+  for (const input of inputs) {
+    const payout = cleanPayout(business.rules, input.payout);
+    clean.push({ ...input, name: input.name.trim(), payout, recurring: await withNairaPay(business.rules, payout, input.recurring) });
+  }
   const count = await addressesWith(db, business.rules, clean.map((c) => c.payout));
   if (count > MAX_ADDRESSES) throw new Error(tooManyText(count));
   const ids: string[] = [];
@@ -224,6 +243,11 @@ export async function updatePayeeDetails(
   if (input.oneTime && input.recurring) throw new Error("A one-time person has no regular pay. Choose one-time or a schedule.");
   const business = await assertOwner(db, owner);
   const existing = await getPayee(db, id);
+  if (existing) input = { ...input, recurring: await withNairaPay(business.rules, existing.payout, input.recurring, existing.recurring) };
+  // Pay fixed in naira (Sui): waiting pay is priced again only when the naira changed, at today's rate.
+  const naira = existing && input.recurring && paysInNaira(business.rules, { payout: existing.payout, recurring: input.recurring }) ? BigInt(input.recurring.amountNgn!) : null;
+  const nairaChanged = naira !== null && existing?.recurring?.amountNgn !== input.recurring?.amountNgn;
+  const nairaRate = nairaChanged ? await suiNairaRate() : null;
   await db.payee.update({
     where: { id },
     data: {
@@ -244,6 +268,17 @@ export async function updatePayeeDetails(
   for (const item of unsent) {
     if (!input.recurring) {
       await db.planItem.update({ where: { id: item.id }, data: { placement: "removed", reason: "You removed their regular pay." } });
+    } else if (naira !== null && !nairaChanged) {
+      // The same naira: its price stays the one it was planned at; only the name follows.
+      if (item.payeeName !== input.name.trim()) await db.planItem.update({ where: { id: item.id }, data: { payeeName: input.name.trim() } });
+    } else if (naira !== null && nairaRate !== null) {
+      const quote = nairaQuote(naira, nairaRate, business.rules.treasury.decimals, now);
+      const amountUsd = rescale(BigInt(quote.amountIn), business.rules.treasury.decimals, USD_DECIMALS);
+      await db.planItem.update({
+        where: { id: item.id },
+        data: { amountUsd: amountUsd.toString(), payeeName: input.name.trim(), quote: JSON.stringify(quote), neededUsd: null, quoteError: null, retryAt: null, attempts: { increment: 1 } },
+      });
+      await audit(db, owner, "plan_item_updated", `${input.name}'s waiting ${item.forWhat.toLowerCase()} is now ${formatNaira(naira)} (${formatUsd(amountUsd)} at today's rate)`, { itemId: item.id });
     } else if (item.amountUsd !== input.recurring.amountUsd || item.payeeName !== input.name.trim()) {
       await db.planItem.update({
         where: { id: item.id },
@@ -278,6 +313,14 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
   const business = await assertOwner(db, owner);
   const clean = cleanPayout(business.rules, payout);
   const before = await db.payee.findUniqueOrThrow({ where: { id } });
+  // Pay fixed in naira is only for people paid in naira: moving them off naira keeps their pay's dollar figure (the
+  // owner confirms that new standing order before the agent pays it). Older dollar pay moving onto naira keeps working.
+  const pay = (JSON.parse(before.recurring) as Payee["recurring"]) ?? null;
+  if (pay?.amountNgn && !isNairaPayout(clean)) {
+    const { amountNgn: _ngn, ...dollars } = pay;
+    void _ngn;
+    await db.payee.update({ where: { id }, data: { recurring: JSON.stringify(dollars) } });
+  }
   // The 48-hour hold guards against a fake "our details changed" message about someone you've paid before.
   // For someone who has never been paid there is nothing to divert, so their change applies at once.
   const paidBefore = Boolean(before.trustedAt) && (await db.planItem.count({ where: { payeeId: id, payStatus: "delivered" } })) > 0;
@@ -597,12 +640,27 @@ export async function approvePlan(db: PrismaClient, owner: OwnerSession, planId:
 export async function requestOneOffPayment(
   db: PrismaClient,
   owner: OwnerSession,
-  input: { payeeId: string; amountUsd: bigint; note: string; early?: { dueKey: string; dueOn: string; forWhat: string } },
+  input: {
+    payeeId: string;
+    amountUsd: bigint;
+    note: string;
+    early?: { dueKey: string; dueOn: string; forWhat: string };
+    /** Sui edition, someone paid in naira: the owner asked in naira ("₦50,000"), priced at `koboPerUsd` as amountUsd. */
+    naira?: { ngnKobo: bigint; koboPerUsd: bigint };
+  },
 ): Promise<{ planId: string; itemId: string }> {
-  await assertOwner(db, owner);
+  const business = await assertOwner(db, owner);
   const payee = await getPayee(db, input.payeeId);
   if (!payee) throw new Error("That person isn't on your list. Only you can add someone, on the People page.");
   if (input.amountUsd <= 0n) throw new Error("The amount must be more than zero.");
+  let quote: string | null = null;
+  if (input.naira) {
+    if (business.rules.treasury.chain !== "sui" || !isNairaPayout(payee.payout)) throw new Error(`${payee.name} isn't paid in naira, so the amount must be in dollars.`);
+    const q = nairaQuote(input.naira.ngnKobo, input.naira.koboPerUsd, business.rules.treasury.decimals);
+    // The dollars are the naira at that rate, worked out here, never taken on trust.
+    if (rescale(BigInt(q.amountIn), business.rules.treasury.decimals, USD_DECIMALS) !== input.amountUsd) throw new Error("The amount changed. Ask again.");
+    quote = JSON.stringify(q);
+  }
   const forWhat = input.early?.forWhat ?? (input.note.trim().slice(0, 80) || "One-off payment");
   const now = new Date();
   if (input.early && (await dueKeyTaken(db, input.early.dueKey))) {
@@ -638,6 +696,7 @@ export async function requestOneOffPayment(
             dueKey: input.early?.dueKey ?? `oneoff:${randomUUID()}`,
             dueOn: input.early?.dueOn ?? now.toISOString().slice(0, 10),
             payPeriod,
+            quote,
           },
         ],
       },
@@ -647,7 +706,8 @@ export async function requestOneOffPayment(
   // Practice mode: the owner's request is the approval. Live: the owner's wallet must have signed them in first
   // (the agent waits for that, and confirming in the wallet trusts them: lib/trust.ts).
   if (!isLiveBackend((await getAccountRecord(db))?.backend)) await trust(db, [payee.id]);
-  await audit(db, owner, "plan_item_approved", `You asked the agent to pay ${payee.name} ${formatUsd(input.amountUsd)} (${forWhat})`, { planId: plan.id });
+  const what = input.naira ? `${formatNaira(input.naira.ngnKobo)} (${formatUsd(input.amountUsd)} at today's rate)` : formatUsd(input.amountUsd);
+  await audit(db, owner, "plan_item_approved", `You asked the agent to pay ${payee.name} ${what} (${forWhat})`, { planId: plan.id });
   return { planId: plan.id, itemId: plan.items[0].id };
 }
 

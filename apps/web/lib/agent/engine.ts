@@ -258,7 +258,9 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
     const refusedThisRun = new Set<string>();
     for (const row of ready) {
       // People paid in naira to a bank are paid by the owner, all at once (lib/ramp-orders.ts startNairaPayouts).
-      if (isNairaPayout(JSON.parse(row.payout) as Payout)) {
+      // Sui: their regular pay is checked against the ceiling the owner signed first (below).
+      const naira = isNairaPayout(JSON.parse(row.payout) as Payout);
+      if (naira && account.backend !== "sui") {
         report.needsOwner++;
         continue;
       }
@@ -312,6 +314,11 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
           const status = await holdSuiItem(db, account, item, route, now);
           if (status === "sent") report.sent++;
           else if (route.via === "owner") report.needsOwner++;
+          continue;
+        }
+        // Naira pay within what the owner signed: not paid from here yet (the naira provider pays it).
+        if (naira) {
+          report.needsOwner++;
           continue;
         }
       }

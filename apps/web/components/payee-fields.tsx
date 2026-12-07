@@ -12,6 +12,7 @@ import { PayoutChoice, type PayoutOption } from "./payout-choice";
 const input = "mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2";
 
 export function DetailFields({ payee }: { payee?: Payee }) {
+  const nairaPay = Boolean(payee && isNairaPayout(payee.payout) && isSuiEdition());
   const prices = payee?.prices.map((p) => `${p.item} = ${formatUnits(BigInt(p.unitPriceUsd), USD_DECIMALS)}`).join("\n") ?? "";
   return (
     <div className="grid gap-4 sm:grid-cols-2">
@@ -45,10 +46,18 @@ export function DetailFields({ payee }: { payee?: Payee }) {
         </label>
         <label className="block text-sm font-medium">
           Pay each time
-          <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
-            <span className="pl-3 text-muted">$</span>
-            <input name="payAmount" defaultValue={payee?.recurring ? formatUnits(BigInt(payee.recurring.amountUsd), USD_DECIMALS) : ""} inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
-          </span>
+          {/* Sui edition: someone paid in naira has their pay set in naira (lib/naira-pay.ts). */}
+          {nairaPay ? (
+            <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
+              <span className="pl-3 text-muted">₦</span>
+              <input name="payAmountNgn" defaultValue={payee?.recurring?.amountNgn ? formatUnits(BigInt(payee.recurring.amountNgn), 2) : ""} inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
+            </span>
+          ) : (
+            <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
+              <span className="pl-3 text-muted">$</span>
+              <input name="payAmount" defaultValue={payee?.recurring ? formatUnits(BigInt(payee.recurring.amountUsd), USD_DECIMALS) : ""} inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
+            </span>
+          )}
         </label>
         <label className="block text-sm font-medium">
           Weekly payday

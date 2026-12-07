@@ -118,6 +118,13 @@ vi.mock("./sui", async (importOriginal) => {
   };
 });
 
+// Today's naira rate (kobo per $1), set per test: the practice rate unless a test moves it.
+const rate = vi.hoisted(() => ({ koboPerUsd: 160_000n }));
+vi.mock("./naira-pay", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./naira-pay")>();
+  return { ...real, suiNairaRate: async () => rate.koboPerUsd };
+});
+
 vi.mock("./tokens", async (importOriginal) => {
   const real = await importOriginal<typeof import("./tokens")>();
   const { suiUsdcToken: usdc } = await import("./sui-network");
@@ -210,6 +217,7 @@ beforeEach(async () => {
     ),
   );
   h.currentEpoch.mockResolvedValue(10n);
+  rate.koboPerUsd = 160_000n;
   await t.db.suiPasskey.deleteMany();
   await t.reset();
   await seed();
@@ -1277,5 +1285,88 @@ describe("pay it yourself", () => {
   it("a payment that isn't waiting for the owner can't be paid this way", async () => {
     const item = await parked({ payStatus: "planned", payCode: null });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(/isn't waiting for you/);
+  });
+});
+
+// --- "Pay it": pay fixed in naira at today's rate ---------------------------------------------------
+
+describe("rate_update: naira pay whose rate moved past the signed ceiling", () => {
+  // Chi: ₦240,000 a month. Signed at ₦1,600 per $1: $150.00, ceiling $157.50.
+  beforeEach(async () => {
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "24000000", every: "month" }) } });
+    await withVault();
+  });
+
+  const nairaPayout = JSON.stringify({ token: NAIRA_BANK, address: "058:0123456789", memo: "CHI OKAFOR" });
+  async function parkedForRate(over: Record<string, unknown> = {}) {
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
+    return t.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "wages",
+        payeeId: ids.chi,
+        payeeName: "Chi",
+        forWhat: "Monthly pay",
+        amountUsd: "160000000",
+        payout: nairaPayout,
+        placement: "in",
+        dueKey: `${ids.chi}@2026-12-31`,
+        payPeriod: "2026-12",
+        payStatus: "waiting",
+        payCode: "owner:rate",
+        payReason: "₦240,000 now costs $160.00, up from $150.00. Pay it?",
+        ...over,
+      },
+    });
+  }
+
+  it("the vault was set up with the naira ceiling, and the rate is kept in Bursr's record", async () => {
+    expect(h.chain.orders[ids.chi]).toEqual({ kind: 1, max: 157_500_000n });
+    const signed = (await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!;
+    expect(JSON.parse(signed.value).orders[ids.chi]).toEqual({ kind: 1, max: "157500000", ngn: "24000000", koboPerUsd: "160000" });
+    // The rate moving changes nothing to confirm.
+    rate.koboPerUsd = 150_000n;
+    expect(await policyNeedsSigning(t.db)).toBe(false);
+  });
+
+  it("re-signs that person's order only, at today's rate, then hands the payment back to the agent at today's price", async () => {
+    const item = await parkedForRate();
+    // Another change the owner hasn't confirmed stays waiting for "Confirm".
+    await t.db.payee.update({ where: { id: ids.ada }, data: { recurring: JSON.stringify({ amountUsd: usd(250), every: "week" }) } });
+    rate.koboPerUsd = 150_000n;
+    const p = await prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id, amount: 1n });
+    expect(p.summary).toBe("Pay Chi ₦240,000 at today's rate (₦1,500 per $1): $160.00 now. The agent may pay them up to $168.00 a month from now on. Bursr pays the network fee.");
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["set_order"]);
+    expect(text(pure(calls[0].args[1]))).toBe(ids.chi);
+    expect(u8(pure(calls[0].args[2]))).toBe(1);
+    expect(u64(pure(calls[0].args[3]))).toBe(168_000_000n);
+
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "done" });
+    land(p);
+    const after = await t.db.planItem.findUniqueOrThrow({ where: { id: item.id }, include: { plan: true } });
+    expect(after).toMatchObject({ payStatus: "planned", payCode: null, payReason: null, amountUsd: "160000000" });
+    expect(JSON.parse(after.quote!)).toMatchObject({ rate: "150000", ngnKobo: "24000000", amountIn: "160000000" });
+    expect(after.plan.status).toBe("approved");
+    const signed = JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_signed" } }))!.value);
+    expect(signed.orders[ids.chi]).toEqual({ kind: 1, max: "168000000", ngn: "24000000", koboPerUsd: "150000" });
+    // Ada's new pay still needs the owner's confirm; Chi's ceiling doesn't.
+    expect((await pendingChanges(t.db))!.lines).toEqual(["Pay Ada up to $250.00 a week"]);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_rate_update" } })).toBe(1);
+  });
+
+  it("only a payment parked for the rate, and only for the naira the owner signed", async () => {
+    const other = await parkedForRate({ payCode: "owner:past", payReason: "This month has passed." });
+    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: other.id })).rejects.toThrow("This payment isn't waiting for you any more.");
+    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", {})).rejects.toThrow(/different approval/);
+    const item = await parkedForRate({ dueKey: `${ids.chi}@2027-01-29` });
+    await t.db.payee.update({ where: { id: ids.chi }, data: { recurring: JSON.stringify({ amountUsd: usd(150), amountNgn: "30000000", every: "month" }) } });
+    await expect(prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id })).rejects.toThrow(/Confirm your changes first/);
+  });
+
+  it("refuses someone who isn't the business's owner", async () => {
+    const item = await parkedForRate();
+    await expect(prepareSuiOwnerTx(t.db, strangerSession, "rate_update", { itemId: item.id })).rejects.toThrow();
   });
 });

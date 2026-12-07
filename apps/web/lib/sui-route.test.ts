@@ -335,3 +335,45 @@ describe("checking a live 1Click quote before the vault pays it (never pay a mis
     expect(check(quote({ amountIn: 0n }))).toMatchObject({ ok: false, kind: "mismatch" });
   });
 });
+
+describe("pay fixed in naira: the ceiling the owner signed", () => {
+  const naira: Payout = { token: { assetId: "ngn:bank", symbol: "NGN", chain: "ngn-bank", decimals: 2 }, address: "058:0123456789", memo: "ADA OBI" };
+  const nairaWeekly: Payee["recurring"] = { amountUsd: (50n * M).toString(), amountNgn: "8000000", every: "week" };
+  // ₦80,000 signed at ₦1,600 per $1: $50.00, ceiling $52.50.
+  const signedNaira = (over: Partial<SuiChainState["orders"][string]> = {}) => ({
+    payees: [ADA],
+    state: orders({ p_ada: { kind: 0, max: (525n * M / 10n).toString(), ngn: "8000000", koboPerUsd: "160000", ...over } }),
+  });
+  const nairaRoute = (amountUsd: bigint, over: Partial<SuiRouteInput> = {}) =>
+    route({ item: wages("2026-12-07", amountUsd), payee: ada(naira, nairaWeekly), signed: signedNaira(), ...over });
+
+  it("today's price within the ceiling goes by their standing order, on testnet too (its account name isn't a memo)", () => {
+    expect(nairaRoute(5_334n * M / 100n - 84n * M / 100n)).toEqual({ via: "naira", payout: naira, person: "p_ada", period: 2971, max: 525n * M / 10n });
+    expect(nairaRoute(525n * M / 10n).via).toBe("naira");
+  });
+
+  it("today's price above the ceiling waits for the owner, with the plain card", () => {
+    // The naira weakened to ₦1,500: $53.34, up from $50.00.
+    expect(nairaRoute(5_334n * M / 100n)).toEqual({ via: "owner", kind: "rate", reason: "₦80,000 now costs $53.34, up from $50.00. Pay it?" });
+    expect(isSuiOwnerCode(suiOwnerCode("rate"))).toBe(true);
+  });
+
+  it("a naira amount the owner hasn't signed (or no signed rate) needs their confirm first", () => {
+    expect(nairaRoute(50n * M, { signed: signedNaira({ ngn: "9000000" }) })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+    expect(nairaRoute(50n * M, { signed: signedNaira({ koboPerUsd: undefined }) })).toEqual({ via: "owner", kind: "unsigned", reason: CONFIRM });
+  });
+
+  it("the usual order rules still apply: a past week is the owner's", () => {
+    expect(route({ item: wages("2026-11-30", 50n * M), payee: ada(naira, nairaWeekly), signed: signedNaira() })).toMatchObject({ via: "owner", kind: "past" });
+  });
+
+  it("older records with dollar pay: their dollar pay is the ceiling, as before", () => {
+    const dollars = { amountUsd: (50n * M).toString(), every: "week" as const };
+    expect(route({ item: wages("2026-12-07", 50n * M), payee: ada(naira, dollars) }).via).toBe("naira");
+    expect(route({ item: wages("2026-12-07", 51n * M), payee: ada(naira, dollars) })).toMatchObject({ via: "owner", kind: "over_max" });
+  });
+
+  it("one-offs to someone paid in naira are routed as before", () => {
+    expect(route({ item: oneOff(), payee: ada(naira, nairaWeekly), signed: signedNaira() })).toEqual({ via: "owner", kind: "cross_chain_testnet", reason: OTHER_CHAINS });
+  });
+});

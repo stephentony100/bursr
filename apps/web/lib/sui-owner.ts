@@ -44,7 +44,8 @@ import {
   signedSuiState,
   SUI_PENDING_BACKEND,
   suiPayees,
-  suiStateFor,
+  suiOrderWords,
+  suiStateNow,
   type SuiChainState,
 } from "./sui-state";
 import {
@@ -59,7 +60,8 @@ import {
   settleOwnerPays,
   type SuiOwnerPayKind,
 } from "./sui-owner-pay";
-import { isSuiOwnerCode, isSuiOwnerPayingCode } from "./sui-route";
+import { isSuiOwnerCode, isSuiOwnerPayingCode, suiOwnerCode } from "./sui-route";
+import { formatNaira, nairaCeilingUnits, nairaQuote, nairaToUsdMicros, paysInNaira, rateWords, suiNairaRate } from "./naira-pay";
 import { SUI_VAULT_ERRORS, suiPaymentKey, suiPeriodFor, suiPeriodIndex, suiPersonKey, suiVaultLimits } from "./sui-vault";
 import { SUI_SETUP_STILL_PENDING, SUI_UNRECORDED } from "./sui-words";
 import { trustSignedPayees } from "./trust";
@@ -94,7 +96,7 @@ import { trustSignedPayees } from "./trust";
 //   business's daily fee allowance (lib/sui.ts), but the owner's own approvals
 //   are never refused by it.
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind;
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind | "rate_update";
 
 /** What the browser needs to ask the passkey: the bytes, and which passkey. Never the sponsor's signature. */
 export interface PreparedSuiTx {
@@ -127,6 +129,7 @@ const WORDS: Record<SuiOwnerKind, string> = {
   withdraw: "You moved money back to your own wallet",
   pay_order_owner: "You paid a week or month yourself",
   pay_owner: "You paid someone yourself",
+  rate_update: "You let the agent pay someone's naira pay at today's rate",
 };
 
 const FEE_WORDS = "Bursr pays the network fee.";
@@ -140,6 +143,7 @@ const NOT_WAITING = "This payment isn't waiting for you any more.";
 const BEING_PAID = "This payment is already being paid from your Bursr wallet. Finish or cancel that approval first, or wait a moment.";
 const ALREADY_PAID_NOW = "This payment was already paid.";
 const ONLY_SUI_USDC = "Your Bursr wallet only pays USDC to a Sui address, so it can't pay this one.";
+const CONFIRM_CHANGES = "Their regular pay has changes you haven't confirmed yet. Confirm your changes first, then the agent pays it.";
 
 /** "Pay it yourself": the payment it pays, from the plan item and the payee record (never from the browser). */
 interface OwnerPay {
@@ -168,6 +172,8 @@ interface Pending {
   agentSecret?: string;
   amount?: bigint;
   pay?: OwnerPay;
+  /** rate_update: the person's new standing order (with the rate it was signed at), and their price at that rate. */
+  rate?: { payeeId: string; payeeName: string; order: SuiChainState["orders"][string]; priceUsd: bigint };
   /** Sent, but the network couldn't confirm: a second submit checks instead of sending again. */
   sent?: boolean;
   /** Claimed by a submit that hasn't finished: no other submit may use it. */
@@ -211,7 +217,7 @@ export async function desiredSuiState(db: PrismaClient): Promise<{ policy: Polic
     const who = payees.find((p) => p.payout.token.chain === "sui" && p.payout.address === d.address)?.name;
     throw new Error(`${who ? `${who}'s` : "A"} Sui address isn't valid. Fix it on the People page, then try again.`);
   }
-  return { policy, state: suiStateFor(business.rules, payees) };
+  return { policy, state: await suiStateNow(db, business.rules, payees) };
 }
 
 // --- building ------------------------------------------------------------------------
@@ -286,7 +292,7 @@ async function rulesUpdateCalls(
     if (old && old.max > 0n && old.kind === o.kind && old.max === BigInt(o.max)) continue;
     vaultCall(tx, "set_order", [vault, person(tx, id), tx.pure.u8(o.kind), tx.pure.u64(BigInt(o.max))]);
     setOrders.push(id);
-    lines.push(`Pay ${names.person(id)} up to ${usdText(BigInt(o.max))} ${o.kind === 0 ? "a week" : "a month"}`);
+    lines.push(suiOrderWords(names.person(id), o));
   }
   for (const [id, o] of Object.entries(live)) {
     if (o.max === 0n || want.state.orders[id]) continue;
@@ -413,6 +419,70 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   return { ...base, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
 }
 
+// --- "Pay it": naira pay at today's rate ----------------------------------------------------
+
+/**
+ * A payment of pay fixed in naira that now costs more than the ceiling the owner signed (lib/sui-route.ts
+ * "owner:rate"): "Pay it" signs that person's standing order again with a new ceiling at today's rate, and nothing
+ * else (set_order for them only; any other change the owner made still waits for "Confirm"). Once confirmed, their
+ * payments parked for the rate go back to the agent at today's price (applyNewRate).
+ */
+async function rateCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, itemId: string | undefined) {
+  if (!itemId) throw new Error(WRONG_APPROVAL);
+  const item = await db.planItem.findUnique({ where: { id: itemId } });
+  if (!item || item.placement !== "in" || item.payStatus !== "waiting" || item.payCode !== suiOwnerCode("rate")) throw new Error(NOT_WAITING);
+  const payee = await getPayee(db, item.payeeId);
+  if (!payee) throw new Error("You removed this person, so they can't be paid.");
+  const planned = PayoutSchema.nullable().parse(JSON.parse(item.payout));
+  if (!planned || !samePayout(payee.payout, planned)) throw new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+  const business = (await getBusiness(db))!;
+  if (!payee.recurring?.amountNgn || !paysInNaira(business.rules, payee)) throw new Error("Their pay isn't set in naira any more. Confirm your changes first.");
+  const kind = payee.recurring.every === "week" ? 0 : 1;
+  const ngn = BigInt(payee.recurring.amountNgn);
+  // Only a ceiling for the naira the owner already signed: a new amount is confirmed with the rest of their changes.
+  const [signed, maybe] = await Promise.all([signedSuiState(db), maybeSignedSuiState(db)]);
+  const old = signed?.orders[payee.id];
+  if (!old || old.kind !== kind || old.ngn !== ngn.toString() || maybe.orders.includes(payee.id)) throw new Error(CONFIRM_CHANGES);
+  const chain = await readVault(vaultId);
+  if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
+  const live = (await readVaultOrders(chain.ordersTable, [payee.id]))[payee.id];
+  if (!live || live.max === 0n || live.kind !== kind) throw new Error(CONFIRM_CHANGES);
+
+  const usdc = suiUsdcToken();
+  const koboPerUsd = await suiNairaRate();
+  const max = nairaCeilingUnits(ngn, koboPerUsd, usdc.decimals);
+  const priceUsd = nairaToUsdMicros(ngn, koboPerUsd);
+  vaultCall(tx, "set_order", [vault, person(tx, payee.id), tx.pure.u8(kind), tx.pure.u64(max)]);
+  const every = kind === 0 ? "week" : "month";
+  const order: SuiChainState["orders"][string] = { kind, max: max.toString(), ngn: ngn.toString(), koboPerUsd: koboPerUsd.toString() };
+  return {
+    summary:
+      `Pay ${payee.name} ${formatNaira(ngn)} at today's rate (${rateWords(koboPerUsd)}): ${formatUsd(priceUsd)} now. ` +
+      `The agent may pay them up to ${usdText(max)} a ${every} from now on. ${FEE_WORDS}`,
+    rate: { payeeId: payee.id, payeeName: payee.name, order, priceUsd },
+  };
+}
+
+/**
+ * The new ceiling is on the vault: it goes into Bursr's record of what the owner signed (that person's order only),
+ * and their payments parked for the rate go back to the agent, priced at the rate just signed. Only payments nothing
+ * was sent for, and only while still parked as they were.
+ */
+async function applyNewRate(db: PrismaClient, rate: NonNullable<Pending["rate"]>) {
+  const signed = await signedSuiState(db);
+  if (signed) await saveSignedSuiState(db, { ...signed, orders: { ...signed.orders, [rate.payeeId]: rate.order } });
+  const where = { payeeId: rate.payeeId, kind: "wages", placement: "in", payStatus: "waiting", payCode: suiOwnerCode("rate"), references: "[]" };
+  const parked = await db.planItem.findMany({ where, select: { id: true, planId: true } });
+  const quote = JSON.stringify(nairaQuote(BigInt(rate.order.ngn!), BigInt(rate.order.koboPerUsd!), suiUsdcToken().decimals));
+  for (const p of parked) {
+    const { count } = await db.planItem.updateMany({
+      where: { ...where, id: p.id },
+      data: { payStatus: "planned", payCode: null, payReason: null, retryAt: null, neededUsd: null, amountUsd: rate.priceUsd.toString(), quote },
+    });
+    if (count > 0) await db.plan.updateMany({ where: { id: p.planId, status: "done" }, data: { status: "approved" } });
+  }
+}
+
 // --- prepare --------------------------------------------------------------------------
 
 /** Prepares an owner action for the owner's passkey. Nothing is signed or sent yet. */
@@ -501,6 +571,11 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       vaultCall(tx, frozen ? "freeze_payments" : "unfreeze_payments", [vault]);
       summary = `${frozen ? "Pause all payments from your Bursr wallet" : "Turn payments from your Bursr wallet back on"}. ${FEE_WORDS}`;
       Object.assign(entry, { policy: { ...record.policy, frozen } });
+    } else if (kind === "rate_update") {
+      // Only the item's id comes from the browser: the person, their naira and today's rate are Bursr's own.
+      const r = await rateCalls(db, tx, vault, vaultId, opts.itemId);
+      summary = r.summary;
+      Object.assign(entry, { rate: r.rate });
     } else if (kind === "pay_order_owner" || kind === "pay_owner") {
       // Only the item's id comes from the browser: what is paid, to whom and for which week, is Bursr's record.
       pay = await payCalls(db, tx, vault, vaultId, kind, opts.itemId);
@@ -797,6 +872,11 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
       await releaseUnsignedWaits(db);
     }
     await audit(db, owner, entry.kind, { digest });
+    return undefined;
+  }
+  if (entry.kind === "rate_update" && entry.rate) {
+    await applyNewRate(db, entry.rate);
+    await audit(db, owner, entry.kind, { digest, payeeId: entry.rate.payeeId, max: entry.rate.order.max, koboPerUsd: entry.rate.order.koboPerUsd });
     return undefined;
   }
   if (entry.pay) {

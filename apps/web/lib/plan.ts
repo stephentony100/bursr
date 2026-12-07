@@ -1,6 +1,7 @@
 import { isOnPayoutHold, payoutHoldEndsAt, type Payee, type Payout, type Rules } from "./domain";
 import type { InvoiceView } from "./invoices";
 import { formatUsd } from "./money";
+import { nairaToUsdMicros, paysInNaira } from "./naira-pay";
 import { addDays, invoiceDueOn, lastDueOn, localDay, mayPayOn, nextDueOn, paidDatesByPayee, paydayOnOrAfter, payPeriodOf, payWords } from "./schedule";
 import { chainName } from "./tokens";
 
@@ -33,6 +34,8 @@ export interface DraftItem {
   dueOn?: string;
   /** Regular pay: the week or month it is for (schedule.ts payPeriodOf under the rule when it was made), saved with it. */
   payPeriod?: string;
+  /** Sui, pay fixed in naira: the naira it pays (kobo) and the rate amountUsd was priced at (kobo per $1). */
+  naira?: { ngnKobo: bigint; koboPerUsd: bigint };
 }
 
 export interface PlanInput {
@@ -61,7 +64,14 @@ export interface PlanInput {
    * mode's simulator counts each payment once.
    */
   budgetCountsSwaps?: boolean;
+  /**
+   * Sui edition: today's naira rate (kobo per $1), for people whose pay is fixed in naira: each payday is priced in
+   * dollars at it, rounded up to whole cents (lib/naira-pay.ts). Null or unset: their pay waits for a rate.
+   */
+  koboPerUsd?: bigint | null;
 }
+
+export const NO_NAIRA_RATE = "Bursr couldn't get today's naira rate, so this waits. The agent tries again soon.";
 
 export interface DraftPlan {
   items: DraftItem[];
@@ -106,14 +116,39 @@ export function buildPlan(input: PlanInput): DraftPlan {
     if (!dueOn || handled(`${p.id}@${dueOn}`)) continue;
     // After a payday change, a date under the new rule may fall before the last one paid, or in a week or month already paid.
     if (!mayPayOn(p.recurring, rules, paidDates.get(p.id), dueOn, today)) continue;
+    // Pay fixed in naira (Sui edition): this payday's dollars at today's rate.
+    let amountUsd = BigInt(p.recurring.amountUsd);
+    let naira: DraftItem["naira"];
+    if (paysInNaira(rules, p)) {
+      const ngnKobo = BigInt(p.recurring.amountNgn!);
+      if (!input.koboPerUsd) {
+        items.push({
+          kind: "wages",
+          invoiceId: null,
+          payeeId: p.id,
+          payeeName: p.name,
+          forWhat: payWords(p.recurring),
+          amountUsd,
+          payout: p.payout,
+          placement: "held",
+          reason: NO_NAIRA_RATE,
+          needsOwnTap: false,
+          ownTapReason: null,
+        });
+        continue;
+      }
+      amountUsd = nairaToUsdMicros(ngnKobo, input.koboPerUsd);
+      naira = { ngnKobo, koboPerUsd: input.koboPerUsd };
+    }
     candidates.push({
       kind: "wages",
       invoiceId: null,
       payeeId: p.id,
       payeeName: p.name,
       forWhat: payWords(p.recurring),
-      amountUsd: BigInt(p.recurring.amountUsd),
+      amountUsd,
       payout: p.payout,
+      ...(naira ? { naira } : {}),
       due: `0000-${dueOn}`, // staff first
       dueKey: `${p.id}@${dueOn}`,
       dueOn,

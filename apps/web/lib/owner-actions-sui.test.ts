@@ -3,7 +3,9 @@ import type { Payout } from "./domain";
 import { telegramOwnerSession } from "./owner";
 import { adminStats } from "./admin";
 import { needsYou } from "./agent/view";
-import { letAgentTryAgain, markPaidOutside, NotOwnerError, skipOwnerPayment } from "./owner-actions";
+import { addPayee, changePayout, letAgentTryAgain, markPaidOutside, NotOwnerError, requestOneOffPayment, skipOwnerPayment, updatePayeeDetails } from "./owner-actions";
+import { NAIRA_BANK } from "./naira-payee";
+import { getPayee } from "./store";
 import { dueKeyTaken, handledDueKeys, handledInvoiceIds } from "./plans";
 import { paymentStatus } from "./payment-status";
 import { statementCsv, statementLines } from "./statement";
@@ -234,5 +236,83 @@ describe("a payment handed to the owner, Sui edition", () => {
     const item = await parkedCy();
     await t.db.agentAccount.update({ where: { id: "main" }, data: { backend: "agent-api" } });
     await expect(markPaidOutside(t.db, owner, item.id)).rejects.toThrow(/Bursr on Sui/);
+  });
+});
+
+describe("pay fixed in naira (Sui edition)", () => {
+  const naira: Payout = { token: NAIRA_BANK, address: "058:0123456789", memo: "KEMI ADE" };
+  const weeklyNgn = (amountNgn: string) => ({ amountUsd: "0", amountNgn, every: "week" as const });
+  const addKemi = () => addPayee(t.db, owner, { name: "Kemi", category: "staff", payout: naira, prices: [], recurring: weeklyNgn("8000000") });
+
+  it("is stored in kobo, its dollar figure worked out at today's (practice) rate", async () => {
+    const id = await addKemi();
+    expect((await getPayee(t.db, id))!.recurring).toEqual({ amountUsd: "50000000", amountNgn: "8000000", every: "week" });
+  });
+
+  it("is checked both ways round: naira pay for naira people only, and naira people have naira pay", async () => {
+    await expect(addPayee(t.db, owner, { name: "Dee", category: "staff", payout: sui(CY), prices: [], recurring: weeklyNgn("8000000") })).rejects.toThrow(/Only people paid in naira/);
+    await expect(addPayee(t.db, owner, { name: "Dee", category: "staff", payout: naira, prices: [], recurring: { amountUsd: "50000000", every: "week" } })).rejects.toThrow(/Set their pay in naira/);
+    // No regular pay: fine.
+    await expect(addPayee(t.db, owner, { name: "Dee", category: "staff", payout: naira, prices: [], recurring: null })).resolves.toBeTruthy();
+  });
+
+  it("an older record with dollar pay keeps working: moving someone onto naira keeps their dollar pay", async () => {
+    await changePayout(t.db, owner, "p_ada", naira, NOW);
+    expect((await getPayee(t.db, "p_ada"))!.recurring).toEqual({ amountUsd: "50000000", every: "week" });
+  });
+
+  it("moving someone off naira drops the naira and keeps the dollar figure, for the owner to confirm", async () => {
+    const id = await addKemi();
+    await changePayout(t.db, owner, id, sui(CY), NOW);
+    expect((await getPayee(t.db, id))!.recurring).toEqual({ amountUsd: "50000000", every: "week" });
+  });
+
+  it("a new naira amount prices waiting pay again at today's rate; the same naira leaves it as planned", async () => {
+    const id = await addKemi();
+    const item = await t.db.planItem.create({
+      data: { planId, kind: "wages", payeeId: id, payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: "48340000", payout: JSON.stringify(naira), placement: "in", payStatus: "waiting", payCode: "funds" },
+    });
+    await updatePayeeDetails(t.db, owner, id, { name: "Kemi", category: "staff", prices: [], recurring: weeklyNgn("8000000") }, NOW);
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ amountUsd: "48340000", attempts: 0 });
+    expect((await getPayee(t.db, id))!.recurring!.amountUsd).toBe("50000000");
+    await updatePayeeDetails(t.db, owner, id, { name: "Kemi", category: "staff", prices: [], recurring: weeklyNgn("9600000") }, NOW);
+    const after = await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } });
+    expect(after).toMatchObject({ amountUsd: "60000000", attempts: 1 });
+    expect(JSON.parse(after.quote!)).toMatchObject({ rate: "160000", ngnKobo: "9600000" });
+  });
+
+  it("a one-off asked in naira keeps the naira and the rate; the dollars must be the naira at that rate", async () => {
+    const id = await addKemi();
+    const { itemId } = await requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 31_250_000n, note: "Bonus", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } });
+    expect(JSON.parse((await t.db.planItem.findUniqueOrThrow({ where: { id: itemId } })).quote!)).toMatchObject({ ngnKobo: "5000000", rate: "160000", amountIn: "31250000" });
+    await expect(requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 1_000_000n, note: "Bonus", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } })).rejects.toThrow(/changed/);
+    await expect(requestOneOffPayment(t.db, owner, { payeeId: "p_cy", amountUsd: 31_250_000n, note: "x", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } })).rejects.toThrow(/isn't paid in naira/);
+  });
+
+  it("over the ceiling: the owner's card says it plainly, offers 'Pay it' (not 'Let the agent try again'), and 'Not this time' skips that week", async () => {
+    const id = await addKemi();
+    const reason = "₦80,000 now costs $53.34, up from $50.00. Pay it?";
+    const item = await t.db.planItem.create({
+      data: {
+        planId,
+        kind: "wages",
+        payeeId: id,
+        payeeName: "Kemi",
+        forWhat: "Weekly pay",
+        amountUsd: "53340000",
+        payout: JSON.stringify(naira),
+        placement: "in",
+        dueKey: `${id}@2026-12-11`,
+        payPeriod: "2026-12-07",
+        payStatus: "waiting",
+        payCode: "owner:rate",
+        payReason: reason,
+      },
+    });
+    const card = (await needsYou(t.db, NOW)).find((n) => n.itemId === item.id)!;
+    expect(card).toMatchObject({ kind: "owner", reason, ownerPay: { payKind: "rate_update", canRelease: false } });
+    await expect(letAgentTryAgain(t.db, owner, item.id, NOW)).rejects.toThrow();
+    expect(await skipOwnerPayment(t.db, owner, item.id, NOW)).toBe("week");
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ placement: "removed", payCode: "owner_skipped" });
   });
 });

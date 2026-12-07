@@ -3,6 +3,8 @@ import { normalizeSuiAddress } from "@mysten/sui/utils";
 import type { Payee, Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
+import { formatNaira, nairaCeilingUnits, rateWords, suiNairaRate } from "./naira-pay";
+import { isNairaPayout } from "./naira-payee";
 import { suiUsdcToken } from "./sui-network";
 import { suiOrderMax, suiOwnerCode } from "./sui-route";
 import { suiTzShifted } from "./sui-vault";
@@ -12,10 +14,20 @@ import { suiTzShifted } from "./sui-vault";
 // put there. No network and no owner-only code here: the pending-changes bar
 // and the agent read it too (lib/pending-changes.ts).
 
-/** Standing orders by Bursr payee id (kind 0 weekly, 1 monthly; max in USDC units), and the shifted time zone. */
+/**
+ * Standing orders by Bursr payee id (kind 0 weekly, 1 monthly; max in USDC units), and the shifted time zone. Pay
+ * fixed in naira also keeps, in Bursr's record only, the naira (kobo) and the rate the owner signed the ceiling at
+ * (kobo per $1): the max is ceil(ngn / koboPerUsd × 1.05) (lib/naira-pay.ts nairaCeilingUnits).
+ */
 export interface SuiChainState {
   tzShifted: number;
-  orders: Record<string, { kind: 0 | 1; max: string }>;
+  orders: Record<string, SuiOrder>;
+}
+export interface SuiOrder {
+  kind: 0 | 1;
+  max: string;
+  ngn?: string;
+  koboPerUsd?: string;
 }
 
 /** Payees and orders a change the network never confirmed may have added: kept until a confirmed update covers them. */
@@ -52,23 +64,67 @@ export function suiPayees(policy: Policy): string[] {
  * payout needs). The cap is their pay in USDC units. Someone paid on another
  * chain gets 3% more (rounded up), since the vault pays 1Click their pay plus the
  * exchange fee; the agent still pays only what the quote needs (lib/pay.ts).
- * People paid in naira have no separate dollar ceiling in Bursr, so theirs is
- * their dollar pay too.
+ * People with pay fixed in naira (lib/naira-pay.ts) get a dollar ceiling: the
+ * naira at the rate the owner signs at, plus 5%. While their naira and schedule
+ * stay as signed, the signed order (and its rate) stands, so the rate moving
+ * never asks the owner to sign again by itself; a new naira amount is priced at
+ * `koboPerUsd`, today's rate. Older records of people paid in naira with dollar
+ * pay keep their dollar pay as the max.
  */
-export function suiOrdersFor(payees: Payee[]): SuiChainState["orders"] {
+export function suiOrdersFor(payees: Payee[], opts: { signed?: SuiChainState | null; koboPerUsd?: bigint | null } = {}): SuiChainState["orders"] {
   const usdc = suiUsdcToken();
   const orders: SuiChainState["orders"] = {};
   for (const p of payees) {
     if (!p.recurring || p.oneTime) continue;
+    const kind = p.recurring.every === "week" ? 0 : 1;
+    const ngn = nairaPayOf(p);
+    if (ngn !== null) {
+      const old = opts.signed?.orders[p.id];
+      if (old && old.kind === kind && old.ngn === ngn.toString() && old.koboPerUsd) {
+        orders[p.id] = { kind, max: old.max, ngn: old.ngn, koboPerUsd: old.koboPerUsd };
+        continue;
+      }
+      if (!opts.koboPerUsd) throw new Error(NEEDS_RATE);
+      orders[p.id] = { kind, max: nairaCeilingUnits(ngn, opts.koboPerUsd, usdc.decimals).toString(), ngn: ngn.toString(), koboPerUsd: opts.koboPerUsd.toString() };
+      continue;
+    }
     const max = suiOrderMax(p.payout, BigInt(p.recurring.amountUsd), usdc.decimals);
     if (max <= 0n) continue;
-    orders[p.id] = { kind: p.recurring.every === "week" ? 0 : 1, max: max.toString() };
+    orders[p.id] = { kind, max: max.toString() };
   }
   return orders;
 }
 
-export function suiStateFor(rules: Rules, payees: Payee[], now = new Date()): SuiChainState {
-  return { tzShifted: suiTzShifted(rules.timeZone, now), orders: suiOrdersFor(payees) };
+const NEEDS_RATE = "Pay set in naira needs today's naira rate.";
+
+/** Their pay fixed in naira, in kobo, or null (someone paid in dollars, or an older dollar record). */
+function nairaPayOf(p: Pick<Payee, "payout" | "recurring">): bigint | null {
+  return isNairaPayout(p.payout) && p.recurring?.amountNgn ? BigInt(p.recurring.amountNgn) : null;
+}
+
+/** True when someone's naira pay has no signed ceiling that still fits it: their order needs today's rate. */
+export function needsNairaRate(payees: Payee[], signed: SuiChainState | null): boolean {
+  return payees.some((p) => {
+    if (!p.recurring || p.oneTime) return false;
+    const ngn = nairaPayOf(p);
+    if (ngn === null) return false;
+    const old = signed?.orders[p.id];
+    return !(old && old.kind === (p.recurring.every === "week" ? 0 : 1) && old.ngn === ngn.toString() && old.koboPerUsd);
+  });
+}
+
+export function suiStateFor(rules: Rules, payees: Payee[], now = new Date(), opts: { signed?: SuiChainState | null; koboPerUsd?: bigint | null } = {}): SuiChainState {
+  return { tzShifted: suiTzShifted(rules.timeZone, now), orders: suiOrdersFor(payees, opts) };
+}
+
+/**
+ * The vault state the owner's rules and people call for now, from what was last signed: today's naira rate is asked
+ * (`rate`, lib/naira-pay.ts suiNairaRate) only when someone's naira pay has no signed ceiling that fits it.
+ */
+export async function suiStateNow(db: PrismaClient, rules: Rules, payees: Payee[], now = new Date(), rate: () => Promise<bigint> = suiNairaRate): Promise<SuiChainState> {
+  const signed = await signedSuiState(db);
+  const koboPerUsd = needsNairaRate(payees, signed) ? await rate() : null;
+  return suiStateFor(rules, payees, now, { signed, koboPerUsd });
 }
 
 async function readSetting<T>(db: PrismaClient, key: string): Promise<T | null> {
@@ -117,6 +173,14 @@ export async function clearSuiSetup(db: PrismaClient, opts: { signed: boolean })
   if (opts.signed) await db.setting.deleteMany({ where: { key: { in: [SIGNED_KEY, MAYBE_KEY] } } });
 }
 
+/** "Pay Ada up to $50.00 a week", or for naira pay "Pay Ada ₦80,000 a week: up to $52.50 (₦1,600 per $1, plus 5%)". */
+export function suiOrderWords(name: string, o: SuiOrder): string {
+  const usd = formatUsd(rescale(BigInt(o.max), suiUsdcToken().decimals, USD_DECIMALS));
+  const every = o.kind === 0 ? "a week" : "a month";
+  if (o.ngn && o.koboPerUsd) return `Pay ${name} ${formatNaira(BigInt(o.ngn))} ${every}: up to ${usd} (${rateWords(BigInt(o.koboPerUsd))}, plus 5%)`;
+  return `Pay ${name} up to ${usd} ${every}`;
+}
+
 export interface SuiNames {
   person: (id: string) => string;
   address: (address: string) => string;
@@ -136,12 +200,11 @@ export function suiStateChanges(
 ): { lines: string[]; onlyTighter: boolean } {
   const lines: string[] = [];
   let onlyTighter = true;
-  const usd = (max: string) => formatUsd(rescale(BigInt(max), suiUsdcToken().decimals, USD_DECIMALS));
   const before = have.state?.orders ?? {};
   for (const [id, o] of Object.entries(want.state.orders)) {
     const old = before[id];
-    if (old && old.kind === o.kind && old.max === o.max) continue;
-    lines.push(`Pay ${names.person(id)} up to ${usd(o.max)} ${o.kind === 0 ? "a week" : "a month"}`);
+    if (old && old.kind === o.kind && old.max === o.max && (old.ngn ?? null) === (o.ngn ?? null)) continue;
+    lines.push(suiOrderWords(names.person(id), o));
     if (!old || old.kind !== o.kind || BigInt(o.max) > BigInt(old.max)) onlyTighter = false;
   }
   for (const id of new Set([...Object.keys(before), ...maybe.orders])) {

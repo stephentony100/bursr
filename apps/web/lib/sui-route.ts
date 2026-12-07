@@ -2,6 +2,7 @@ import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import { normaliseAddress, type Payee, type Payout, type PayoutToken } from "./domain";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { isNairaPayout } from "./naira-payee";
+import { nairaRateCardText, nairaToUsdMicros } from "./naira-pay";
 import { SUI_USDC_ONECLICK, type LiveSuiQuote } from "./oneclick";
 import type { PlanItemView } from "./plans";
 import type { SuiNetworkName } from "./sui-network";
@@ -25,14 +26,17 @@ import { suiPeriodFor, suiPeriodIndex, suiTzShifted } from "./sui-vault";
  * routes it again, so it can't pay what the owner may already have paid another way; only the owner's own action
  * releases it. "unsigned" alone is also handed back to the agent when the owner confirms their changes in Bursr
  * (lib/sui-state.ts releaseUnsignedWaits): confirming is choosing the agent's way. "mismatch" (the period no longer
- * matches their regular pay) is parked like the rest.
+ * matches their regular pay) is parked like the rest. "rate" (pay fixed in naira now costs more than the ceiling the
+ * owner signed) is released only by the owner's "Pay it" (lib/sui-owner.ts rate_update), which signs a new ceiling.
  */
-export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch" | "memo";
+export type SuiOwnerKind = "past" | "unlisted" | "over_max" | "cross_chain_testnet" | "unsigned" | "mismatch" | "memo" | "rate";
 
 export type SuiRoute =
   | { via: "direct"; to: string }
   | { via: "order"; to: string; person: string; period: number; max: bigint }
   | { via: "cross-chain"; payout: Payout; person: string; period: number; max: bigint }
+  /** Regular pay to someone paid in naira to a bank, under their standing order (paid through the naira provider). */
+  | { via: "naira"; payout: Payout; person: string; period: number; max: bigint }
   | { via: "owner"; kind: SuiOwnerKind; reason: string }
   | { via: "not-yet"; reason: string };
 
@@ -104,9 +108,11 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
   const { item, payee, signed, maybeSigned, today, timeZone, network, usdc } = input;
   const payout = payee.payout;
   const onSui = payout.token.chain === "sui";
+  // Regular pay to someone paid in naira goes by their standing order (its memo is the bank's account name, not a memo).
+  const nairaPay = isNairaPayout(payout) && item.kind === "wages" && !!item.payPeriod;
   // On testnet nobody on another chain can be paid from the vault, by the agent or by the owner.
-  if (!onSui && network !== "mainnet") return owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER);
-  if (!onSui && payout.memo?.trim()) return owner("memo", SUI_NEEDS_MEMO);
+  if (!onSui && !nairaPay && network !== "mainnet") return owner("cross_chain_testnet", SUI_OTHER_CHAINS_LATER);
+  if (!onSui && !nairaPay && payout.memo?.trim()) return owner("memo", SUI_NEEDS_MEMO);
   if (onSui && payout.token.assetId !== usdc.assetId) return owner("unlisted", ONLY_USDC);
 
   // One-offs, invoices, Bursr's fee (and older pay rows with no saved period): only to an address on the signed list.
@@ -134,14 +140,23 @@ export function suiRoute(input: SuiRouteInput): SuiRoute {
 
   const order = payee.id ? signed.state?.orders[payee.id] : undefined;
   if (!payee.id || !order || order.kind !== (every === "week" ? 0 : 1) || maybeSigned.orders.includes(payee.id)) return owner("unsigned", CONFIRM_FIRST);
+  // The order's max is in USDC units (lib/sui-state.ts suiOrdersFor).
+  const max = BigInt(order.max);
+  // Pay fixed in naira: the ceiling the owner signed is for this naira. Today's price above it waits for the owner's
+  // "Pay it" (a new ceiling at today's rate), never paid by the agent at a rate the owner didn't sign.
+  if (isNairaPayout(payout) && payee.recurring.amountNgn) {
+    const ngn = BigInt(payee.recurring.amountNgn);
+    if (order.ngn !== ngn.toString() || !order.koboPerUsd) return owner("unsigned", CONFIRM_FIRST);
+    if (rescale(item.amountUsd, USD_DECIMALS, usdc.decimals) > max) return owner("rate", nairaRateCardText(ngn, item.amountUsd, nairaToUsdMicros(ngn, BigInt(order.koboPerUsd))));
+    return { via: "naira", payout, person: payee.id, period, max };
+  }
   // The signed max isn't what their pay and payout call for now (their pay changed, or they moved to or from another
   // chain, which changes the headroom): the owner confirms the new order first.
   if (suiOrderMax(payout, BigInt(payee.recurring.amountUsd), usdc.decimals) !== BigInt(order.max)) return owner("unsigned", CONFIRM_FIRST);
-  // The order's max is in USDC units (lib/sui-state.ts suiOrdersFor).
-  const max = BigInt(order.max);
   if (rescale(item.amountUsd, USD_DECIMALS, usdc.decimals) > max) {
     return owner("over_max", `This is more than the ${formatUsd(rescale(max, usdc.decimals, USD_DECIMALS))} your wallet lets the agent pay ${item.payeeName} each ${every}. Pay it yourself.`);
   }
+  if (nairaPay) return { via: "naira", payout, person: payee.id, period, max };
   if (!onSui) return { via: "cross-chain", payout, person: payee.id, period, max };
   return { via: "order", to: normalizeSuiAddress(payout.address), person: payee.id, period, max };
 }

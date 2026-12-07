@@ -34,7 +34,7 @@ export interface NeedsYou {
   amountUsd: bigint;
   reason: string;
   /** Sui, kind "owner": which "Pay it yourself" approval pays it (null: the wallet can't, e.g. paid on another chain), and whether "Let the agent try again" may help. */
-  ownerPay?: { payKind: SuiOwnerPayKind | null; canRelease: boolean };
+  ownerPay?: SuiParkedChoices;
 }
 
 export interface Upcoming {
@@ -125,7 +125,8 @@ export async function needsYou(db: PrismaClient, now = new Date()): Promise<Need
       // Only people paid in naira wait as "transient": the agent never pays them itself.
       .filter((r) => r.payStatus !== "waiting" || r.payCode !== "transient" || isNaira(r))
       .map((r) => {
-      if (isNaira(r) && r.payStatus !== "failed") {
+      // Sui: a payment parked with the owner (a naira rate that moved too far, say) shows its own card first.
+      if (isNaira(r) && r.payStatus !== "failed" && !(sui && r.payStatus === "waiting" && isSuiOwnerCode(r.payCode))) {
         return { itemId: r.id, payeeId: r.payeeId, kind: "naira" as const, payeeName: r.payeeName, forWhat: r.forWhat, amountUsd: BigInt(r.amountUsd), reason: nairaWords };
       }
       const waitsForWallet = r.payStatus === "planned" && unconfirmed.has(r.payeeId);
@@ -144,12 +145,27 @@ export async function needsYou(db: PrismaClient, now = new Date()): Promise<Need
   );
 }
 
-/** Sui: "Pay it yourself" only for USDC to a Sui address; the agent may be let try again unless the week or month has passed or the person is paid on another chain. */
-function ownerPayFor(r: { kind: string; payPeriod: string | null; payout: string; payCode: string | null }): NonNullable<NeedsYou["ownerPay"]> {
-  const token = (JSON.parse(r.payout) as Payout | null)?.token;
+/**
+ * Sui, a payment parked with the owner: which approval pays it ("Pay it yourself" for USDC to a Sui address; "Pay it"
+ * for naira pay whose rate moved past the ceiling, which signs a new ceiling at today's rate and lets the agent pay;
+ * null when the wallet can't), and whether "Let the agent try again" may help.
+ */
+export interface SuiParkedChoices {
+  payKind: SuiOwnerPayKind | "rate_update" | null;
+  canRelease: boolean;
+}
+
+/** Sui: the agent may be let try again unless the week or month has passed, the person is paid on another chain, or the naira rate needs a new ceiling. */
+export function suiParkedChoices(r: { kind: string; payPeriod: string | null; payout: Payout | null; payCode: string | null }): SuiParkedChoices {
+  const token = r.payout?.token;
+  if (r.payCode === suiOwnerCode("rate")) return { payKind: "rate_update", canRelease: false };
   const usdcOnSui = token?.chain === "sui" && token.assetId === suiUsdcToken().assetId;
   const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet") || r.payCode === suiOwnerCode("memo");
   return { payKind: usdcOnSui ? ownerPayKindFor(r) : null, canRelease: !stuck };
+}
+
+function ownerPayFor(r: { kind: string; payPeriod: string | null; payout: string; payCode: string | null }): SuiParkedChoices {
+  return suiParkedChoices({ ...r, payout: JSON.parse(r.payout) as Payout | null });
 }
 
 /** The next payments the agent will make by itself, over the coming two weeks. */

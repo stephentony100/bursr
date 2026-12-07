@@ -633,6 +633,9 @@ export async function payItem(
       if (route.via === "not-yet") return waitForItsPeriod(db, item, route.reason);
       // Someone on another chain (mainnet only: effectiveSuiRoute): the vault pays 1Click's deposit address.
       if (route.via === "cross-chain") return await payAcrossChains(route);
+      // Naira pay goes through the naira provider, not a vault payment to the saved address (payItem returns before
+      // here for anyone paid in naira; this keeps a naira route from ever reaching the vault payment below).
+      if (route.via === "naira") return statusNow(db, item.id);
       sui = route.via === "order" ? { recipient: route.to, order: { person: route.person, period: route.period } } : { recipient: route.to };
     }
 

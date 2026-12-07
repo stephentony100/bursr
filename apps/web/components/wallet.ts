@@ -415,7 +415,7 @@ export async function prepareIntent(kind: OwnerIntentKind): Promise<PreparedInte
 
 // --- Sui edition: the owner's passkey signs; Bursr pays the network fee (lib/sui-owner.ts) ---
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | "pay_order_owner" | "pay_owner";
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | "pay_order_owner" | "pay_owner" | "rate_update";
 
 /** "Pay it yourself" (lib/sui-owner-pay.ts): the owner pays a payment the agent may not make. */
 export const isSuiPayKind = (kind: SuiOwnerKind) => kind === "pay_order_owner" || kind === "pay_owner";

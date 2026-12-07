@@ -4,6 +4,7 @@ import type { PrismaClient } from "./generated/prisma/client";
 import { listInvoices } from "./invoices";
 import { buildPlan } from "./plan";
 import { quotePayout, type PayoutQuote } from "./quotes";
+import { nairaQuote, paysInNaira, suiNairaRate } from "./naira-pay";
 import { getBusiness, listPayees } from "./store";
 import { SUI_OWNER_SKIPPED } from "./sui-route";
 
@@ -157,6 +158,8 @@ export interface PlanOptions {
   replaceDraft?: boolean;
   /** The agent's run: only payments to make (no held lines), no pre-trim to the weekly limit, nothing saved if nothing is due. */
   agentRun?: boolean;
+  /** Sui, pay fixed in naira: today's rate (lib/naira-pay.ts suiNairaRate; tests pass their own). */
+  nairaRate?: () => Promise<bigint>;
 }
 
 /** Builds this week's plan as a draft (replacing any earlier draft) and prices each payment with a dry quote. */
@@ -165,8 +168,8 @@ export async function prepareWeeklyPlan(db: PrismaClient, now = new Date(), quot
 }
 
 /** The agent's run for what is due by `dueBy`: saved only if something is due. */
-export function prepareAgentRun(db: PrismaClient, now: Date, dueBy: string, quote: typeof quotePayout = quotePayout): Promise<PlanView | null> {
-  return buildAndSavePlan(db, now, quote, { dueBy, listHeld: false, replaceDraft: false, agentRun: true });
+export function prepareAgentRun(db: PrismaClient, now: Date, dueBy: string, quote: typeof quotePayout = quotePayout, options: Pick<PlanOptions, "nairaRate"> = {}): Promise<PlanView | null> {
+  return buildAndSavePlan(db, now, quote, { ...options, dueBy, listHeld: false, replaceDraft: false, agentRun: true });
 }
 
 async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quotePayout, options: PlanOptions): Promise<PlanView | null> {
@@ -177,6 +180,8 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
 
   const handledInvoices = await handledInvoiceIds(db, now);
   const handledKeys = await handledDueKeys(db, now);
+  // Today's naira rate, only when someone's pay is fixed in naira. A rate that can't be had leaves their pay waiting.
+  const koboPerUsd = payees.some((p) => paysInNaira(business.rules, p)) ? await (options.nairaRate ?? suiNairaRate)().catch(() => null) : null;
 
   const draft = buildPlan({
     invoices: [...invoices].reverse(), // oldest first
@@ -190,6 +195,7 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
     listHeld: options.listHeld,
     ignoreCap: options.agentRun,
     budgetCountsSwaps: account.backend === "agent-api",
+    koboPerUsd,
   });
 
   if (options.agentRun) {
@@ -199,7 +205,11 @@ async function buildAndSavePlan(db: PrismaClient, now: Date, quote: typeof quote
 
   // Price the payments that are in the plan (in parallel, a few at a time).
   const quotes = new Map<number, { quote: PayoutQuote | null; error: string | null }>();
-  const inPlan = draft.items.map((it, i) => ({ it, i })).filter(({ it }) => it.placement === "in");
+  // Pay fixed in naira has no exchange quote: its price is the naira at today's rate, kept with the rate (quote.rate).
+  draft.items.forEach((it, i) => {
+    if (it.naira && it.placement === "in") quotes.set(i, { quote: nairaQuote(it.naira.ngnKobo, it.naira.koboPerUsd, business.rules.treasury.decimals, now), error: null });
+  });
+  const inPlan = draft.items.map((it, i) => ({ it, i })).filter(({ it }) => it.placement === "in" && !it.naira);
   for (let k = 0; k < inPlan.length; k += 3) {
     await Promise.all(
       inPlan.slice(k, k + 3).map(async ({ it, i }) => {

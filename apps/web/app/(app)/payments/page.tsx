@@ -11,9 +11,9 @@ import { listInvoices } from "@/lib/invoices";
 import { formatUsd, rescale } from "@/lib/money";
 import { refreshPayments } from "@/lib/pay";
 import { getLatestPlan, type PlanItemView } from "@/lib/plans";
-import { isSuiOwnerCode, isSuiOwnerPayingCode, suiOwnerCode, SUI_NOT_YET, SUI_OWNER_OUTSIDE } from "@/lib/sui-route";
-import { ownerPayKindFor } from "@/lib/sui-owner-pay";
-import { suiUsdcToken } from "@/lib/sui-network";
+import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_NOT_YET, SUI_OWNER_OUTSIDE } from "@/lib/sui-route";
+import { suiParkedChoices } from "@/lib/agent/view";
+import { formatNaira, rateWords } from "@/lib/naira-pay";
 import { SuiOwnerPay } from "@/components/sui-owner-pay";
 import { getBusiness } from "@/lib/store";
 import { chainName } from "@/lib/tokens";
@@ -155,12 +155,7 @@ export default async function PlanPage() {
                       )}
                       {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && !(i.retryAt && i.retryAt > now) && (
                         <div className="mt-2">
-                          <SuiOwnerPay
-                            itemId={i.id}
-                            payKind={i.payout?.token.chain === "sui" && i.payout.token.assetId === suiUsdcToken().assetId ? ownerPayKindFor(i) : null}
-                            canRelease={i.payCode !== suiOwnerCode("past") && i.payCode !== suiOwnerCode("cross_chain_testnet") && i.payCode !== suiOwnerCode("memo")}
-                            compact
-                          />
+                          <SuiOwnerPay itemId={i.id} {...suiParkedChoices(i)} compact />
                         </div>
                       )}
                       {!i.quote && i.quoteError && plan.status === "draft" && <p className="text-xs text-muted">No price right now; it is worked out again when paying.</p>}
@@ -168,6 +163,11 @@ export default async function PlanPage() {
                     <td className="px-3 py-3 text-muted">{i.payout ? `gets ${i.payout.token.symbol} on ${chainName(i.payout.token.chain)}` : "Not set"}</td>
                     <td className="px-3 py-3 text-right">
                       <p className="num font-medium">{formatUsd(i.amountUsd)}</p>
+                      {i.quote?.rate && i.quote.ngnKobo && (
+                        <p className="text-xs tabular-nums text-muted">
+                          {formatNaira(BigInt(i.quote.ngnKobo))} at {rateWords(BigInt(i.quote.rate))}
+                        </p>
+                      )}
                       <p className="text-xs tabular-nums text-muted">
                         {i.networkFee !== null ? (
                           <>

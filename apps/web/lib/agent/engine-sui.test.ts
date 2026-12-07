@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActionOutcome, ActionRequest, AgentAccount } from "../agent-account";
 import type { Payout } from "../domain";
 import { suiUsdcToken } from "../sui-network";
+import { NAIRA_BANK } from "../naira-payee";
 import { releaseUnsignedWaits, saveSignedSuiState } from "../sui-state";
 import { createTestDb } from "../test-db";
 import { rules } from "../test-fixtures";
@@ -16,6 +17,8 @@ vi.mock("../agent-account", async (orig) => ({ ...(await orig<typeof import("../
 
 import { runAgent } from "./engine";
 import { needsYou } from "./view";
+import { prepareAgentRun } from "../plans";
+import type { quotePayout } from "../quotes";
 import { runToolForTest } from "./chat";
 
 const t = createTestDb();
@@ -281,5 +284,55 @@ describe("the agent's pay loop, Sui edition", () => {
       await runAgent(t.db, { now: NOW });
       expect(await t.db.planItem.findUniqueOrThrow({ where: { id: second.id } })).toMatchObject({ placement: "in", payStatus: "paying", payCode: CLAIM });
     });
+  });
+});
+describe("pay fixed in naira, Sui edition", () => {
+  const naira: Payout = { token: NAIRA_BANK, address: "058:0123456789", memo: "KEMI ADE" };
+  beforeEach(async () => {
+    const trusted = new Date("2026-11-01T00:00:00Z");
+    await t.db.payee.create({
+      data: { id: "p_kemi", name: "Kemi", category: "staff", payout: JSON.stringify(naira), recurring: JSON.stringify({ amountUsd: (50n * M).toString(), amountNgn: "8000000", every: "week" }), trustedAt: trusted, addedAt: trusted },
+    });
+    // ₦80,000 signed at ₦1,600 per $1: ceiling $52.50.
+    await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_ada: { kind: 0, max: (50n * M).toString() }, p_kemi: { kind: 0, max: "52500000", ngn: "8000000", koboPerUsd: "160000" } } });
+  });
+  async function kemiWeek(amountUsd: bigint, dueOn = "2026-12-11") {
+    const plan = await t.db.plan.findFirstOrThrow();
+    return t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: "p_kemi", payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: amountUsd.toString(), payout: JSON.stringify(naira), placement: "in", dueKey: `p_kemi@${dueOn}`, dueOn, payPeriod: "2026-12-07" },
+    });
+  }
+
+  it("today's price above the signed ceiling waits for the owner with the plain card, and is never tried", async () => {
+    const item = await kemiWeek(53_340_000n);
+    const r = await runAgent(t.db, { now: NOW });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "waiting", payCode: "owner:rate", payReason: "₦80,000 now costs $53.34, up from $50.00. Pay it?", attempts: 0 });
+    expect(execute.mock.calls.some(([req]) => "recipient" in req && req.recipient === naira.address)).toBe(false);
+    expect(r.needsOwner).toBeGreaterThanOrEqual(1);
+    const card = (await needsYou(t.db, NOW)).find((n) => n.itemId === item.id)!;
+    expect(card).toMatchObject({ kind: "owner", ownerPay: { payKind: "rate_update", canRelease: false } });
+    // Parked: a later run never routes it again.
+    await runAgent(t.db, { now: new Date(NOW.getTime() + 60_000) });
+    expect((await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).payCode).toBe("owner:rate");
+  });
+
+  it("within the ceiling it isn't parked (and isn't paid from the vault here)", async () => {
+    const item = await kemiWeek(50_000_000n);
+    await runAgent(t.db, { now: NOW });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "planned", payCode: null });
+    expect(execute.mock.calls.some(([req]) => "recipient" in req && req.recipient === naira.address)).toBe(false);
+  });
+
+  it("the agent's plan prices the payday in dollars at today's rate, with the rate on the line, and asks no exchange for a price", async () => {
+    const noQuote = vi.fn<typeof quotePayout>(async () => ({ ok: false, reason: "not asked" }));
+    const plan = await prepareAgentRun(t.db, new Date("2026-12-11T10:00:00Z"), "2026-12-11", noQuote, { nairaRate: async () => 165_500n });
+    const line = plan!.items.find((i) => i.payeeId === "p_kemi")!;
+    expect(line.amountUsd).toBe(48_340_000n);
+    expect(line.quote).toMatchObject({ rate: "165500", ngnKobo: "8000000", amountIn: "48340000" });
+    expect(noQuote.mock.calls.some(([, payout]) => payout.address === naira.address)).toBe(false);
+    // No rate today: their pay waits for one (nothing saved for them in the agent's run).
+    await t.db.planItem.deleteMany({ where: { payeeId: "p_kemi" } });
+    const none = await prepareAgentRun(t.db, new Date("2026-12-11T10:00:00Z"), "2026-12-11", noQuote, { nairaRate: async () => Promise.reject(new Error("down")) });
+    expect(none?.items.some((i) => i.payeeId === "p_kemi") ?? false).toBe(false);
   });
 });

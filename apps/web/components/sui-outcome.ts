@@ -22,6 +22,7 @@ export const SUI_DONE: Record<SuiOwnerKind, string> = {
   withdraw: "Done. The money is back in your own wallet.",
   pay_order_owner: "Paid from your Bursr wallet. It's on its way to them.",
   pay_owner: "Paid from your Bursr wallet. It's on its way to them.",
+  rate_update: "Done. The agent pays it at today's rate now.",
 };
 
 export const SUI_WAITING = "We couldn't confirm it yet. We'll check again.";
@@ -42,6 +43,7 @@ export const SUI_APPROVE_TITLES: Record<SuiOwnerKind, string> = {
   withdraw: "Move money back to my wallet",
   pay_order_owner: "Pay it yourself",
   pay_owner: "Pay it yourself",
+  rate_update: "Pay it at today's rate",
 };
 
 /** How often, and for how long, an unconfirmed approval is checked again (Bursr remembers it for 10 minutes). */

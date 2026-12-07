@@ -74,12 +74,19 @@ export const PayeeSchema = z.object({
     (v) => (v && typeof v === "object" && (v as { every?: unknown }).every === "two_weeks" ? { ...(v as object), every: "week" } : v),
     z
       .object({
+        /** Dollars (micro-dollars). For pay fixed in naira (amountNgn), only an estimate at the rate when it was set: each payday is priced at that day's rate. */
         amountUsd: IntStr,
+        /**
+         * Sui edition: pay fixed in naira, in kobo (lib/naira-pay.ts), for people paid in naira to a bank only.
+         * Unset on everyone else, and on older records of people paid in naira (they keep their dollar pay).
+         */
+        amountNgn: IntStr.optional(),
         every: z.enum(["week", "month"]),
         /** Their own payday instead of the business's: week = weekday 0–6 (0 = Sunday); month = date 1–31, or 0 = the last working day. Unset = the business payday. */
         day: z.number().int().min(0).max(31).optional(),
       })
       .refine((r) => r.every !== "week" || r.day === undefined || r.day <= 6, { message: "Pick a day of the week.", path: ["day"] })
+      .refine((r) => r.amountNgn === undefined || BigInt(r.amountNgn) > 0n, { message: "Pay in naira must be more than zero.", path: ["amountNgn"] })
       .nullable(),
   ),
   addedAt: z.string(), // ISO

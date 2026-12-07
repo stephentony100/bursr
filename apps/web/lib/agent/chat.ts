@@ -17,6 +17,7 @@ import { addDays, localDay, mayPayOn, nextDueOn, paidDatesByPayee, payWords, sch
 import { getBusiness, listPayees } from "../store";
 import { chainName } from "../tokens";
 import { isNairaPayout } from "../naira-payee";
+import { formatNaira, mentionsNaira, nairaAmountsIn, nairaToUsdMicros, parseNairaAmount, paysInNaira, rateWords, suiNairaRate, withoutNairaAmounts } from "../naira-pay";
 import { runAgent } from "./engine";
 import { comingUp, needsYou, nextPayday } from "./view";
 
@@ -34,7 +35,16 @@ export interface ChatTurn {
 }
 
 export type CardAction =
-  | { kind: "pay"; payeeId: string; payeeName: string; amountUsd: string; note: string; early?: { dueKey: string; dueOn: string; forWhat: string } }
+  | {
+      kind: "pay";
+      payeeId: string;
+      payeeName: string;
+      amountUsd: string;
+      note: string;
+      early?: { dueKey: string; dueOn: string; forWhat: string };
+      /** Sui edition, someone paid in naira: the owner asked in naira (kobo), priced at koboPerUsd as amountUsd. */
+      naira?: { ngnKobo: string; koboPerUsd: string };
+    }
   | { kind: "add_person"; name: string }
   | { kind: "run_payday" }
   | { kind: "pause"; pause: boolean };
@@ -67,6 +77,10 @@ function card(action: CardAction, owner: OwnerSession, pair?: string): ActionCar
   const token = sealPayload({ action, owner: owner.accountId, ...(pair ? { pair } : {}) }, CARD_TTL_MS, now);
   const expiresAt = new Date(now + CARD_TTL_MS).toISOString();
   if (action.kind === "pay") {
+    if (action.naira) {
+      const cost = `About ${formatUsd(BigInt(action.amountUsd))} from your Bursr wallet at today's rate (${rateWords(BigInt(action.naira.koboPerUsd))}).`;
+      return { token, expiresAt, title: `Pay ${action.payeeName} ${formatNaira(BigInt(action.naira.ngnKobo))}`, detail: `${action.note || "One-off payment"}. ${cost}`, confirm: "Yes, pay it" };
+    }
     return { token, expiresAt, title: `Pay ${action.payeeName} ${formatUsd(BigInt(action.amountUsd))}`, detail: action.note || "One-off payment", confirm: "Yes, pay it" };
   }
   if (action.kind === "add_person") {
@@ -98,7 +112,7 @@ export function ownerWroteAmount(message: string, amount: string): boolean {
 
 // --- tools -------------------------------------------------------------------
 
-const TOOLS: ChatCompletionTool[] = [
+const BASE_TOOLS: ChatCompletionTool[] = [
   { type: "function", function: { name: "get_overview", description: "Money in the Bursr wallet, what is left of the weekly limit, the limits, autopilot, paused or not, the next payday and what it needs.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "list_people", description: "Everyone the business pays: name, type, how and on which network they are paid, and their regular pay schedule.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "recent_payments", description: "The most recent payments the agent made or tried, with status and reason.", parameters: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 30 } } } } },
@@ -121,6 +135,31 @@ const TOOLS: ChatCompletionTool[] = [
   { type: "function", function: { name: "propose_run_payday", description: "Propose running payday now (pay everything due by the coming payday). Creates a confirmation card.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "propose_pause", description: "Propose pausing all payments (pause=true) or turning them back on (pause=false). Creates a confirmation card.", parameters: { type: "object", properties: { pause: { type: "boolean" } }, required: ["pause"] } } },
 ];
+
+/** Sui edition: people paid in naira have their pay set in naira, so the owner may ask in naira for them. */
+const SUI_PROPOSE_PAYMENT: ChatCompletionTool = {
+  type: "function",
+  function: {
+    name: "propose_payment",
+    description:
+      "Propose a payment to someone ALREADY on the owner's People list. Use amount_usd when the owner wrote dollars. For someone paid in naira to a bank the owner may write naira (₦50,000, N50,000, 50,000 naira): then use amount_ngn, exactly as written, and never amount_usd. Naira is only for people paid in naira. Only when the owner asked for it and wrote the amount themselves. If they aren't on the list, this shows the owner a button to add them; never offer to pay someone who isn't on the list. Creates a confirmation card; nothing is paid until the owner confirms.",
+    parameters: {
+      type: "object",
+      properties: {
+        payee_name: { type: "string" },
+        amount_usd: { type: "string", description: "Dollars, exactly as the owner wrote them, e.g. 20 or 20.50" },
+        amount_ngn: { type: "string", description: "Naira, exactly as the owner wrote them, e.g. 50,000 (people paid in naira only)" },
+        note: { type: "string" },
+      },
+      required: ["payee_name"],
+    },
+  },
+};
+
+/** The tools for this edition: the Sui edition takes naira for people paid in naira. */
+export function chatTools(sui: boolean): ChatCompletionTool[] {
+  return sui ? BASE_TOOLS.map((tool) => (tool.type === "function" && tool.function.name === "propose_payment" ? SUI_PROPOSE_PAYMENT : tool)) : BASE_TOOLS;
+}
 
 interface ToolContext {
   db: PrismaClient;
@@ -170,10 +209,14 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       return (await listPayees(db)).map((p) => ({
         name: p.name,
         type: p.category,
-        paid_in: isNairaPayout(p.payout)
-          ? "naira to their Nigerian bank. Amounts are still set in US dollars; the owner pays them on Payments and they get naira at the day's rate"
-          : `${p.payout.token.symbol} on ${chainName(p.payout.token.chain)}`,
-        regular_pay: p.recurring ? `${formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules)}` : null,
+        paid_in: !isNairaPayout(p.payout)
+          ? `${p.payout.token.symbol} on ${chainName(p.payout.token.chain)}`
+          : paysInNaira(rules, p)
+            ? "naira to their Nigerian bank. Their pay is set in naira; each payday it costs dollars at that day's rate. The owner may ask to pay them in naira"
+            : "naira to their Nigerian bank. Amounts are still set in US dollars; the owner pays them on Payments and they get naira at the day's rate",
+        regular_pay: p.recurring
+          ? `${paysInNaira(rules, p) ? formatNaira(BigInt(p.recurring.amountNgn!)) : formatUsd(BigInt(p.recurring.amountUsd))} ${scheduleWords(p.recurring, rules)}`
+          : null,
         first_payment_needs_owner: !p.trustedAt,
       }));
     case "recent_payments": {
@@ -198,20 +241,42 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       // A payment handed to the owner says why in plain words, not a code.
       return (await needsYou(db)).map((n) => ({ what: n.kind === "owner" ? n.reason : n.kind, to: n.payeeName, for: n.forWhat, amount: formatUsd(n.amountUsd), why: n.reason }));
     case "propose_payment": {
-      const amountText = String(args.amount_usd ?? "").replace(/[$,\s]/g, "");
-      if (!/^\d+(\.\d{1,2})?$/.test(amountText)) return { error: "Ask the owner for the exact amount." };
-      // Amounts are in dollars: a naira figure must never become dollars.
-      if (/naira|₦|\bngn\b|\bn\d/i.test(ctx.ownerWords.split("\n").at(-1) ?? "")) {
-        return { error: "The owner gave the amount in naira. Payments are set in US dollars: ask them for the amount in dollars, e.g. 'Pay Temiloluwa $1'. People paid to a bank still receive naira." };
-      }
-      // Never invent amounts: the number must be in the owner's own words.
-      if (!ownerWroteAmount(ctx.ownerWords, amountText)) {
-        return { error: `The owner didn't write ${amountText} in their recent messages. Ask them to type the amount; do not guess.` };
+      // Sui edition: naira for people paid in naira ("₦50,000"), stored in kobo, never read as dollars or as a float.
+      const sui = rules.treasury.chain === "sui";
+      const ngnArg = sui && args.amount_ngn !== undefined && String(args.amount_ngn).trim() !== "" ? String(args.amount_ngn) : null;
+      let ngnKobo: bigint | null = null;
+      let amountText = "";
+      if (ngnArg !== null) {
+        ngnKobo = parseNairaAmount(ngnArg);
+        if (ngnKobo === null) return { error: "Ask the owner for the exact amount in naira, like ₦50,000." };
+        // Never invent amounts: this naira figure must be in the owner's own words, marked as naira.
+        if (!nairaAmountsIn(ctx.ownerWords).includes(ngnKobo)) {
+          return { error: `The owner didn't write ${formatNaira(ngnKobo)} in their recent messages. Ask them to type the amount; do not guess.` };
+        }
+      } else {
+        amountText = String(args.amount_usd ?? "").replace(/[$,\s]/g, "");
+        if (!/^\d+(\.\d{1,2})?$/.test(amountText)) return { error: "Ask the owner for the exact amount." };
+        if (sui) {
+          // A naira figure must never become dollars: the dollars must be in the owner's words apart from any naira.
+          if (!ownerWroteAmount(withoutNairaAmounts(ctx.ownerWords), amountText)) {
+            return mentionsNaira(ctx.ownerWords.split("\n").at(-1) ?? "")
+              ? { error: "The owner gave the amount in naira. Use amount_ngn for someone paid in naira, or ask for the amount in dollars." }
+              : { error: `The owner didn't write ${amountText} in their recent messages. Ask them to type the amount; do not guess.` };
+          }
+        } else {
+          // Amounts are in dollars: a naira figure must never become dollars.
+          if (/naira|₦|\bngn\b|\bn\d/i.test(ctx.ownerWords.split("\n").at(-1) ?? "")) {
+            return { error: "The owner gave the amount in naira. Payments are set in US dollars: ask them for the amount in dollars, e.g. 'Pay Temiloluwa $1'. People paid to a bank still receive naira." };
+          }
+          // Never invent amounts: the number must be in the owner's own words.
+          if (!ownerWroteAmount(ctx.ownerWords, amountText)) {
+            return { error: `The owner didn't write ${amountText} in their recent messages. Ask them to type the amount; do not guess.` };
+          }
+        }
       }
       const wanted = String(args.payee_name ?? "").toLowerCase().trim();
       const people = await listPayees(db);
       const matches = people.filter((p) => p.name.toLowerCase().includes(wanted) || wanted.includes(p.name.toLowerCase()));
-      const amountUsd = parseUnits(amountText, USD_DECIMALS);
       if (matches.length > 1) return { error: `Several people match: ${matches.map((m) => m.name).join(", ")}. Ask which one.` };
       if (matches.length === 0) {
         const name = String(args.payee_name ?? "").trim().slice(0, 80);
@@ -220,8 +285,23 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
         return { card: "shown to the owner", note: `${name} isn't on your People list. Only the owner can add people: tell them to add ${name} with the card, then ask again. Nothing is paid until then.` };
       }
       const p = matches[0];
+      let amountUsd: bigint;
+      let naira: { ngnKobo: string; koboPerUsd: string } | undefined;
+      if (ngnKobo !== null) {
+        if (!isNairaPayout(p.payout)) return { error: `${p.name} is paid in ${p.payout.token.symbol}, not naira. Ask the owner for the amount in dollars.` };
+        let koboPerUsd: bigint;
+        try {
+          koboPerUsd = await suiNairaRate();
+        } catch {
+          return { error: "Bursr couldn't get today's naira rate. Tell the owner to try again in a moment." };
+        }
+        amountUsd = nairaToUsdMicros(ngnKobo, koboPerUsd);
+        naira = { ngnKobo: ngnKobo.toString(), koboPerUsd: koboPerUsd.toString() };
+      } else {
+        amountUsd = parseUnits(amountText, USD_DECIMALS);
+      }
       const note = String(args.note ?? "").slice(0, 80);
-      const extraAction: CardAction = { kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment") };
+      const extraAction: CardAction = { kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note: note || (p.recurring ? "Extra pay" : "One-off payment"), ...(naira ? { naira } : {}) };
       // Regular pay due within 3 days: extra on top, or their pay early (which skips that payday)?
       // Only a payday the agent would pay: the first one after their last pay, in a week or month not paid yet.
       const today = localDay(ctx.now ?? new Date(), rules.timeZone);
@@ -240,9 +320,13 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       if (p.recurring && due && dueKey && due <= addDays(today, 3) && !(await dueKeyTaken(db, dueKey))) {
         const pair = randomUUID();
         const extra = card(extraAction, ctx.owner, pair);
-        const early = card({ kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` } }, ctx.owner, pair);
-        const regular = formatUsd(BigInt(p.recurring.amountUsd));
-        const extraAmount = formatUsd(amountUsd);
+        const early = card(
+          { kind: "pay", payeeId: p.id, payeeName: p.name, amountUsd: amountUsd.toString(), note, early: { dueKey, dueOn: due, forWhat: `${payWords(p.recurring)} (early)` }, ...(naira ? { naira } : {}) },
+          ctx.owner,
+          pair,
+        );
+        const regular = paysInNaira(rules, p) ? formatNaira(BigInt(p.recurring.amountNgn!)) : formatUsd(BigInt(p.recurring.amountUsd));
+        const extraAmount = naira ? formatNaira(BigInt(naira.ngnKobo)) : formatUsd(amountUsd);
         ctx.cards.push({
           ...extra,
           detail: `${p.name} gets ${regular} on ${DAY(due)}. Is this ${extraAmount} extra on top, or their pay early? Paying early means I pay ${extraAmount} now and skip them that day.`,
@@ -253,7 +337,12 @@ async function runTool(name: string, rawArgs: string, ctx: ToolContext): Promise
       } else {
         ctx.cards.push(card(extraAction, ctx.owner));
       }
-      return { card: "shown to the owner", payee: p.name, amount: formatUsd(amountUsd), note: "Tell the owner to confirm the card. Nothing is paid until they do." };
+      return {
+        card: "shown to the owner",
+        payee: p.name,
+        amount: naira ? `${formatNaira(BigInt(naira.ngnKobo))} (about ${formatUsd(amountUsd)} at today's rate)` : formatUsd(amountUsd),
+        note: "Tell the owner to confirm the card. Nothing is paid until they do.",
+      };
     }
     case "propose_run_payday":
       ctx.cards.push(card({ kind: "run_payday" }, ctx.owner));
@@ -326,6 +415,7 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
     return { reply, cards: ctx.cards, ai: false };
   }
 
+  const sui = business.rules.treasury.chain === "sui";
   const client = new OpenAI({ baseURL: env.NEAR_AI_BASE_URL, apiKey: env.NEAR_AI_API_KEY, timeout: 60_000, maxRetries: 1 });
   const model = env.NEAR_AI_CHAT_MODEL ?? DEFAULT_CHAT_MODEL;
   const messages: ChatCompletionMessageParam[] = [
@@ -333,7 +423,7 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
     ...history.slice(-12).map((h) => ({ role: h.role, content: h.content.slice(0, 2000) }) as ChatCompletionMessageParam),
   ];
   for (let step = 0; step < 6; step++) {
-    const res = await client.chat.completions.create({ model, messages, tools: TOOLS, tool_choice: "auto", temperature: 0.2, max_tokens: 700 });
+    const res = await client.chat.completions.create({ model, messages, tools: chatTools(sui), tool_choice: "auto", temperature: 0.2, max_tokens: 700 });
     const msg = res.choices[0]?.message;
     if (!msg) break;
     const calls = msg.tool_calls?.filter((c) => c.type === "function") ?? [];
@@ -342,7 +432,13 @@ export async function chat(db: PrismaClient, owner: OwnerSession, history: ChatT
       if (text) {
         // Never claim a card that wasn't made.
         if (ctx.cards.length === 0 && /confirm the card|proposed a payment/i.test(text)) {
-          return { reply: "I didn't set that payment up. Payments are in US dollars: tell me the amount in dollars, like \"Pay Temiloluwa $1\". People paid to a bank still receive naira.", cards: ctx.cards, ai: true };
+          return {
+            reply: sui
+              ? "I didn't set that payment up. Tell me the amount: in dollars, like \"Pay Tunde $50\", or in naira for someone paid in naira, like \"Pay Ada ₦50,000\"."
+              : "I didn't set that payment up. Payments are in US dollars: tell me the amount in dollars, like \"Pay Temiloluwa $1\". People paid to a bank still receive naira.",
+            cards: ctx.cards,
+            ai: true,
+          };
         }
         return { reply: text.replace(/\*\*(.+?)\*\*/g, "$1").replace(/^#+\s*/gm, ""), cards: ctx.cards, ai: true };
       }
@@ -381,8 +477,9 @@ export async function confirmCard(
   if (!(await claimCard(db, payload.data.pair ? `pair:${payload.data.pair}` : token))) throw new Error(USED);
   const agent = deps.runAgent ?? runAgent;
   if (action.kind === "pay") {
-    const { itemId } = await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment", early: action.early });
-    const amount = formatUsd(BigInt(action.amountUsd));
+    const naira = action.naira ? { ngnKobo: BigInt(action.naira.ngnKobo), koboPerUsd: BigInt(action.naira.koboPerUsd) } : undefined;
+    const { itemId } = await requestOneOffPayment(db, owner, { payeeId: action.payeeId, amountUsd: BigInt(action.amountUsd), note: action.note || "One-off payment", early: action.early, naira });
+    const amount = naira ? formatNaira(naira.ngnKobo) : formatUsd(BigInt(action.amountUsd));
     // The payment exists now: whatever happens to this run, the agent keeps paying it (and the card stays used).
     try {
       await agent(db, { quote });
