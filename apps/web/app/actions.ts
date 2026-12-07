@@ -683,6 +683,7 @@ export async function createInviteAction(f: FormData): Promise<InviteResult> {
   try {
     const owner = await requireOwner();
     const category = PayeeCategory.parse(text(f, "category") || "staff");
+    if (text(f, "payAmount") && text(f, "payAmountNgn")) throw new Error("Give their pay in dollars or in naira, not both.");
     const invite = await createInvite((await appDb()), owner, { name: text(f, "name"), category, ...payKindFrom((n) => text(f, n)), group: f.get("group") === "on" });
     revalidatePath("/", "layout");
     return { ok: true, link: `${readEnv().NEXT_PUBLIC_APP_URL.replace(/\/$/, "")}/join/${invite.token}`, name: invite.name, group: invite.group };
@@ -802,7 +803,14 @@ export async function declineInviteAction(_prev: FormResult, f: FormData): Promi
 /** The invited person's form (no sign-in: the link is the key). */
 export async function submitInviteAction(_prev: FormResult, f: FormData): Promise<FormResult> {
   return run(async () => {
-    await submitInvite(rawDb(), text(f, "token"), { assetId: text(f, "token_asset"), address: text(f, "address"), memo: text(f, "memo"), name: text(f, "name") });
+    await submitInvite(rawDb(), text(f, "token"), {
+      assetId: text(f, "token_asset"),
+      address: text(f, "address"),
+      memo: text(f, "memo"),
+      name: text(f, "name"),
+      bankCode: text(f, "bankCode"),
+      accountNumber: text(f, "accountNumber"),
+    });
     return "Thanks! Sent. You'll be paid once the business confirms your details.";
   });
 }

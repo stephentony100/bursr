@@ -1,13 +1,12 @@
 import type { Payee, PayoutToken } from "@/lib/domain";
 import { formatUnits, USD_DECIMALS } from "@/lib/money";
 import { WEEKDAYS } from "@/lib/schedule";
-import { chainName } from "@/lib/tokens";
-import { NIGERIAN_BANKS, PRACTICE_BANK } from "@/lib/banks";
-import { isNairaPayout, NAIRA_BANK, parseNairaAddress } from "@/lib/naira-payee";
+import { isNairaPayout } from "@/lib/naira-payee";
+import { payoutChoices } from "@/lib/payout-choices";
 import { rampProvider } from "@/lib/ramp-orders";
 import { isStellarEdition } from "@/lib/stellar-owner";
 import { isSuiEdition } from "@/lib/sui-network";
-import { PayoutChoice, type PayoutOption } from "./payout-choice";
+import { PayoutChoice } from "./payout-choice";
 
 const input = "mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2";
 
@@ -89,17 +88,8 @@ export function DetailFields({ payee }: { payee?: Payee }) {
 }
 
 export function PayoutFields({ tokens, payee }: { tokens: PayoutToken[]; payee?: Payee }) {
-  // Stellar edition: people can also be paid naira to a bank, when a naira provider is set up here.
-  const provider = isStellarEdition() ? rampProvider() : null;
-  const options: PayoutOption[] = tokens.filter((t) => !isNairaPayout({ token: t })).map((t) => ({ value: t.assetId, label: `${t.symbol} on ${chainName(t.chain)}`, naira: false }));
-  if (provider) options.push({ value: NAIRA_BANK.assetId, label: "Naira to a bank", naira: true });
-  const bank = payee && isNairaPayout(payee.payout) ? parseNairaAddress(payee.payout.address) : null;
-  return (
-    <PayoutChoice
-      options={options}
-      banks={[...(provider?.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS]}
-      current={payee ? { token: payee.payout.token.assetId, address: payee.payout.address, memo: payee.payout.memo, ...(bank ?? {}) } : undefined}
-      memo={!isSuiEdition()}
-    />
-  );
+  // Stellar and Sui editions: people can also be paid naira to a bank, when a naira provider is set up here.
+  const sui = isSuiEdition();
+  const c = payoutChoices(tokens, payee, { stellar: isStellarEdition(), sui, provider: rampProvider });
+  return <PayoutChoice options={c.options} banks={c.banks} current={c.current} memo={c.memo} nairaPay={c.nairaPay} />;
 }

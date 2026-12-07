@@ -7,6 +7,10 @@ import { addPayee, NotOwnerError, requestOneOffPayment } from "./owner-actions";
 import type { OwnerSession } from "./owner";
 import { getBusiness } from "./store";
 import { scoped } from "./tenant";
+import { NIGERIAN_BANKS, PRACTICE_BANK } from "./banks";
+import { NAIRA_BANK, nairaAddress } from "./naira-payee";
+import type { RampProvider } from "./ramp";
+import { rampProvider } from "./ramp-orders";
 
 // Invites: the owner sends a link; the person chooses how they want to be paid
 // and gives their address. Nothing is payable until the owner approves what
@@ -76,9 +80,11 @@ export async function createInvite(
   input: { name: string; category: z.infer<typeof PayeeCategory>; recurring: z.infer<typeof Recurring>; oneTime?: boolean; oneOff?: OneOff; group?: boolean },
   now = new Date(),
 ): Promise<InviteView> {
-  await assertOwner(db, owner);
+  const business = await assertOwner(db, owner);
   const name = input.name.trim();
   if (!name) throw new Error(input.group ? "Give the group a name, like Kitchen staff." : "Add their name.");
+  // Pay set in naira is for people paid in naira to a bank, in the Sui edition only (lib/naira-pay.ts).
+  if (input.recurring?.amountNgn && business.rules.treasury.chain !== "sui") throw new Error("Pay set in naira is part of Bursr on Sui. Set their pay in dollars.");
   const row = await db.payeeInvite.create({
     data: {
       token: randomBytes(18).toString("base64url"),
@@ -117,29 +123,70 @@ export interface PublicInvite {
   tokens: PayoutToken[];
   /** Whether to offer a memo (not in the Sui edition: domain.ts memoAllowed). */
   memo: boolean;
+  /**
+   * Sui edition, with a naira provider here: "Naira to a bank" is offered, with these banks. `only`: the owner set
+   * their pay in naira, so naira is the only choice. Null: not offered (other editions, or pay set in dollars).
+   */
+  naira: { banks: { code: string; name: string }[]; only: boolean } | null;
+}
+
+/**
+ * Whether this invite offers naira to a bank: the Sui edition with a naira provider for Sui, and pay that can go to a
+ * bank (none, or set in naira; pay set in dollars stays with wallets, as a naira payee's pay must be set in naira).
+ */
+function nairaChoice(treasuryChain: string, recurring: { amountNgn?: string } | null, provider: RampProvider | null): PublicInvite["naira"] {
+  if (treasuryChain !== "sui" || !provider || provider.chain !== "sui") return null;
+  if (recurring && !recurring.amountNgn) return null;
+  return { banks: [...(provider.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS], only: Boolean(recurring?.amountNgn) };
 }
 
 /** `db` is the unscoped database: the link itself says which business it belongs to. */
-export async function publicInvite(db: PrismaClient, token: string, now = new Date()): Promise<PublicInvite | null> {
+export async function publicInvite(db: PrismaClient, token: string, now = new Date(), provider: () => RampProvider | null = rampProvider): Promise<PublicInvite | null> {
   const row = await db.payeeInvite.findUnique({ where: { token } });
   const business = row ? await getBusiness(scoped(db, row.businessId)) : null;
   if (!row || !business) return null;
   const state = row.status === "open" && row.expiresAt > now ? "open" : row.status === "submitted" ? "sent" : "closed";
-  return { businessName: business.name, name: row.name, group: row.group, state, tokens: business.rules.payoutTokens, memo: memoAllowed(business.rules.treasury) };
+  const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
+  return { businessName: business.name, name: row.name, group: row.group, state, tokens: naira?.only ? [] : business.rules.payoutTokens, memo: memoAllowed(business.rules.treasury), naira };
 }
 
-export async function submitInvite(raw: PrismaClient, token: string, input: { assetId: string; address: string; memo: string; name?: string }, now = new Date()) {
+export async function submitInvite(
+  raw: PrismaClient,
+  token: string,
+  input: { assetId: string; address: string; memo: string; name?: string; bankCode?: string; accountNumber?: string },
+  now = new Date(),
+  provider: () => RampProvider | null = rampProvider,
+) {
   const found = await raw.payeeInvite.findUnique({ where: { token } });
   const db = scoped(raw, found?.businessId ?? "none");
   const row = found;
   const business = await getBusiness(db);
   if (!row || !business || row.status !== "open" || row.expiresAt <= now) throw new Error("This link has expired or was already used. Ask for a new one.");
-  const tokenChoice = business.rules.payoutTokens.find((t) => t.assetId === input.assetId);
-  if (!tokenChoice) throw new Error("Pick how you want to be paid.");
-  const problem = addressProblem(tokenChoice.chain, input.address);
-  if (problem) throw new Error(problem.replace("Check it with the payee.", "Please check it."));
-  if (input.memo.trim() && !memoAllowed(business.rules.treasury)) throw new Error(NO_MEMO_ON_SUI);
-  const payout: Payout = { token: tokenChoice, address: normaliseAddress(input.address), memo: input.memo.trim() || null };
+  let payout: Payout;
+  let tokenChoice: PayoutToken;
+  const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
+  if (input.assetId === NAIRA_BANK.assetId) {
+    // Naira to a bank (Sui edition): the bank confirms the account's name, which the owner sees before approving.
+    const ramp = provider();
+    if (!naira || !ramp) throw new Error("Pick how you want to be paid.");
+    const bankCode = (input.bankCode ?? "").trim();
+    const accountNumber = (input.accountNumber ?? "").replace(/\D/g, "");
+    if (!naira.banks.some((b) => b.code === bankCode)) throw new Error("Pick your bank.");
+    if (!/^\d{10}$/.test(accountNumber)) throw new Error("A Nigerian account number has 10 digits.");
+    const accountName = await ramp.accountName(bankCode, accountNumber);
+    tokenChoice = NAIRA_BANK;
+    payout = { token: NAIRA_BANK, address: nairaAddress(bankCode, accountNumber), memo: accountName };
+  } else {
+    // Pay the owner set in naira can only go to a bank.
+    if (naira?.only) throw new Error("Pick your bank: this business pays you in naira.");
+    const found = business.rules.payoutTokens.find((t) => t.assetId === input.assetId);
+    if (!found) throw new Error("Pick how you want to be paid.");
+    tokenChoice = found;
+    const problem = addressProblem(tokenChoice.chain, input.address);
+    if (problem) throw new Error(problem.replace("Check it with the payee.", "Please check it."));
+    if (input.memo.trim() && !memoAllowed(business.rules.treasury)) throw new Error(NO_MEMO_ON_SUI);
+    payout = { token: tokenChoice, address: normaliseAddress(input.address), memo: input.memo.trim() || null };
+  }
   if (row.group) {
     // A group link stays open: each answer becomes its own entry for the owner to check.
     const name = (input.name ?? "").trim().slice(0, 80);

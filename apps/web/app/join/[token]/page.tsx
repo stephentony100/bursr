@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import { submitInviteAction } from "@/app/actions";
 import { ActionForm } from "@/components/forms";
+import { JoinPayout } from "@/components/join-payout";
 import { Logo } from "@/components/logo";
 import { db } from "@/lib/db";
 import { publicInvite } from "@/lib/invites";
@@ -43,26 +44,11 @@ export default async function Join({ params }: { params: Promise<{ token: string
                   <span className="mt-1 block font-normal text-muted">As {invite.businessName} knows you ({invite.name}).</span>
                 </label>
               )}
-              <label className="block text-sm font-medium">
-                I want to be paid in
-                <select name="token_asset" required className="mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2">
-                  {invite.tokens.map((t) => (
-                    <option key={t.assetId} value={t.assetId}>
-                      {t.symbol} on {chainName(t.chain)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block text-sm font-medium">
-                My wallet address on that network
-                <input name="address" required spellCheck={false} autoComplete="off" className="num mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2 text-sm" />
-                <span className="mt-1 block font-normal text-muted">Copy it from your wallet app (&quot;Receive&quot;). Double-check the network matches.</span>
-              </label>
-              {invite.memo && (
-                <label className="block text-sm font-medium">
-                  Memo <span className="font-normal text-muted">(only if your wallet or exchange gave you one)</span>
-                  <input name="memo" autoComplete="off" className="num mt-1 block w-full rounded-xl border border-line bg-card px-3 py-2 text-sm" />
-                </label>
+              <JoinPayout tokens={invite.tokens.map((t) => ({ assetId: t.assetId, label: `${t.symbol} on ${chainName(t.chain)}` }))} memo={invite.memo} naira={invite.naira} />
+              {invite.naira && (
+                <p className="text-sm text-muted">
+                  {invite.naira.only ? `${invite.businessName} pays you in naira, to your bank account.` : "You can also be paid in naira, to your bank account."}
+                </p>
               )}
             </ActionForm>
           </section>

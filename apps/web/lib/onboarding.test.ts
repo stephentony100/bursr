@@ -94,6 +94,42 @@ describe("memos in the Sui edition (the vault, and 1Click from it, can't send on
     ).rejects.toThrow(/memo/);
   });
 
+  describe("naira to a bank on the join page (Sui edition, with a naira provider)", () => {
+    const suiRamp = () => ({ name: "practice" as const, chain: "sui" as const, quote: async () => ({}) as never, startOnRamp: async () => ({}) as never, startOffRamp: async () => ({}) as never, accountName: async () => "ADA OBI" });
+
+    it("is offered with the banks when their pay is in naira (and then only naira) or there is no regular pay; never for dollar pay", async () => {
+      await setupBusiness(t.db, owner, { name: "Stak", rules: suiRules() });
+      const free = await createInvite(t.db, owner, { name: "Ada", category: "staff", recurring: null });
+      const inNaira = await createInvite(t.db, owner, { name: "Bola", category: "staff", recurring: { amountUsd: "0", amountNgn: "8000000", every: "week" } });
+      const inDollars = await createInvite(t.db, owner, { name: "Chi", category: "staff", recurring: { amountUsd: "50000000", every: "week" } });
+      const a = (await publicInvite(t.db, free.token, new Date(), suiRamp))!;
+      expect(a.naira).toMatchObject({ only: false });
+      expect(a.naira!.banks.map((b) => b.code)).toContain("058");
+      expect(a.tokens.length).toBeGreaterThan(0);
+      const b = (await publicInvite(t.db, inNaira.token, new Date(), suiRamp))!;
+      expect(b).toMatchObject({ naira: { only: true }, tokens: [] });
+      expect((await publicInvite(t.db, inDollars.token, new Date(), suiRamp))!.naira).toBeNull();
+      // No naira provider for Sui here: not offered.
+      expect((await publicInvite(t.db, free.token, new Date(), () => null))!.naira).toBeNull();
+    });
+
+    it("takes their bank and account number, with the name the bank confirms; refuses a wallet when their pay is in naira", async () => {
+      await setupBusiness(t.db, owner, { name: "Stak", rules: suiRules() });
+      const inv = await createInvite(t.db, owner, { name: "Bola", category: "staff", recurring: { amountUsd: "0", amountNgn: "8000000", every: "week" } });
+      await expect(submitInvite(t.db, inv.token, { assetId: USDT_TRON.assetId, address: demoTronAddress("bola"), memo: "" }, new Date(), suiRamp)).rejects.toThrow(/Pick your bank/);
+      await expect(submitInvite(t.db, inv.token, { assetId: "ngn:bank", address: "", memo: "", bankCode: "058", accountNumber: "123" }, new Date(), suiRamp)).rejects.toThrow(/10 digits/);
+      await expect(submitInvite(t.db, inv.token, { assetId: "ngn:bank", address: "", memo: "", bankCode: "999", accountNumber: "0123456789" }, new Date(), suiRamp)).rejects.toThrow(/Pick your bank/);
+      await submitInvite(t.db, inv.token, { assetId: "ngn:bank", address: "", memo: "", bankCode: "058", accountNumber: "0123456789" }, new Date(), suiRamp);
+      const [sent] = await listInvites(t.db);
+      expect(sent.payout).toMatchObject({ token: { assetId: "ngn:bank" }, address: "058:0123456789", memo: "ADA OBI" });
+    });
+
+    it("pay set in naira is refused for an invite outside the Sui edition", async () => {
+      await setupBusiness(t.db, owner, { name: "Mama's Kitchen", rules: rules() });
+      await expect(createInvite(t.db, owner, { name: "Bola", category: "staff", recurring: { amountUsd: "0", amountNgn: "8000000", every: "week" } })).rejects.toThrow(/part of Bursr on Sui/);
+    });
+  });
+
   it("elsewhere the memo stays", async () => {
     await setupBusiness(t.db, owner, { name: "Mama's Kitchen", rules: rules() });
     const inv = await createInvite(t.db, owner, { name: "Ade", category: "staff", recurring: null });

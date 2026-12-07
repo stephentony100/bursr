@@ -9,6 +9,7 @@ import type { PayoutToken, Rules } from "@/lib/domain";
 import { suggestedDollars } from "@/lib/money";
 import { WEEKDAYS } from "@/lib/schedule";
 import { chainName } from "@/lib/chains";
+import { SUI_EDITION } from "@/lib/edition";
 import { signOut } from "./wallet";
 
 // The interactive parts of /welcome. Each form posts to a server action that
@@ -227,6 +228,13 @@ export function InviteForm() {
               <span className="pl-3 text-muted">$</span>
               <input name="payAmount" inputMode="decimal" className="num w-full bg-transparent px-2 py-2 outline-none" />
             </span>
+            {/* Sui edition: pay set in naira, for people paid in naira to their bank (they can then only choose a bank). */}
+            {SUI_EDITION && (
+              <span className="mt-1 flex items-center rounded-xl border border-line bg-card">
+                <span className="pl-3 text-muted">or ₦</span>
+                <input name="payAmountNgn" inputMode="decimal" aria-label="Pay each time in naira" className="num w-full bg-transparent px-2 py-2 outline-none" />
+              </span>
+            )}
           </label>
           <label className="block text-sm font-medium">
             Weekly payday
