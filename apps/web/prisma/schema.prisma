@@ -331,10 +331,12 @@ model RampOrder {
   /// The business this belongs to (lib/tenant.ts).
   businessId     String    @default("main")
   /// "on": naira → USDC into the vault. "off": USDC from the vault → naira to a bank.
+  /// "sui_off": the owner's cash-out from the Sui vault (lib/sui-cash-out.ts); the Stellar order code never takes it.
   kind           String
   /// "practice" (no real money) or "linq".
   provider       String
   /// quoted → awaiting_payment (on) / paying (off) → done, or failed / expired.
+  /// sui_off: quoted → approving → paying → done, or refunded (back on the vault) / failed / expired.
   status         String
   usdMicros      String
   ngnKobo        String
@@ -343,7 +345,7 @@ model RampOrder {
   bankName       String?
   accountNumber  String?
   accountName    String?
-  /// On-ramp: the transfer reference the owner must use.
+  /// On-ramp: the transfer reference the owner must use. sui_off: the approval holding it ("<correlation id>|<lapses at, ms>").
   reference      String?
   /// Off-ramp: the provider's one-time address the vault pays.
   depositAddress String?
@@ -361,7 +363,7 @@ model RampOrder {
   bursrFeeMicros String    @default("0")
   /// Bursr's one-time setup fee, if this order is the business's first (micro-dollars), on top of usdMicros.
   setupFeeMicros String    @default("0")
-  /// The Stellar transaction that moved the USDC.
+  /// The Stellar transaction that moved the USDC. sui_off: the Sui transaction's digest ("<digest>@<maxEpoch>" until confirmed).
   txHash         String?
   expiresAt      DateTime
   createdAt      DateTime  @default(now())

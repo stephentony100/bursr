@@ -1,4 +1,5 @@
 import { friendlyError } from "@/lib/errors";
+import type { SuiCashOutView } from "@/lib/sui-cash-out";
 import { SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
 import type { SuiOwnerKind, SuiOwnerResult } from "./wallet";
 
@@ -24,6 +25,7 @@ export const SUI_DONE: Record<SuiOwnerKind, string> = {
   pay_owner: "Paid from your Bursr wallet. It's on its way to them.",
   pay_naira_owner: "Paid from your Bursr wallet. The naira is on its way to their bank.",
   rate_update: "Done. The agent pays it at today's rate now.",
+  cash_out: "Sent from your Bursr wallet. The naira is on its way to your bank.",
 };
 
 export const SUI_WAITING = "We couldn't confirm it yet. We'll check again.";
@@ -46,6 +48,7 @@ export const SUI_APPROVE_TITLES: Record<SuiOwnerKind, string> = {
   pay_owner: "Pay it yourself",
   pay_naira_owner: "Pay it yourself, in naira",
   rate_update: "Pay it at today's rate",
+  cash_out: "Cash out to my bank",
 };
 
 /** How often, and for how long, an unconfirmed approval is checked again (Bursr remembers it for 10 minutes). */
@@ -83,5 +86,18 @@ export function suiSavedWords(e: unknown): { ok: boolean; message: string } | nu
     return { ok: true, message: "Saved and sent. We couldn't confirm it yet. Don't approve it again: refresh this page in a few minutes to see it." };
   }
   if (message === SUI_UNRECORDED) return { ok: true, message };
+  return null;
+}
+
+// --- a cash-out to the owner's bank, after the approval ----------------------------------
+
+/** What the owner reads about a Sui cash-out at each step (lib/sui-cash-out.ts states). */
+export function suiCashOutWords(o: SuiCashOutView): { tone: "ok" | "waiting" | "refuse"; text: string } | null {
+  const to = `your ${o.bankName ?? "bank"} account${o.accountName ? ` (${o.accountName})` : ""}`;
+  if (o.status === "paying") return { tone: "waiting", text: `Sent. ${o.ngn} is on its way to ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
+  if (o.status === "done") return { tone: "ok", text: `${o.ngn} reached ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
+  if (o.status === "refunded") return { tone: "refuse", text: `Your bank payout failed. The ${o.usd} is coming back to your Bursr wallet.` };
+  if (o.status === "failed") return { tone: "refuse", text: "This cash-out didn't go through. Any money the naira service sends back goes into your Bursr wallet." };
+  if (o.status === "expired") return { tone: "refuse", text: "This quote ran out of time, so nothing was sent. Start again for a fresh one." };
   return null;
 }

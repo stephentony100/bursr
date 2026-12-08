@@ -11,7 +11,8 @@ import { NAIRA_BANK } from "./naira-payee";
 import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { CASH_OUT_EXPIRED, settleSuiCashOuts } from "./sui-cash-out";
 import { ownerAlreadyPaidRef, settleOwnerPays } from "./sui-owner-pay";
 import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
 import { onboardingState } from "./onboarding";
@@ -1824,5 +1825,301 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     const built = decode(p);
     expect(built.calls.map((c) => c.fn)).toEqual(["owner_pay"]);
     expect(u64(built.pure(built.calls[0].args[3]))).toBe(31_250_000n);
+  });
+});
+
+// --- Cash out to the owner's bank (cash_out) -------------------------------------------------------
+
+describe("cash_out: the owner cashes out from the Sui wallet to their own bank, Bursr's fee in the same approval", () => {
+  const WED = new Date("2026-12-09T10:00:00Z");
+  const DEPOSIT = "0x" + "de".repeat(32);
+  const EARNINGS = "0x" + "ee".repeat(32);
+  type Asked = { orderId: string; ngnKobo: bigint; usdMicros: bigint; exactNgn?: boolean; refundAddress: string; chain?: string; bank: { bankCode: string; accountNumber: string; accountName: string } };
+  let asked: Asked[] = [];
+  let n = 0;
+  const accountName = vi.fn(async () => "ADA OBI");
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WED);
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    await t.db.rampOrder.deleteMany();
+    await withVault();
+    h.chain.balance = 100_000_000n;
+    asked = [];
+    n = 0;
+    accountName.mockClear();
+    // Linq, faked: exact naira costs $31.26 for ₦50,000; exact dollars pay ₦1,599.50 a dollar.
+    ramp.provider = {
+      name: "linq",
+      chain: "sui",
+      quote: async () => ({ ngnKobo: 160_000n, koboPerUsd: 160_000n, expiresAt: new Date(Date.now() + 9 * 60_000) }),
+      startOnRamp: vi.fn(),
+      accountName,
+      startOffRamp: async (p: Asked) => {
+        asked.push(p);
+        n++;
+        return p.exactNgn
+          ? { depositAddress: DEPOSIT, providerOrderId: `ord_${n}`, usdMicros: 31_260_000n, ngnKobo: p.ngnKobo, koboPerUsd: 159_950n }
+          : { depositAddress: DEPOSIT, providerOrderId: `ord_${n}`, usdMicros: p.usdMicros, ngnKobo: (p.usdMicros * 159_950n) / 1_000_000n, koboPerUsd: 159_950n };
+      },
+    };
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  const start = (amount: { ngnKobo: bigint } | { usdMicros: bigint } = { ngnKobo: 5_000_000n }) => startSuiNairaOut(t.db, owner, amount, "058", "0123456789");
+  const order = (id: string) => t.db.rampOrder.findUniqueOrThrow({ where: { id } });
+  const setupSetting = () => t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } });
+
+  it("start: the bank names the account, Linq makes an exact-naira order refunded to the vault, and Bursr's fee is shown first", async () => {
+    const view = await start();
+    expect(accountName).toHaveBeenCalledWith("058", "0123456789");
+    expect(asked).toEqual([
+      expect.objectContaining({ orderId: `ramp:${view.id}:058:0123456789:n5000000`, chain: "sui", exactNgn: true, ngnKobo: 5_000_000n, refundAddress: VAULT_ID, bank: expect.objectContaining({ accountName: "ADA OBI" }) }),
+    ]);
+    expect(await order(view.id)).toMatchObject({
+      kind: "sui_off",
+      provider: "linq",
+      status: "quoted",
+      depositAddress: normalizeSuiAddress(DEPOSIT),
+      providerOrderId: "ord_1",
+      usdMicros: "31260000",
+      ngnKobo: "5000000",
+      bursrFeeMicros: "150000",
+      setupFeeMicros: "500000",
+      deliverTo: VAULT_ID,
+      accountName: "ADA OBI",
+      bankName: "GTBank",
+      expiresAt: new Date(WED.getTime() + 9 * 60_000),
+    });
+    expect(view).toMatchObject({ ngn: "₦50,000", usd: "$31.26", bursrFee: "$0.15", setupFee: "$0.50", feeTotal: "$0.65", total: "$31.91", practice: false });
+    // Looking doesn't claim the setup fee: only the approval does.
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("start in dollars: exactly those dollars, in whole cents; anything else is refused before Linq is asked", async () => {
+    const view = await start({ usdMicros: 20_000_000n });
+    expect(asked).toEqual([expect.objectContaining({ orderId: `ramp:${view.id}:058:0123456789:u20000000`, exactNgn: false, usdMicros: 20_000_000n })]);
+    expect(view).toMatchObject({ usd: "$20.00", bursrFee: "$0.10" });
+    await expect(start({ usdMicros: 20_005_000n })).rejects.toThrow(/dollars and cents/);
+    await expect(start({ ngnKobo: 0n })).rejects.toThrow(/more than zero/);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("the wallet must cover the cash-out and Bursr's fee: before Linq is asked, and again on Linq's own amount", async () => {
+    h.chain.balance = 31_500_000n; // about $31.25 + $0.65 at today's rate: too little
+    await expect(start()).rejects.toThrow(/holds \$31\.50, less than this cash-out and Bursr's fee/);
+    expect(asked).toHaveLength(0);
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+    h.chain.balance = 31_255_000n; // the estimate fits, Linq's $31.26 doesn't
+    await expect(start()).rejects.toThrow(/less than this cash-out/);
+    expect(asked).toHaveLength(1);
+    expect((await t.db.rampOrder.findMany({ orderBy: { createdAt: "asc" } })).map((o) => o.status)).toEqual(["failed", "failed"]);
+  });
+
+  it("only the business's owner, only where there is a naira provider for Sui", async () => {
+    await expect(startSuiNairaOut(t.db, strangerSession, { ngnKobo: 5_000_000n }, "058", "0123456789")).rejects.toThrow();
+    const view = await start();
+    await expect(prepareSuiOwnerTx(t.db, strangerSession, "cash_out", { orderId: view.id })).rejects.toThrow();
+    expect(await order(view.id)).toMatchObject({ status: "quoted" });
+    ramp.provider = { ...(ramp.provider as object), chain: "stellar" };
+    await expect(start()).rejects.toThrow(/isn't available here yet/);
+    ramp.provider = null;
+    await expect(start()).rejects.toThrow(/isn't available here yet/);
+    expect(accountName).toHaveBeenCalledTimes(1);
+  });
+
+  it("one approval: owner_pay of Linq's amount to its address, and of Bursr's fee to its fee address; amounts from Bursr's record only", async () => {
+    const view = await start();
+    // Anything the browser sends besides the order is ignored.
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id, amount: 1n, itemId: "x" });
+    expect(p.summary).toBe(
+      "Cash out ₦50,000 to your GTBank account (ADA OBI, 0123456789). $31.91 leaves your Bursr wallet, including Bursr's fee of $0.65 (with the one-time $0.50 setup). Bursr pays the network fee.",
+    );
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["owner_pay", "owner_pay"]);
+    const [, key, to, amount] = calls[0].args;
+    expect(vecU8(pure(key))).toEqual(suiPaymentKey(`ramp:${view.id}`));
+    expect(addr(pure(to))).toBe(normalizeSuiAddress(DEPOSIT));
+    expect(u64(pure(amount))).toBe(31_260_000n);
+    const [, feeKey, feeTo, fee] = calls[1].args;
+    expect(vecU8(pure(feeKey))).toEqual(suiPaymentKey(`ramp-fee:${view.id}`));
+    expect(addr(pure(feeTo))).toBe(EARNINGS);
+    expect(u64(pure(fee))).toBe(650_000n);
+    // Held by this approval, with the setup fee.
+    expect(await order(view.id)).toMatchObject({ status: "approving", reference: expect.stringMatching(new RegExp(`^${p.correlationId}\\|`)) });
+    expect((await setupSetting())?.value).toBe(`ramp:${view.id}`);
+    // The card never outlives the order: 4 minutes here.
+    expect(new Date(p.expiresAt).getTime()).toBe(WED.getTime() + 4 * 60_000);
+
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "done" });
+    expect(await order(view.id)).toMatchObject({ status: "paying", txHash: digestOf(p), reference: null });
+    const audits = await t.db.auditEvent.findMany({ where: { kind: "owner_cash_out" } });
+    expect(audits.map((x) => x.message)).toEqual(["You cashed out ₦50,000 ($31.26) to your GTBank account (ADA OBI), with Bursr's fee of $0.65."]);
+  });
+
+  it("with no earnings address set, only the cash-out, and the summary says no fee is taken", async () => {
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+    const view = await start();
+    expect(view).toMatchObject({ bursrFee: null, setupFee: null, feeTotal: null, total: "$31.26" });
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    expect(decode(p).calls.map((c) => c.fn)).toEqual(["owner_pay"]);
+    expect(p.summary).toBe("Cash out ₦50,000 to your GTBank account (ADA OBI, 0123456789). $31.26 leaves your Bursr wallet. No Bursr fee on this one. Bursr pays the network fee.");
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("the address taken away after the quote: no fee is charged, and the order says so", async () => {
+    const view = await start();
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    expect(decode(p).calls).toHaveLength(1);
+    expect(await order(view.id)).toMatchObject({ bursrFeeMicros: "0", setupFeeMicros: "0" });
+  });
+
+  it("an old order is refused: at prepare with under a minute left, and again right before sending", async () => {
+    const a = await start();
+    vi.setSystemTime(new Date(WED.getTime() + 8 * 60_000 + 1));
+    await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: a.id })).rejects.toThrow(CASH_OUT_EXPIRED);
+    expect(await order(a.id)).toMatchObject({ status: "expired" });
+
+    vi.setSystemTime(WED);
+    const b = await start();
+    vi.setSystemTime(new Date(WED.getTime() + 6 * 60_000));
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: b.id });
+    // The card ends when the order can no longer be sent to: 9 minutes after it was asked for.
+    expect(new Date(p.expiresAt).getTime()).toBe(WED.getTime() + 9 * 60_000);
+    vi.setSystemTime(new Date(WED.getTime() + 9 * 60_000));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(CASH_OUT_EXPIRED);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await order(b.id)).toMatchObject({ status: "expired", txHash: null });
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("a replay is guarded: the same approval is never sent twice, and a sent cash-out can't be approved again", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    // A second approval while the first holds it is refused.
+    await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).rejects.toThrow(/already waiting for your approval/);
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    const signature = await sign(p);
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature })).rejects.toThrow(/ran out of time/);
+    await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).rejects.toThrow(/already on its way/);
+    expect(h.executeSigned).toHaveBeenCalledTimes(1);
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_cash_out" } })).toBe(1);
+  });
+
+  it("an unknown outcome stays paying with its digest (checking); the check records it once", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "unknown" });
+    expect(await order(view.id)).toMatchObject({ status: "paying", txHash: `${digestOf(p)}@11` });
+    await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).rejects.toThrow(/already on its way/);
+    // The page's own check finds it went through; asking again (the card's check) changes nothing more.
+    await settleSuiCashOuts(t.db, { status: async () => ({ state: "done" }) });
+    expect(await order(view.id)).toMatchObject({ status: "paying", txHash: digestOf(p) });
+    h.checkOutcome.mockResolvedValueOnce(done(digestOf(p)));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "done" });
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_cash_out" } })).toBe(1);
+  });
+
+  it("a sent approval the network says never ran goes back to the owner, with nothing taken", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    await settleSuiCashOuts(t.db, { status: async () => ({ state: "failed", neverHappened: true }) });
+    expect(await order(view.id)).toMatchObject({ status: "quoted", txHash: null });
+    expect(await setupSetting()).toBeNull();
+    expect(await t.db.auditEvent.count({ where: { kind: "owner_cash_out_failed" } })).toBe(1);
+  });
+
+  it("refused when sent: nothing taken, back to the owner while its order has time; a used key means it was sent", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    h.executeSigned.mockRejectedValueOnce(new SuiVaultRefusal(9, "vault", true, digestOf(p), "Not enough money in your Bursr wallet."));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/Not enough money/);
+    expect(await order(view.id)).toMatchObject({ status: "quoted", txHash: null });
+    expect(await setupSetting()).toBeNull();
+
+    const again = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    h.executeSigned.mockRejectedValueOnce(new SuiVaultRefusal(5, "vault", false, digestOf(again), "Already paid."));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: again.correlationId, signature: await sign(again) })).toMatchObject({ state: "done" });
+    expect(await order(view.id)).toMatchObject({ status: "paying", txHash: "already-paid" });
+  });
+
+  it("cancelled: back to quoted, the setup fee free again, and a new approval can be made", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    await cancelSuiOwnerTx(t.db, owner, p.correlationId);
+    expect(await order(view.id)).toMatchObject({ status: "quoted", reference: null });
+    expect(await setupSetting()).toBeNull();
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/ran out of time/);
+    expect((await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).summary).toMatch(/one-time \$0\.50 setup/);
+  });
+
+  it("an approval that lapsed unsent is given back by the next check", async () => {
+    const view = await start();
+    await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    await settleSuiCashOuts(t.db, { now: new Date(WED.getTime() + 5 * 60_000 + 1) });
+    expect(await order(view.id)).toMatchObject({ status: "quoted", reference: null });
+    expect(await setupSetting()).toBeNull();
+  });
+
+  describe("Bursr's one-time setup fee is charged once, across cash-outs and naira payouts", () => {
+    const chiPayout = JSON.stringify({ token: NAIRA_BANK, address: "058:0123456789", memo: "CHI OKAFOR" });
+    async function nairaOneOff() {
+      const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "approved" } });
+      return t.db.planItem.create({
+        data: {
+          planId: plan.id,
+          kind: "one_off",
+          payeeId: ids.chi,
+          payeeName: "Chi",
+          forWhat: "Repairs",
+          amountUsd: "31250000",
+          payout: chiPayout,
+          placement: "in",
+          dueKey: `oneoff:${Math.random()}`,
+          payStatus: "waiting",
+          payCode: "owner:naira",
+          quote: JSON.stringify({ rate: "160000", ngnKobo: "5000000" }),
+        },
+      });
+    }
+
+    it("a cash-out took it: a naira payout after carries none", async () => {
+      const view = await start();
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+      await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+      const item = await nairaOneOff();
+      const pay = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+      expect(pay.summary).not.toMatch(/setup/);
+      expect((await setupSetting())?.value).toBe(`ramp:${view.id}`);
+    });
+
+    it("a naira payout holds it: a cash-out shows none, and its approval charges none", async () => {
+      const item = await nairaOneOff();
+      await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+      expect((await setupSetting())?.value).toBe(item.id);
+      const view = await start();
+      expect(view).toMatchObject({ setupFee: null, bursrFee: "$0.15" });
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      expect(p.summary).not.toMatch(/setup/);
+      expect(u64(decode(p).pure(decode(p).calls[1].args[3]))).toBe(150_000n);
+    });
+
+    it("quoted with the setup fee, then a payout took it before the approval: this cash-out charges none (only ever less than shown)", async () => {
+      const view = await start();
+      expect(view.setupFee).toBe("$0.50");
+      const item = await nairaOneOff();
+      await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      expect(p.summary).toMatch(/Bursr's fee of \$0\.15\./);
+      expect(await order(view.id)).toMatchObject({ setupFeeMicros: "0" });
+    });
   });
 });

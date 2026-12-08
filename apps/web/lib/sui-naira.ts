@@ -6,6 +6,7 @@ import { feeTerms, rampFees, type RampFees } from "./bursr-fees";
 import type { Payout } from "./domain";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
+import { formatUsd } from "./money";
 import { formatNaira } from "./naira-pay";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import type { BankAccount, RampProvider } from "./ramp";
@@ -224,19 +225,55 @@ export function keptNairaQuote(quoteJson: string | null | undefined, { keepOrder
 
 // --- Linq's webhook, for the Sui edition ------------------------------------------------
 
-/** True when a sent naira payout of the Sui edition carries this Linq order (found across all businesses: `db` unscoped). */
+/**
+ * RampOrder.kind of the owner's cash-out from the Sui wallet (lib/sui-cash-out.ts). The Stellar edition's order code
+ * (lib/ramp-orders.ts) only ever takes kind "on" or "off", so it never touches one of these, nor returns its refund.
+ */
+export const SUI_CASH_OUT = "sui_off";
+
+/** True when a Sui cash-out, or a sent naira payout of the Sui edition, carries this Linq order (found across all businesses: `db` unscoped). */
 export async function isSuiLinqOrder(db: PrismaClient, linqOrderId: string): Promise<boolean> {
+  if ((await db.rampOrder.count({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } })) > 0) return true;
   return (await db.planItem.count({ where: { references: { contains: JSON.stringify(`${LINQ_REF}${linqOrderId}`) } } })) > 0;
 }
 
 /**
- * Applies a Linq webhook to the Sui edition's naira payouts carrying that order (unscoped `db`), with the same
- * mapping as the status check (linqOutcome). Only a payment still "sent" moves, so it is idempotent. Never touches
- * the Stellar edition's orders or refunds: on Sui a refund lands on the vault itself.
+ * Linq's word on the owner's cash-out from the Sui wallet (`db` unscoped, or one business's), mapped like a payout
+ * (linqOutcome): the naira reached their bank (done); the bank payout failed and Linq sends the USDC back to the vault,
+ * where the agent's sweep pulls it into the balance (refunded); or Linq never saw the money in time (failed). Only an
+ * order still "paying" moves, once. Bursr's fee on it stays paid (as on a naira payout).
+ */
+export async function applySuiCashOutUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string): Promise<void> {
+  const o = linqOutcome(status, event);
+  if (o.state === "pending") return;
+  const order = await db.rampOrder.findFirst({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } });
+  if (!order || order.status !== "paying") return;
+  const next = o.state === "done" ? "done" : o.state === "refunded" ? "refunded" : "failed";
+  const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" }, data: { status: next } });
+  if (count === 0) return;
+  const ngn = formatNaira(BigInt(order.ngnKobo));
+  const usd = formatUsd(BigInt(order.usdMicros));
+  const message =
+    next === "done"
+      ? `${ngn} reached your ${order.bankName ? `${order.bankName} account` : "bank"}${order.accountName ? ` (${order.accountName})` : ""}.`
+      : next === "refunded"
+        ? `Cashing out ${ngn} didn't reach your bank: the bank payout failed. The ${usd} is coming back to your Bursr wallet.`
+        : `Cashing out ${ngn} didn't go through: the naira service didn't see the money in time. Any money it sends back goes into your Bursr wallet.`;
+  await db.auditEvent.create({
+    data: { businessId: order.businessId, kind: "sui_cash_out_update", actor: "linq", message, data: JSON.stringify({ orderId: order.id, linqOrderId, status }) },
+  });
+}
+
+/**
+ * Applies a Linq webhook to the Sui edition (unscoped `db`): the owner's cash-out carrying that order, and the naira
+ * payouts carrying it, with the same mapping as the status check (linqOutcome). Only a cash-out still "paying" and a
+ * payment still "sent" move, so it is idempotent. Never touches the Stellar edition's orders or refunds: on Sui a
+ * refund lands on the vault itself.
  */
 export async function applySuiLinqUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string): Promise<void> {
   const o = linqOutcome(status, event);
   if (o.state === "pending") return;
+  await applySuiCashOutUpdate(db, linqOrderId, status, event);
   const items = await db.planItem.findMany({ where: { payStatus: "sent", references: { contains: JSON.stringify(`${LINQ_REF}${linqOrderId}`) } } });
   for (const i of items) {
     const next = o.state === "done" ? "delivered" : o.state;

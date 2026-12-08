@@ -11,6 +11,7 @@ import { isSuiEdition, suiNetwork, suiUsdcToken } from "@/lib/sui-network";
 import { suiPanelState } from "@/lib/sui-screens";
 import { ownerAddress } from "@/lib/owner-id";
 import { rampPerson, rampProvider, refreshLinqOrders } from "@/lib/ramp-orders";
+import { refreshSuiCashOuts } from "@/lib/sui-cash-out";
 import { stellarConfig } from "@/lib/stellar";
 import { VAULT_MAX_BALANCE } from "@/lib/stellar-vault";
 import QRCode from "qrcode";
@@ -150,20 +151,35 @@ async function suiMoney(short: bigint) {
   const address = owner?.accountId.startsWith("sui:") ? ownerAddress(owner.accountId) : null;
   const passkey = address ? await db.suiPasskey.findUnique({ where: { address }, select: { address: true } }) : null;
   const qrSvg = panel.vaultId ? await QRCode.toString(panel.vaultId, { type: "svg", margin: 1, width: 192 }) : null;
+  // Cash out to the owner's bank (lib/sui-cash-out.ts): where there's a naira provider for Sui, a wallet, and the passkey to approve it.
+  const ramp = rampProvider();
+  const cashOut = ramp?.chain === "sui" && panel.vaultId && passkey ? ramp : null;
+  // Linq tries each webhook once: check cash-outs still on their way.
+  if (cashOut?.name === "linq") await refreshSuiCashOuts(db).catch((e) => console.error("[bursar] Linq cash-out refresh", e));
   return (
-    <SuiAddMoney
-      view={panel.view}
-      note={panel.note}
-      vaultId={panel.vaultId}
-      packageId={net.packageId}
-      usdcType={usdc.assetId}
-      decimals={usdc.decimals}
-      network={net.network}
-      vaultBalance={vault ? vault.balance.toString() : null}
-      maxBalance={vault ? vault.maxBalance.toString() : null}
-      passkeyAddress={passkey?.address ?? null}
-      suggestedUsd={short > 0n ? formatUnits(rescale(short, USD_DECIMALS, usdc.decimals), usdc.decimals) : null}
-      addressCard={panel.vaultId && qrSvg ? <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={net.network === "testnet"} /> : null}
-    />
+    <>
+      <SuiAddMoney
+        view={panel.view}
+        note={panel.note}
+        vaultId={panel.vaultId}
+        packageId={net.packageId}
+        usdcType={usdc.assetId}
+        decimals={usdc.decimals}
+        network={net.network}
+        vaultBalance={vault ? vault.balance.toString() : null}
+        maxBalance={vault ? vault.maxBalance.toString() : null}
+        passkeyAddress={passkey?.address ?? null}
+        suggestedUsd={short > 0n ? formatUnits(rescale(short, USD_DECIMALS, usdc.decimals), usdc.decimals) : null}
+        addressCard={panel.vaultId && qrSvg ? <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={net.network === "testnet"} /> : null}
+      />
+      {cashOut && (
+        <NairaOut
+          chain="sui"
+          balance={vault ? formatUsd(rescale(vault.balance, usdc.decimals, USD_DECIMALS)) : "…"}
+          practice={cashOut.name === "practice"}
+          withPasskey
+        />
+      )}
+    </>
   );
 }

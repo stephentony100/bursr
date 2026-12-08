@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { suiApprovalLock } from "./sui-approval-lock";
 import { SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_STILL_WAITING, suiErrorView, suiOutcome } from "./sui-outcome";
-import { approveSui, cancelSui, isSuiPayKind, prepareSui, type PreparedSui, type SuiOwnerKind, type SuiOwnerResult } from "./wallet";
+import { approveSui, cancelSui, prepareSui, suiApprovalHolds, type PreparedSui, type SuiOwnerKind, type SuiOwnerResult } from "./wallet";
 
 // Sui edition: one owner approval on screen, in two taps (browsers only open
 // a passkey prompt from a tap). The first prepares it and shows its plain
@@ -103,16 +103,16 @@ export function useSuiApproval({ afterSetup }: { /** Called when a setup was sen
     }
   }
 
-  /** `amount`: a withdraw's USDC in smallest units (6 decimals). `itemId`: the payment "Pay it yourself" pays. */
-  const prepare = (kind: SuiOwnerKind, amount?: bigint, itemId?: string) =>
+  /** `amount`: a withdraw's USDC in smallest units (6 decimals). `itemId`: the payment "Pay it yourself" pays. `orderId`: the cash-out. */
+  const prepare = (kind: SuiOwnerKind, amount?: bigint, itemId?: string, orderId?: string) =>
     run(async () => {
       setNotice(null);
-      setPrepared(await prepareSui(kind, amount, itemId));
+      setPrepared(await prepareSui(kind, amount, itemId, orderId));
     });
 
-  /** Closes the card. A payment it held goes back to the owner on the server at once (otherwise when it lapses). */
+  /** Closes the card. A payment or cash-out it held goes back to the owner on the server at once (otherwise when it lapses). */
   function cancel() {
-    if (prepared && isSuiPayKind(prepared.kind)) void cancelSui(prepared.correlationId).catch(() => undefined);
+    if (prepared && suiApprovalHolds(prepared.kind)) void cancelSui(prepared.correlationId).catch(() => undefined);
     setPrepared(null);
   }
 

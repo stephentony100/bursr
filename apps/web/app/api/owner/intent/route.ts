@@ -49,11 +49,13 @@ const SuiBody = z.discriminatedUnion("step", [
   z.object({
     chain: z.literal("sui"),
     step: z.literal("prepare"),
-    kind: z.enum(["vault_create", "rules_update", "agent_freeze", "agent_unfreeze", "withdraw", "pay_order_owner", "pay_owner", "pay_naira_owner", "rate_update"]),
+    kind: z.enum(["vault_create", "rules_update", "agent_freeze", "agent_unfreeze", "withdraw", "pay_order_owner", "pay_owner", "pay_naira_owner", "rate_update", "cash_out"]),
     /** withdraw: USDC in its smallest units (6 decimals), as a string. */
     amount: z.string().regex(/^\d{1,20}$/).optional(),
     /** pay_order_owner / pay_owner / pay_naira_owner / rate_update: the plan item only. What is paid, to whom and for which week is Bursr's record. */
     itemId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    /** cash_out: the cash-out order only (lib/sui-cash-out.ts). Where it goes, how much and Bursr's fee are Bursr's record. */
+    orderId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
   }),
   z.object({
     chain: z.literal("sui"),
@@ -78,9 +80,10 @@ export async function POST(req: Request) {
       const body = SuiBody.safeParse(raw);
       if (!body.success) return NextResponse.json({ error: "Bad request." }, { status: 400 });
       if (body.data.step === "prepare") {
-        const { kind, amount, itemId } = body.data;
+        const { kind, amount, itemId, orderId } = body.data;
         const pay = kind === "pay_order_owner" || kind === "pay_owner" || kind === "pay_naira_owner" || kind === "rate_update";
-        return NextResponse.json(await prepareSuiOwnerTx(await appDb(), owner, kind, pay ? { itemId } : { amount: amount ? BigInt(amount) : undefined }));
+        const opts = kind === "cash_out" ? { orderId } : pay ? { itemId } : { amount: amount ? BigInt(amount) : undefined };
+        return NextResponse.json(await prepareSuiOwnerTx(await appDb(), owner, kind, opts));
       }
       if (body.data.step === "cancel") {
         await cancelSuiOwnerTx(await appDb(), owner, body.data.correlationId);

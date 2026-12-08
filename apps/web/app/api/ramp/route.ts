@@ -5,9 +5,14 @@ import { LinqError } from "@/lib/linq";
 import { finishPracticeNairaIn, rampOrderView, startNairaIn, startNairaOut, startNairaPayouts, verifyForNaira } from "@/lib/ramp-orders";
 import { isStellarEdition } from "@/lib/stellar-owner";
 import { appDb, getOwner } from "@/lib/session";
+import { suiCashOutStatus } from "@/lib/sui-cash-out";
+import { isSuiEdition } from "@/lib/sui-network";
+import { startSuiNairaOut } from "@/lib/sui-owner";
 
 // Naira in and out (lib/ramp-orders.ts). Cash-out is confirmed through
 // /api/owner/intent (kind "cash_out"), where the owner's passkey signs.
+// Sui edition: only the owner's cash-out to their bank (lib/sui-cash-out.ts),
+// in naira or dollars; its own steps, below. The Stellar steps are unchanged.
 
 const Usd = z.string().regex(/^\d{1,9}$/); // micro-dollars
 const Body = z.discriminatedUnion("step", [
@@ -21,7 +26,41 @@ const Body = z.discriminatedUnion("step", [
   z.object({ step: z.literal("out_start"), usd: Usd, bankCode: z.string().regex(/^\d{3,6}$/), accountNumber: z.string().max(20) }),
 ]);
 
+const SuiBody = z.discriminatedUnion("step", [
+  // Exactly one amount: the naira to land in the bank (kobo), or the dollars to send (micro-dollars).
+  z.object({ step: z.literal("out_start"), usd: Usd.optional(), ngn: z.string().regex(/^\d{1,13}$/).optional(), bankCode: z.string().regex(/^\d{3,6}$/), accountNumber: z.string().max(20) }),
+  z.object({ step: z.literal("out_status"), orderId: z.string().min(1).max(64) }),
+]);
+
+/** The Sui edition (refused, like the rest of it, where it isn't set up). */
+function suiEdition(): boolean {
+  try {
+    return isSuiEdition();
+  } catch {
+    return false;
+  }
+}
+
+async function suiRamp(req: Request) {
+  const owner = await getOwner();
+  if (!owner || owner.demo) return NextResponse.json({ error: "Sign in first." }, { status: 401 });
+  const body = SuiBody.safeParse(await req.json());
+  if (!body.success) return NextResponse.json({ error: "Bad request." }, { status: 400 });
+  const db = await appDb();
+  try {
+    const b = body.data;
+    if (b.step === "out_status") return NextResponse.json(await suiCashOutStatus(db, b.orderId));
+    if (!b.ngn === !b.usd) return NextResponse.json({ error: "Enter an amount, in naira or in dollars." }, { status: 400 });
+    return NextResponse.json(await startSuiNairaOut(db, owner, b.ngn ? { ngnKobo: BigInt(b.ngn) } : { usdMicros: BigInt(b.usd!) }, b.bankCode, b.accountNumber.trim()));
+  } catch (e) {
+    console.error(`[bursar] /api/ramp (Sui) ${body.data.step}`, e);
+    if (e instanceof LinqError && e.status === 429) return NextResponse.json({ error: "We couldn't start this just now. Nothing was charged. Please try again in a little while." }, { status: 429 });
+    return NextResponse.json({ error: friendlyError(e, "That didn't go through, so nothing changed. Please try again.") }, { status: 400 });
+  }
+}
+
 export async function POST(req: Request) {
+  if (suiEdition()) return suiRamp(req);
   if (!isStellarEdition()) return NextResponse.json({ error: "Naira in and out is part of Bursr on Stellar." }, { status: 404 });
   const owner = await getOwner();
   if (!owner || owner.demo) return NextResponse.json({ error: "Sign in first." }, { status: 401 });

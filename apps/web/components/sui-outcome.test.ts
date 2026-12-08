@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
-import { SUI_APPROVE_TITLES, SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_DONE, SUI_WAITING, suiErrorView, suiOutcome, suiSavedWords } from "./sui-outcome";
+import { SUI_APPROVE_TITLES, SUI_CHECK_EVERY_MS, SUI_CHECK_TRIES, SUI_DONE, SUI_WAITING, suiCashOutWords, suiErrorView, suiOutcome, suiSavedWords } from "./sui-outcome";
+import type { SuiCashOutView } from "@/lib/sui-cash-out";
 
 // Sui edition: what the owner sees after approving with their passkey.
 
@@ -111,5 +112,44 @@ describe("a saved change whose passkey confirmation didn't finish (Sui)", () => 
 
   it("anything else: the usual 'saved, but not confirmed yet'", () => {
     expect(suiSavedWords(new Error("You closed the passkey prompt before confirming, so nothing changed."))).toBeNull();
+  });
+});
+
+describe("a cash-out to the owner's bank (Sui)", () => {
+  const view = (status: string, practice = false): SuiCashOutView => ({
+    id: "o1",
+    kind: "off",
+    status,
+    practice,
+    usd: "$31.26",
+    ngn: "₦50,000",
+    rate: "₦1,599.50 per $1",
+    bankName: "GTBank",
+    accountNumber: "0123456789",
+    accountName: "ADA OBI",
+    reference: null,
+    fee: null,
+    bursrFee: "$0.15",
+    setupFee: "$0.50",
+    total: "$31.91",
+    feeTotal: "$0.65",
+    expiresAt: "2026-12-09T10:09:00.000Z",
+    txHash: null,
+  });
+
+  it("the approval card and its result say what it is", () => {
+    expect(SUI_APPROVE_TITLES.cash_out).toBe("Cash out to my bank");
+    expect(suiOutcome("cash_out", { state: "done", digest: "D" }).message).toBe("Sent from your Bursr wallet. The naira is on its way to your bank.");
+    expect(suiOutcome("cash_out", { state: "unknown", digest: "D" })).toMatchObject({ tone: "waiting", checkAgain: true });
+  });
+
+  it("each step after the approval in plain words; before it, the confirm screen (null)", () => {
+    expect(suiCashOutWords(view("quoted"))).toBeNull();
+    expect(suiCashOutWords(view("approving"))).toBeNull();
+    expect(suiCashOutWords(view("paying"))).toEqual({ tone: "waiting", text: "Sent. ₦50,000 is on its way to your GTBank account (ADA OBI)." });
+    expect(suiCashOutWords(view("done", true))).toEqual({ tone: "ok", text: "₦50,000 reached your GTBank account (ADA OBI). (Practice: no naira moves.)" });
+    expect(suiCashOutWords(view("refunded"))?.text).toBe("Your bank payout failed. The $31.26 is coming back to your Bursr wallet.");
+    expect(suiCashOutWords(view("failed"))?.tone).toBe("refuse");
+    expect(suiCashOutWords(view("expired"))?.text).toMatch(/ran out of time, so nothing was sent/);
   });
 });

@@ -6,12 +6,19 @@ import { NIGERIAN_BANKS, PRACTICE_BANK } from "@/lib/banks";
 import { friendlyError } from "@/lib/errors";
 import { parseUnits, USD_DECIMALS } from "@/lib/money";
 import type { RampOrderView } from "@/lib/ramp-orders";
+import type { SuiCashOutView } from "@/lib/sui-cash-out";
 import { stellarNetwork } from "@/lib/stellar-network";
+import { SuiApprovalCard } from "./sui-approval-card";
+import { suiCashOutWords } from "./sui-outcome";
+import { useSuiApproval } from "./use-sui-approval";
 import { confirmCashOut, post } from "./wallet";
 
 // Naira in and out on the Wallet page (lib/ramp-orders.ts). Add money: an
 // amount → where to send the naira → it lands in the Bursr wallet. Cash out:
 // an amount and a bank account → who it goes to → one passkey tap → paid.
+// Sui edition (lib/sui-cash-out.ts): cash out only, in naira or dollars; the
+// approval card shows what leaves the wallet (Bursr's fee included) before the
+// passkey, and the page follows the cash-out until the naira lands.
 
 const button = "rounded-xl bg-ledger px-4 py-2 text-sm font-semibold text-white hover:bg-indigo disabled:opacity-60";
 const quiet = "rounded-xl border border-line bg-card px-4 py-2 text-sm font-semibold hover:border-ink/40 disabled:opacity-60";
@@ -233,7 +240,11 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
   );
 }
 
-export function NairaOut({ balance, practice, withPasskey }: { balance: string; practice: boolean; withPasskey: boolean }) {
+export function NairaOut({ chain = "stellar", ...p }: { balance: string; practice: boolean; withPasskey: boolean; chain?: "stellar" | "sui" }) {
+  return chain === "sui" ? <SuiNairaOut balance={p.balance} practice={p.practice} /> : <StellarNairaOut {...p} />;
+}
+
+function StellarNairaOut({ balance, practice, withPasskey }: { balance: string; practice: boolean; withPasskey: boolean }) {
   const router = useRouter();
   const [amount, setAmount] = useState("");
   const [bank, setBank] = useState(practice ? PRACTICE_BANK.code : "");
@@ -324,6 +335,152 @@ export function NairaOut({ balance, practice, withPasskey }: { balance: string; 
       {msg && (
         <p role={msg.ok ? "status" : "alert"} className={`mt-3 text-sm ${msg.ok ? "text-ok" : "text-refuse"}`}>
           {msg.text} {msg.tx && <TxLink hash={msg.tx} />}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** The Sui edition's cash-out: naira (exact) or dollars, the owner's own bank, one approval with the passkey. */
+function SuiNairaOut({ balance, practice }: { balance: string; practice: boolean }) {
+  const a = useSuiApproval();
+  const [currency, setCurrency] = useState<"ngn" | "usd">("ngn");
+  const [amount, setAmount] = useState("");
+  const [bank, setBank] = useState(practice ? PRACTICE_BANK.code : "");
+  const [account, setAccount] = useState("");
+  const [order, setOrder] = useState<SuiCashOutView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const orderId = order?.id ?? null;
+  const following = order !== null && (order.status === "approving" || order.status === "paying");
+
+  // After an approval (sent, not confirmed yet, or refused): ask Bursr how the cash-out stands, then every 15 seconds while it's on its way.
+  useEffect(() => {
+    if (!orderId || (!a.notice && !a.error)) return;
+    let stop = false;
+    void post<SuiCashOutView | null>("/api/ramp", { step: "out_status", orderId })
+      .then((now) => !stop && now && setOrder(now))
+      .catch(() => undefined);
+    return () => {
+      stop = true;
+    };
+  }, [a.notice, a.error, orderId]);
+  useEffect(() => {
+    if (!following || !orderId) return;
+    const t = setInterval(async () => {
+      try {
+        const now = await post<SuiCashOutView | null>("/api/ramp", { step: "out_status", orderId });
+        if (now) setOrder(now);
+      } catch {
+        /* keep checking */
+      }
+    }, 15_000);
+    return () => clearInterval(t);
+  }, [following, orderId]);
+
+  async function check() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const value = currency === "ngn" ? { ngn: ngnKobo(amount) } : { usd: usdMicros(amount) };
+      setOrder(await post<SuiCashOutView>("/api/ramp", { step: "out_start", ...value, bankCode: bank, accountNumber: account }));
+    } catch (e) {
+      setMsg(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function startAgain() {
+    setOrder(null);
+    setMsg(null);
+  }
+
+  const words = order ? suiCashOutWords(order) : null;
+  return (
+    <section className="rounded-2xl border border-line bg-card p-5">
+      <h2 className="text-base font-bold">
+        Cash out to my bank
+        <Practice on={practice} />
+      </h2>
+      <p className="mt-1 text-sm text-muted">Only you can do this, even while payments are paused. In your Bursr wallet: {balance}.</p>
+      {!order ? (
+        <div className="mt-3 grid gap-2 sm:grid-cols-[auto_1fr_1fr_auto] sm:items-center">
+          <div className="flex items-center gap-2">
+            <select className={input} value={currency} onChange={(e) => setCurrency(e.target.value as "ngn" | "usd")} aria-label="Amount in">
+              <option value="ngn">₦</option>
+              <option value="usd">$</option>
+            </select>
+            <input
+              className={`${input} w-28`}
+              inputMode="decimal"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder={currency === "ngn" ? "50,000" : "20"}
+              aria-label={currency === "ngn" ? "Amount in naira" : "Amount in dollars"}
+            />
+          </div>
+          <select className={input} value={bank} onChange={(e) => setBank(e.target.value)} aria-label="Your bank">
+            <option value="">Your bank</option>
+            {practice && <option value={PRACTICE_BANK.code}>{PRACTICE_BANK.name}</option>}
+            {NIGERIAN_BANKS.map((b) => (
+              <option key={b.code} value={b.code}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+          <input className={input} inputMode="numeric" maxLength={10} value={account} onChange={(e) => setAccount(e.target.value.replace(/\D/g, ""))} placeholder="Account number" aria-label="Account number" />
+          <button className={button} disabled={busy} onClick={check}>
+            {busy ? "Checking…" : "Continue"}
+          </button>
+        </div>
+      ) : words ? (
+        <div className="mt-3 rounded-xl bg-paper p-4 text-sm">
+          <p role={words.tone === "refuse" ? "alert" : "status"} className={words.tone === "ok" ? "text-ok" : words.tone === "refuse" ? "text-refuse" : ""}>
+            {words.text}
+          </p>
+          {order.status !== "paying" && (
+            <button className={`${quiet} mt-3`} onClick={startAgain}>
+              {order.status === "done" ? "Cash out again" : "Start again"}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="mt-3 rounded-xl bg-paper p-4 text-sm">
+          <p>
+            Cash out <strong className="num">{order.ngn}</strong> to your {order.bankName} account (<strong>{order.accountName}</strong>, <span className="num">{order.accountNumber}</span>).
+          </p>
+          <p className="mt-1">
+            <strong className="num">{order.total}</strong> leaves your Bursr wallet{order.feeTotal ? <>, including Bursr&apos;s fee of <span className="num">{order.feeTotal}</span></> : null}. Bursr pays the network fee.
+          </p>
+          <FeeLines order={order} />
+          <p className="mt-1 text-muted">
+            {order.usd} at {order.rate}. Confirm before {until(order.expiresAt)}.
+          </p>
+          <div className="mt-3">
+            {a.prepared ? (
+              <SuiApprovalCard prepared={a.prepared} busy={a.busy} onApprove={a.approve} onCancel={a.cancel} />
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <button className={button} disabled={a.locked} onClick={() => a.prepare("cash_out", undefined, undefined, order.id)}>
+                  {a.busy ? "Preparing…" : a.checking ? "Checking…" : "Continue"}
+                </button>
+                <button className={quiet} disabled={a.locked} onClick={startAgain}>
+                  Change
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {a.notice && (
+        <p role="status" className={`mt-3 text-sm ${a.notice.tone === "done" ? "text-ok" : a.notice.tone === "waiting" ? "text-hold" : "text-ink"}`}>
+          {a.notice.message}
+        </p>
+      )}
+      {(a.error || msg) && (
+        <p role="alert" className="mt-3 text-sm text-refuse">
+          {a.error ?? msg}
         </p>
       )}
     </section>

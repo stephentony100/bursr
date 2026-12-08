@@ -35,6 +35,20 @@ import {
 import { isRateLimited, LinqError } from "./linq";
 import { rampProvider } from "./ramp-orders";
 import type { OffRampOrder } from "./ramp";
+import {
+  CASH_OUT_ALREADY_PAID,
+  cashOutFeeKey,
+  cashOutKey,
+  cashOutSetupClaim,
+  cashOutToApprove,
+  claimSuiCashOut,
+  markSuiCashOutSending,
+  placeSuiCashOut,
+  recordSuiCashOutSent,
+  releaseSuiCashOut,
+  suiCashOutNotSent,
+  type SuiCashOutView,
+} from "./sui-cash-out";
 import { BURSR_FEE_ADDRESS, claimSuiSetupFee, keptNairaQuote, LINQ_WINDOW_MS, linqOrderFresh, linqOrderKey, orderPays, nairaBankFor, savedLinqOrder, suiEarningsAddress, suiNairaFees, withLinqSlot, type LinqOrderSaved } from "./sui-naira";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
@@ -105,7 +119,7 @@ import { trustSignedPayees } from "./trust";
 //   business's daily fee allowance (lib/sui.ts), but the owner's own approvals
 //   are never refused by it.
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind | "rate_update";
+export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind | "rate_update" | "cash_out";
 
 /** What the browser needs to ask the passkey: the bytes, and which passkey. Never the sponsor's signature. */
 export interface PreparedSuiTx {
@@ -140,6 +154,7 @@ const WORDS: Record<SuiOwnerKind, string> = {
   pay_owner: "You paid someone yourself",
   pay_naira_owner: "You paid someone in naira yourself",
   rate_update: "You let the agent pay someone's naira pay at today's rate",
+  cash_out: "You cashed out to your bank",
 };
 
 const FEE_WORDS = "Bursr pays the network fee.";
@@ -196,6 +211,8 @@ interface Pending {
   pay?: OwnerPay;
   /** rate_update: the person's new standing order (with the rate it was signed at), and their price at that rate. */
   rate?: RateChange;
+  /** cash_out: the order this approval holds (its claim on the order), and its `<digest>@<maxEpoch>`. */
+  cashOut?: { orderId: string; claimRef: string; ref: string };
   /** rules_update: Bursr's record of what was signed, as it was when this was prepared (JSON; null = none). */
   signedBefore?: string | null;
   /** Sent, but the network couldn't confirm: a second submit checks instead of sending again. */
@@ -807,6 +824,49 @@ async function applyNewRate(db: PrismaClient, rate: RateChange) {
   }
 }
 
+// --- Cash out to the owner's bank ----------------------------------------------------------
+
+/**
+ * The owner's cash-out from the Sui wallet to their own bank, step 1 (lib/sui-cash-out.ts placeSuiCashOut): the bank
+ * names the account, Linq makes the order, Bursr works out its fee and checks the wallet covers both. Only the
+ * business's owner. Nothing moves until they approve it (kind "cash_out").
+ */
+export async function startSuiNairaOut(db: PrismaClient, owner: OwnerSession, amount: { usdMicros: bigint } | { ngnKobo: bigint }, bankCode: string, accountNumber: string): Promise<SuiCashOutView> {
+  await assertSuiOwner(db, owner);
+  return placeSuiCashOut(db, amount, bankCode, accountNumber);
+}
+
+/**
+ * The owner's approval of a cash-out, built from Bursr's record of the order only (the browser sends its id): one
+ * transaction with owner_pay of Linq's amount to its deposit address (key "ramp:<id>") and, when Bursr's earnings
+ * address is set, owner_pay of Bursr's fee to it (key "ramp-fee:<id>"). Without that address no fee is taken, and the
+ * summary says so.
+ */
+async function cashOutCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, orderId: string | undefined) {
+  if (!orderId) throw new Error(WRONG_APPROVAL);
+  const c = await cashOutToApprove(db, orderId);
+  const usdc = suiUsdcToken();
+  const feeUnits = c.earnings ? rescale(c.fees.totalMicros, USD_DECIMALS, usdc.decimals) : 0n;
+  const chain = await readVault(vaultId);
+  if (c.units + feeUnits > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this cash-out and Bursr's fee. Cash out less, or add money first.`);
+  vaultCall(tx, "owner_pay", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(cashOutKey(c.order.id)))), tx.pure.address(c.to), tx.pure.u64(c.units)]);
+  if (c.earnings && feeUnits > 0n) {
+    vaultCall(tx, "owner_pay", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(cashOutFeeKey(c.order.id)))), tx.pure.address(c.earnings), tx.pure.u64(feeUnits)]);
+  }
+  const o = c.order;
+  const account = `your ${o.bankName ?? "bank"} account${o.accountName ? ` (${o.accountName}, ${o.accountNumber})` : ""}`;
+  const fee =
+    feeUnits > 0n
+      ? `, including Bursr's fee of ${usdText(feeUnits)}${c.fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(c.fees.setupMicros)} setup)` : ""}.`
+      : ". No Bursr fee on this one.";
+  return {
+    orderId: o.id,
+    sendBy: c.sendBy,
+    setup: feeUnits > 0n && c.fees.setupMicros > 0n,
+    summary: `Cash out ${formatNaira(BigInt(o.ngnKobo))} to ${account}. ${usdText(c.units + feeUnits)} leaves your Bursr wallet${fee} ${FEE_WORDS}`,
+  };
+}
+
 // --- prepare --------------------------------------------------------------------------
 
 /** Prepares an owner action for the owner's passkey. Nothing is signed or sent yet. */
@@ -814,7 +874,7 @@ export async function prepareSuiOwnerTx(
   db: PrismaClient,
   owner: OwnerSession,
   kind: SuiOwnerKind,
-  opts: { amount?: bigint; itemId?: string } = {},
+  opts: { amount?: bigint; itemId?: string; orderId?: string } = {},
 ): Promise<PreparedSuiTx> {
   const { address } = await assertSuiOwner(db, owner);
   if (kind !== "vault_create") return prepareOwnerTx(db, owner, address, kind, opts);
@@ -837,7 +897,7 @@ export async function prepareSuiOwnerTx(
   }
 }
 
-async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint; itemId?: string }): Promise<PreparedSuiTx> {
+async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint; itemId?: string; orderId?: string }): Promise<PreparedSuiTx> {
   const passkey = await db.suiPasskey.findUnique({ where: { address } });
   if (!passkey) throw new Error("Approving needs your passkey. Sign in with your passkey first.");
   const { rpId } = passkeyConfig();
@@ -854,6 +914,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
   let pay: (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; setup?: boolean }) | null = null;
+  let cash: Awaited<ReturnType<typeof cashOutCalls>> | null = null;
 
   if (kind === "vault_create") {
     if (record) throw new Error("This business already has a Bursr wallet.");
@@ -915,6 +976,10 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       // Only the item's id comes from the browser: the naira order, its amount and Bursr's fee are made here.
       pay = await nairaPayCalls(db, tx, vault, vaultId, opts.itemId, owner);
       summary = pay.summary;
+    } else if (kind === "cash_out") {
+      // Only the order's id comes from the browser: where it goes, how much and Bursr's fee are Bursr's record.
+      cash = await cashOutCalls(db, tx, vault, vaultId, opts.orderId);
+      summary = cash.summary;
     } else {
       const amount = opts.amount ?? 0n;
       if (amount <= 0n) throw new Error("Enter an amount more than zero.");
@@ -929,15 +994,35 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
 
   let built: Awaited<ReturnType<typeof sponsor>>;
   try {
-    built = await sponsor(tx, address, tooBig, { keepPaid: pay !== null });
+    built = await sponsor(tx, address, tooBig, { keepPaid: pay !== null || cash !== null });
   } catch (e) {
+    if (cash && e instanceof SuiVaultRefusal) {
+      // The cash-out's key was used already: an earlier approval of it went through. Recorded once, never sent again.
+      await recordSuiCashOutSent(db, cash.orderId, "quoted", CASH_OUT_ALREADY_PAID, owner.accountId);
+      throw new Error("This cash-out was already sent.");
+    }
     if (!(pay && e instanceof SuiVaultRefusal)) throw e;
     // The owner's key for this item was used already: an earlier approval of it went through. Record it, once.
     const code = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date());
     if (code) await recordOwnerPaid(db, pay.itemId, code, ownerAlreadyPaidRef(pay.itemId, pay.attempts), { actor: owner.accountId, digest: e.digest });
     throw new Error(ALREADY_PAID_NOW);
   }
-  const expiresAt = Date.now() + APPROVAL_MS;
+  // A cash-out's approval never outlives the time its naira order can still take the money.
+  const expiresAt = cash ? Math.min(Date.now() + APPROVAL_MS, cash.sendBy) : Date.now() + APPROVAL_MS;
+  if (cash) {
+    const maxEpoch = maxEpochOf(built.bytes);
+    if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
+    // Claimed only now, by this approval: of two approvals prepared at once one holds it.
+    const claimRef = await claimSuiCashOut(db, cash.orderId, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
+    if (!claimRef) throw new Error("This cash-out is already waiting for your approval. Finish or cancel that one first, or wait a moment.");
+    // The one-time setup fee in this approval is claimed with it: if another payment took it meanwhile, this approval
+    // would charge it twice, so it is given up and the owner presses again.
+    if (cash.setup && !(await claimSuiSetupFee(db, cashOutSetupClaim(cash.orderId)))) {
+      await releaseSuiCashOut(db, cash.orderId, claimRef);
+      throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Continue again.");
+    }
+    entry.cashOut = { orderId: cash.orderId, claimRef, ref: `${built.digest}@${maxEpoch}` };
+  }
   if (pay) {
     // Its reference must carry an expiry, so an unclear send can always be settled (neverHappened needs it).
     const maxEpoch = maxEpochOf(built.bytes);
@@ -1024,6 +1109,16 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       }
     }
 
+    if (entry.cashOut) {
+      // Still held by this approval, and its naira order still young enough to take the money; its digest goes on first.
+      const ready = await markSuiCashOutSending(db, entry.cashOut.orderId, entry.cashOut.claimRef, entry.cashOut.ref);
+      if (ready !== true) {
+        pending.delete(p.correlationId);
+        release = false;
+        throw ready;
+      }
+    }
+
     if (entry.pay) {
       const ready = await readyToPay(db, entry.pay);
       if (ready !== true) {
@@ -1067,6 +1162,15 @@ async function finish(
       return { state: "unknown", digest: entry.digest };
     }
     pending.delete(correlationId);
+    if (entry.cashOut) {
+      // The cash-out's key was already used: an earlier send of it went through.
+      if (e instanceof SuiVaultRefusal && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) {
+        await recordSuiCashOutSent(db, entry.cashOut.orderId, { txRef: entry.cashOut.ref }, CASH_OUT_ALREADY_PAID, owner.accountId);
+        return { state: "done", digest: entry.digest };
+      }
+      // Refused, failed or turned away: certainly not sent. Back to the owner while its order still has time.
+      await suiCashOutNotSent(db, entry.cashOut.orderId, entry.cashOut.ref);
+    }
     if (entry.pay) {
       // The owner's key for this item was already used: an earlier send of it went through, so it is paid.
       if (e instanceof SuiVaultRefusal && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) {
@@ -1235,6 +1339,11 @@ async function applyEffects(db: PrismaClient, owner: OwnerSession, entry: Pendin
     await audit(db, owner, entry.kind, { digest, payeeId: entry.rate.payeeId, max: entry.rate.order.max, koboPerUsd: entry.rate.order.koboPerUsd });
     return undefined;
   }
+  if (entry.cashOut) {
+    // Recorded once: a check that settled it first (settleSuiCashOuts) has already.
+    await recordSuiCashOutSent(db, entry.cashOut.orderId, { txRef: entry.cashOut.ref }, digest, owner.accountId);
+    return undefined;
+  }
   if (entry.pay) {
     // Recorded once: a check that settled it first (settleOwnerPays) has already.
     await recordOwnerPaid(db, entry.pay.itemId, entry.pay.payingCode, digest, { actor: owner.accountId, digest });
@@ -1255,6 +1364,7 @@ export async function cancelSuiOwnerTx(db: PrismaClient, owner: OwnerSession, co
   if (entry.inFlight || entry.sent) throw new Error("This confirmation is already on its way.");
   pending.delete(correlationId);
   if (entry.pay) await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode, { unsentOnly: true });
+  if (entry.cashOut) await releaseSuiCashOut(db, entry.cashOut.orderId, entry.cashOut.claimRef);
 }
 
 /**
