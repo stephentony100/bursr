@@ -21,9 +21,11 @@ export interface PayoutChoices {
 export function payoutChoices(
   tokens: PayoutToken[],
   payee: Pick<Payee, "payout"> | undefined,
-  edition: { stellar: boolean; sui: boolean; provider: () => Pick<RampProvider, "name"> | null },
+  edition: { stellar: boolean; sui: boolean; provider: () => Pick<RampProvider, "name" | "chain"> | null },
 ): PayoutChoices {
-  const provider = edition.stellar || edition.sui ? edition.provider() : null;
+  // Only a provider for this edition's own chain (a Stellar provider can't pay from a Sui wallet, nor the reverse).
+  const offered = edition.stellar || edition.sui ? edition.provider() : null;
+  const provider = offered && offered.chain === (edition.sui ? "sui" : "stellar") ? offered : null;
   const options = tokens.filter((t) => !isNairaPayout({ token: t })).map((t) => ({ value: t.assetId, label: `${t.symbol} on ${chainName(t.chain)}`, naira: false }));
   if (provider) options.push({ value: NAIRA_BANK.assetId, label: "Naira to a bank", naira: true });
   const bank = payee && isNairaPayout(payee.payout) ? parseNairaAddress(payee.payout.address) : null;

@@ -8,8 +8,9 @@ import { USDT_TRON } from "./test-fixtures";
 // is set up here; in the Sui edition a new person's pay in naira is entered beside their bank.
 
 const USDC = suiUsdcToken();
-const practice = () => ({ name: "practice" as const });
-const linq = () => ({ name: "linq" as const });
+const practice = () => ({ name: "practice" as const, chain: "sui" as const });
+const stellarPractice = () => ({ name: "practice" as const, chain: "stellar" as const });
+const linq = () => ({ name: "linq" as const, chain: "sui" as const });
 
 describe("payout choices on the person forms", () => {
   it("the Sui edition offers naira to a bank, with a naira pay box for a new person and no memo", () => {
@@ -35,8 +36,13 @@ describe("payout choices on the person forms", () => {
   });
 
   it("the Stellar edition is unchanged: naira offered, memo kept, no naira pay box", () => {
-    const c = payoutChoices([USDT_TRON], undefined, { stellar: true, sui: false, provider: practice });
+    const c = payoutChoices([USDT_TRON], undefined, { stellar: true, sui: false, provider: stellarPractice });
     expect(c.options.map((o) => o.naira)).toEqual([false, true]);
     expect(c).toMatchObject({ memo: true, nairaPay: false });
+  });
+
+  it("only a provider for the edition's own chain counts", () => {
+    expect(payoutChoices([USDC], undefined, { stellar: false, sui: true, provider: stellarPractice }).options.map((o) => o.naira)).toEqual([false]);
+    expect(payoutChoices([USDT_TRON], undefined, { stellar: true, sui: false, provider: practice }).options.map((o) => o.naira)).toEqual([false]);
   });
 });

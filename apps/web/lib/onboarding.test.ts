@@ -130,6 +130,35 @@ describe("memos in the Sui edition (the vault, and 1Click from it, can't send on
     });
   });
 
+  describe("naira to a bank on the join page, Stellar edition", () => {
+    const stellarUsdc = { assetId: "stellar:USDC-GA5Z", symbol: "USDC" as const, chain: "stellar", decimals: 7 };
+    const ngn = { assetId: "ngn:bank", symbol: "NGN" as const, chain: "ngn-bank", decimals: 2 };
+    const stellarRules = () => rules({ treasury: stellarUsdc, payoutTokens: [stellarUsdc, ngn] });
+    const stellarRamp = () => ({ name: "practice" as const, chain: "stellar" as const, quote: async () => ({}) as never, startOnRamp: async () => ({}) as never, startOffRamp: async () => ({}) as never, accountName: async () => "ADE BELLO" });
+
+    it("with a Stellar naira provider: the bank fields, the bank-checked name, dollar pay kept", async () => {
+      await setupBusiness(t.db, owner, { name: "Mama's Kitchen", rules: stellarRules() });
+      const inv = await createInvite(t.db, owner, { name: "Ade", category: "staff", recurring: { amountUsd: "50000000", every: "week" } });
+      const view = (await publicInvite(t.db, inv.token, new Date(), stellarRamp))!;
+      expect(view.naira).toMatchObject({ only: false });
+      // The naira token isn't offered as a "wallet": it is the bank choice.
+      expect(view.tokens.map((t) => t.assetId)).toEqual([stellarUsdc.assetId]);
+      await submitInvite(t.db, inv.token, { assetId: "ngn:bank", address: "", memo: "", bankCode: "058", accountNumber: "0123456789" }, new Date(), stellarRamp);
+      const [sent] = await listInvites(t.db);
+      expect(sent.payout).toMatchObject({ token: { assetId: "ngn:bank" }, address: "058:0123456789", memo: "ADE BELLO" });
+    });
+
+    it("without one, choosing naira works as before (its bank and account typed in)", async () => {
+      await setupBusiness(t.db, owner, { name: "Mama's Kitchen", rules: stellarRules() });
+      const inv = await createInvite(t.db, owner, { name: "Ade", category: "staff", recurring: null });
+      const view = (await publicInvite(t.db, inv.token, new Date(), () => null))!;
+      expect(view.naira).toBeNull();
+      expect(view.tokens.map((t) => t.assetId)).toContain("ngn:bank");
+      await submitInvite(t.db, inv.token, { assetId: "ngn:bank", address: "058:0123456789", memo: "" }, new Date(), () => null);
+      expect((await listInvites(t.db))[0].payout).toMatchObject({ token: { assetId: "ngn:bank" }, address: "058:0123456789" });
+    });
+  });
+
   it("elsewhere the memo stays", async () => {
     await setupBusiness(t.db, owner, { name: "Mama's Kitchen", rules: rules() });
     const inv = await createInvite(t.db, owner, { name: "Ade", category: "staff", recurring: null });

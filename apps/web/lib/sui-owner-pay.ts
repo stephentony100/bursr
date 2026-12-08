@@ -1,6 +1,6 @@
 import { PayoutSchema } from "./domain";
 import { isNairaPayout } from "./naira-payee";
-import { LINQ_REF, savedLinqOrder } from "./sui-naira";
+import { LINQ_REF, releaseSuiSetupFee, savedLinqOrder } from "./sui-naira";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { getBusiness } from "./store";
@@ -93,6 +93,8 @@ export async function releaseOwnerPay(db: PrismaClient, itemId: string, payingCo
     where: { id: itemId, payStatus: "paying", payCode: payingCode, ...(unsentOnly ? { references: "[]" } : {}) },
     data: { payStatus: "waiting", payCode: claimOf(payingCode).parked, retryAt: claimOf(payingCode).before, references: "[]" },
   });
+  // Certainly not paid (cancelled, refused, failed, lapsed unsent): a one-time setup fee it carried is free again.
+  if (count === 1) await releaseSuiSetupFee(db, itemId);
   return count === 1;
 }
 
@@ -162,10 +164,11 @@ export async function settleOwnerPays(
     const refs = JSON.parse(row.references) as string[];
     if (refs.length === 0) {
       if (row.retryAt && row.retryAt.getTime() < now.getTime()) {
-        await db.planItem.updateMany({
+        const lapsed = await db.planItem.updateMany({
           where: { id: row.id, payStatus: "paying", payCode: code, references: "[]", retryAt: { lt: now } },
           data: { payStatus: "waiting", payCode: claimOf(code).parked, retryAt: claimOf(code).before },
         });
+        if (lapsed.count === 1) await releaseSuiSetupFee(db, row.id);
       }
       continue;
     }

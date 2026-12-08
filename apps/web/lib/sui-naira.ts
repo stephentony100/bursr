@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import type { Outcome } from "./agent-account/types";
 import { NIGERIAN_BANKS, PRACTICE_BANK } from "./banks";
@@ -42,6 +43,8 @@ export interface LinqOrderSaved {
   bankCode: string;
   accountNumber: string;
   exactNgn: boolean;
+  /** The idempotency key Linq was asked with (linqOrderKey: bound to the bank, the account and the amount). */
+  linqKey?: string;
 }
 
 /**
@@ -139,31 +142,30 @@ export function withSuiFeeDestination<P extends { destinations: { list: unknown[
 // --- Bursr's one-time setup fee, taken once per business --------------------------------
 
 const SETUP_KEY = "sui_naira_setup_fee";
-const FEE_TAKEN = ["sent", "delivered", "paying"];
 
 /**
  * The one-time setup fee goes with one payment of this business only: the first to claim it (a setting holding that
- * item's id, written with a compare-and-set). A claim whose payment never went out (cancelled, refused) can be taken
- * over by another. True when this item carries the setup fee.
+ * item's id, created once: a unique key, so two claims at once can't both win). The claim is given up only when that
+ * payment's fee certainly wasn't paid (a certain refusal, or the owner's approval cancelled or lapsed unsent:
+ * releaseSuiSetupFee), never because of what later happened to the payment (refunded, failed). True when this item
+ * carries the setup fee.
  */
 export async function claimSuiSetupFee(db: PrismaClient, itemId: string): Promise<boolean> {
-  for (let i = 0; i < 4; i++) {
-    const row = await db.setting.findUnique({ where: { key: SETUP_KEY } });
-    if (!row) {
-      try {
-        await db.setting.create({ data: { key: SETUP_KEY, value: itemId } });
-        return true;
-      } catch {
-        continue; // claimed meanwhile: read it again
-      }
-    }
-    if (row.value === itemId) return true;
-    const holder = await db.planItem.findUnique({ where: { id: row.value }, select: { payStatus: true } });
-    if (holder && FEE_TAKEN.includes(holder.payStatus)) return false;
-    const { count } = await db.setting.updateMany({ where: { key: SETUP_KEY, value: row.value }, data: { value: itemId } });
-    if (count === 1) return true;
+  const row = await db.setting.findUnique({ where: { key: SETUP_KEY } });
+  if (row) return row.value === itemId;
+  try {
+    await db.setting.create({ data: { key: SETUP_KEY, value: itemId } });
+    return true;
+  } catch {
+    // Claimed meanwhile: only by this item, if ever.
+    return (await db.setting.findUnique({ where: { key: SETUP_KEY } }))?.value === itemId;
   }
-  return false;
+}
+
+/** Whether this item would carry the setup fee now (nobody holds the claim, or this item does), without claiming it. */
+export async function suiSetupFeeFree(db: PrismaClient, itemId: string): Promise<boolean> {
+  const row = await db.setting.findUnique({ where: { key: SETUP_KEY } });
+  return !row || row.value === itemId;
 }
 
 /** The setup fee's claim back, when this item's fee certainly wasn't paid. */
@@ -173,12 +175,51 @@ export async function releaseSuiSetupFee(db: PrismaClient, itemId: string): Prom
 
 /**
  * Bursr's fees on a naira payout of `usdcUnits` (6 decimals, the same as micro-dollars): 0.5% and, if this payment
- * claims it, the one-time setup fee. Nothing when no earnings address is set.
+ * carries it, the one-time setup fee. `claim: false` only looks (the owner's approval claims it with its own claim).
  */
-export async function suiNairaFees(db: PrismaClient, itemId: string, usdcUnits: bigint): Promise<RampFees> {
+export async function suiNairaFees(db: PrismaClient, itemId: string, usdcUnits: bigint, { claim = true }: { claim?: boolean } = {}): Promise<RampFees> {
   const terms = feeTerms(readEnv());
-  const setupDue = terms.setupUsdMicros > 0n && (await claimSuiSetupFee(db, itemId));
+  const setupDue = terms.setupUsdMicros > 0n && (await (claim ? claimSuiSetupFee(db, itemId) : suiSetupFeeFree(db, itemId)));
   return rampFees(usdcUnits, terms, setupDue);
+}
+
+// --- What a naira order pays, bound into its key -----------------------------------------
+
+/**
+ * Linq's idempotency key for an order ("Sending the same key twice returns the original order"): the payment's own key
+ * bound to what the order pays (the bank, the account and the amount). The same payment key asked again for another
+ * bank or amount (their details changed) gets a NEW order, never the original one; the vault's own key (the payment
+ * key) still lets only one of them be paid. Hashed when long.
+ */
+export function linqOrderKey(paymentKey: string, bank: { bankCode: string; accountNumber: string }, amount: { ngnKobo: bigint } | { usdcUnits: bigint }): string {
+  const pays = `${bank.bankCode}:${bank.accountNumber}:${"ngnKobo" in amount ? `n${amount.ngnKobo}` : `u${amount.usdcUnits}`}`;
+  const key = `${paymentKey}:${pays}`;
+  return key.length <= 100 ? key : `${paymentKey}:${createHash("sha256").update(pays).digest("hex").slice(0, 32)}`;
+}
+
+/** True when a saved order pays this bank account and this amount (anything else is never paid). */
+export function orderPays(order: LinqOrderSaved, bank: { bankCode: string; accountNumber: string }, ngn: bigint | null, usdcUnits: bigint): boolean {
+  if (order.bankCode !== bank.bankCode || order.accountNumber !== bank.accountNumber) return false;
+  return ngn !== null ? order.exactNgn && BigInt(order.ngnKobo) === ngn : !order.exactNgn && BigInt(order.usdcUnits) === usdcUnits;
+}
+
+/**
+ * The item's quote as it may be kept when the rest is cleared (a new payout, "Try again"): the naira it pays (its
+ * `ngnKobo` and `rate`, so a retry pays the same naira and a one-off never falls back to dollars) and, unless the key
+ * moves on, the naira orders saved under it (`keepOrders`). Null when there is nothing to keep.
+ */
+export function keptNairaQuote(quoteJson: string | null | undefined, { keepOrders, keepNaira = true }: { keepOrders: boolean; keepNaira?: boolean }): string | null {
+  if (!quoteJson) return null;
+  let q: Record<string, unknown>;
+  try {
+    q = JSON.parse(quoteJson) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const kept: Record<string, unknown> = {};
+  if (keepNaira && typeof q.ngnKobo === "string") for (const k of ["amountIn", "minAmountIn", "amountOut", "withdrawFee", "timeEstimateSec", "at", "rate", "ngnKobo"]) if (k in q) kept[k] = q[k];
+  if (keepOrders) for (const k of ["linq", "ownerLinq"] as const) if (q[k]) kept[k] = q[k];
+  return Object.keys(kept).length ? JSON.stringify(kept) : null;
 }
 
 // --- Linq's webhook, for the Sui edition ------------------------------------------------

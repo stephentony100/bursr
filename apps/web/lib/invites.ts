@@ -8,7 +8,7 @@ import type { OwnerSession } from "./owner";
 import { getBusiness } from "./store";
 import { scoped } from "./tenant";
 import { NIGERIAN_BANKS, PRACTICE_BANK } from "./banks";
-import { NAIRA_BANK, nairaAddress } from "./naira-payee";
+import { isNairaPayout, NAIRA_BANK, nairaAddress } from "./naira-payee";
 import type { RampProvider } from "./ramp";
 import { rampProvider } from "./ramp-orders";
 
@@ -124,20 +124,24 @@ export interface PublicInvite {
   /** Whether to offer a memo (not in the Sui edition: domain.ts memoAllowed). */
   memo: boolean;
   /**
-   * Sui edition, with a naira provider here: "Naira to a bank" is offered, with these banks. `only`: the owner set
-   * their pay in naira, so naira is the only choice. Null: not offered (other editions, or pay set in dollars).
+   * With a naira provider for this edition: "Naira to a bank" is offered, with these banks (the bank confirms the
+   * account's name). `only`: the owner set their pay in naira (Sui), so naira is the only choice. Null: not offered.
    */
   naira: { banks: { code: string; name: string }[]; only: boolean } | null;
 }
 
 /**
- * Whether this invite offers naira to a bank: the Sui edition with a naira provider for Sui, and pay that can go to a
- * bank (none, or set in naira; pay set in dollars stays with wallets, as a naira payee's pay must be set in naira).
+ * Whether this invite offers naira to a bank, with the provider of its edition:
+ * - Stellar: whenever a Stellar naira provider is set up (people paid in naira keep dollar pay there);
+ * - Sui: with a Sui provider, for pay that can go to a bank (none, or set in naira; pay set in dollars stays with
+ *   wallets, as a Sui naira payee's pay must be set in naira).
  */
 function nairaChoice(treasuryChain: string, recurring: { amountNgn?: string } | null, provider: RampProvider | null): PublicInvite["naira"] {
-  if (treasuryChain !== "sui" || !provider || provider.chain !== "sui") return null;
-  if (recurring && !recurring.amountNgn) return null;
-  return { banks: [...(provider.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS], only: Boolean(recurring?.amountNgn) };
+  if (!provider || provider.chain !== treasuryChain) return null;
+  const banks = [...(provider.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS];
+  if (treasuryChain === "stellar") return { banks, only: false };
+  if (treasuryChain !== "sui" || (recurring && !recurring.amountNgn)) return null;
+  return { banks, only: Boolean(recurring?.amountNgn) };
 }
 
 /** `db` is the unscoped database: the link itself says which business it belongs to. */
@@ -147,7 +151,9 @@ export async function publicInvite(db: PrismaClient, token: string, now = new Da
   if (!row || !business) return null;
   const state = row.status === "open" && row.expiresAt > now ? "open" : row.status === "submitted" ? "sent" : "closed";
   const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
-  return { businessName: business.name, name: row.name, group: row.group, state, tokens: naira?.only ? [] : business.rules.payoutTokens, memo: memoAllowed(business.rules.treasury), naira };
+  // Naira to a bank, when offered, is its own choice with bank fields (never a "wallet address" for the naira token).
+  const tokens = naira?.only ? [] : naira ? business.rules.payoutTokens.filter((t) => !isNairaPayout({ token: t })) : business.rules.payoutTokens;
+  return { businessName: business.name, name: row.name, group: row.group, state, tokens, memo: memoAllowed(business.rules.treasury), naira };
 }
 
 export async function submitInvite(
@@ -165,10 +171,10 @@ export async function submitInvite(
   let payout: Payout;
   let tokenChoice: PayoutToken;
   const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
-  if (input.assetId === NAIRA_BANK.assetId) {
-    // Naira to a bank (Sui edition): the bank confirms the account's name, which the owner sees before approving.
-    const ramp = provider();
-    if (!naira || !ramp) throw new Error("Pick how you want to be paid.");
+  const ramp = naira ? provider() : null;
+  if (input.assetId === NAIRA_BANK.assetId && naira && ramp) {
+    // Naira to a bank (Stellar or Sui, with that edition's provider): the bank confirms the account's name, which the
+    // owner sees before approving. (Without a provider, the naira token falls back to the edition's own list below.)
     const bankCode = (input.bankCode ?? "").trim();
     const accountNumber = (input.accountNumber ?? "").replace(/\D/g, "");
     if (!naira.banks.some((b) => b.code === bankCode)) throw new Error("Pick your bank.");

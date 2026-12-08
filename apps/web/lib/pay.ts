@@ -38,8 +38,11 @@ import { rampProvider } from "./ramp-orders";
 import {
   LINQ_REF,
   LINQ_WINDOW_MS,
+  claimSuiSetupFee,
   linqOrderFresh,
+  linqOrderKey,
   nairaBankFor,
+  orderPays,
   releaseSuiSetupFee,
   savedLinqOrder,
   suiEarningsAddress,
@@ -345,7 +348,7 @@ async function markPaidEarlier(
   references: string[],
   now: Date,
   live: LiveSuiQuote | null = null,
-  naira: LinqOrderSaved | null = null,
+  naira: (Pick<LinqOrderSaved, "id" | "ngnKobo"> & { usdcUnits: string | null }) | null = null,
   account: AgentAccount | null = null,
 ): Promise<"sent"> {
   const amountOut = item.payout ? amountOutFor(item.amountUsd, item.payout.token) : null;
@@ -378,7 +381,7 @@ async function markPaidEarlier(
     },
   });
   // A naira payout whose fee may not have been taken yet: its own key (`<id>:fee`) pays it at most once.
-  if (naira && account) await payNairaFee(db, account, item, BigInt(naira.usdcUnits));
+  if (naira?.usdcUnits && account) await payNairaFee(db, account, item, BigInt(naira.usdcUnits));
   return "sent";
 }
 
@@ -391,6 +394,7 @@ const NAIRA_BUSY = "The naira service is busy just now (it takes a few orders a 
 const NAIRA_EXPIRED = "The naira order ran out of time before it was paid, so nothing was sent. I'll make a new one and try again.";
 const NAIRA_WRONG_BANK = "The naira service's order wasn't for their saved bank account, so nothing was sent.";
 const NAIRA_CHANGED = "Their pay in naira changed after this payment was set up, so it wasn't paid. It comes back at their new pay.";
+const NAIRA_DETAILS_CHANGED = "Their bank details or pay changed since the naira order was made, so nothing was sent. I'll make a new order for their details as they are now.";
 /** The agent pays people in naira only their regular pay (lib/sui-route.ts SUI_NAIRA_OWNER). */
 const NAIRA_OWNER_ONLY = "The agent only pays regular pay in naira. Pay this one yourself.";
 
@@ -412,7 +416,27 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
       console.warn(`[bursar] no Bursr fee on the naira payout ${item.id}: Bursr's fee address isn't on the wallet's signed list yet.`);
       return;
     }
-    const fees = await suiNairaFees(db, item.id, paidUnits);
+    // Once per payment: a fee already taken (or left for later) is never taken again.
+    const itemRef = `"itemId":${JSON.stringify(item.id)}`;
+    if (await db.auditEvent.findFirst({ where: { kind: { in: ["bursr_fee", "bursr_fee_deferred"] }, data: { contains: itemRef } }, select: { id: true } })) return;
+    // The week's limit counts the fee too: if it would go over, the payout stands and the fee waits (never the other way round).
+    let fees = await suiNairaFees(db, item.id, paidUnits, { claim: false });
+    if (fees.totalMicros <= 0n) return;
+    const business = await getBusiness(db);
+    const usage = await account.status();
+    if (business && usage.spentThisWeekUsd + fees.totalMicros > BigInt(business.rules.weeklyCapUsd)) {
+      await db.auditEvent.create({
+        data: {
+          kind: "bursr_fee_deferred",
+          actor: "agent",
+          message: `Bursr's fee for paying ${item.payeeName} in naira (${item.forWhat}) would go over your weekly limit, so it wasn't taken now.`,
+          data: JSON.stringify({ itemId: item.id, feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString() }),
+        },
+      });
+      return;
+    }
+    // The setup fee goes with this payment only if it can claim it now (one claim per business).
+    if (fees.setupMicros > 0n && !(await claimSuiSetupFee(db, item.id))) fees = await suiNairaFees(db, item.id, paidUnits, { claim: false });
     if (fees.totalMicros <= 0n) return;
     const usdc = suiUsdcToken();
     const amount = rescale(fees.totalMicros, USD_DECIMALS, usdc.decimals);
@@ -694,12 +718,16 @@ export async function payItem(
     const bank = nairaBankFor(route.payout, provider);
     if (!bank) return stop({ kind: "final", keepKey: true, message: `${item.payeeName}'s bank isn't one Bursr can pay yet, so nothing was sent.` });
 
-    // What they're owed: pay fixed in naira is exactly this payday's naira (the plan's price); older dollar pay, its dollars.
-    const ngn = item.quote?.ngnKobo ? BigInt(item.quote.ngnKobo) : null;
+    // What they're owed: pay fixed in naira is exactly this payday's naira (the plan's price, or their signed naira pay if
+    // the price was cleared); older dollar pay, its dollars.
+    const ngn = item.quote?.ngnKobo ? BigInt(item.quote.ngnKobo) : recurring?.amountNgn ? BigInt(recurring.amountNgn) : null;
     if (recurring?.amountNgn && ngn?.toString() !== recurring.amountNgn) return stop({ kind: "final", keepKey: true, message: NAIRA_CHANGED });
     const units = rescale(item.amountUsd, USD_DECIMALS, usdc.decimals);
     if (ngn === null && units % 10_000n !== 0n) return stop({ kind: "final", keepKey: true, message: "This pay isn't in whole cents, which the naira service needs, so nothing was sent." });
 
+    // Linq's key is this payment's key bound to what the order pays: their bank details or amount changing always gets a
+    // new order, never Linq's replay of the original one (lib/sui-naira.ts linqOrderKey).
+    const linqKey = linqOrderKey(k, bank, ngn !== null ? { ngnKobo: ngn } : { usdcUnits: units });
     const raw = (await db.planItem.findUnique({ where: { id: item.id }, select: { quote: true } }))?.quote ?? null;
     let saved: SavedLinqOrder | null = savedLinqOrder(raw, "linq", k);
     let order: LinqOrderSaved | null = saved?.order ?? null;
@@ -719,6 +747,9 @@ export async function payItem(
       // Its window has (nearly) run out: never paid late. The vault just said nothing went out under this key, so the
       // next try moves to a new key and a new order.
       if (!linqOrderFresh(saved, now, AGENT_LINQ_MAX_AGE_MS)) return stop({ kind: "transient", message: NAIRA_EXPIRED, definite: true, soon: true });
+      // Made for other bank details or another amount than they're owed now: never paid. The vault just said nothing
+      // went out under this key, so it moves on, and the next try orders afresh for their details as they are.
+      if (order && !orderPays(order, bank, ngn, units)) return stop({ kind: "transient", message: NAIRA_DETAILS_CHANGED, definite: true, soon: true });
     }
 
     if (!order) {
@@ -737,7 +768,7 @@ export async function payItem(
       let placed: OffRampOrder;
       try {
         placed = await provider.startOffRamp({
-          orderId: k,
+          orderId: linqKey,
           chain: "sui",
           exactNgn: ngn !== null,
           ngnKobo: ngn ?? 0n,
@@ -754,7 +785,8 @@ export async function payItem(
           // says it was never used.
           const paid = await vaultSays();
           if (paid === "unsure") return unsure();
-          if (paid) return markPaidEarlier(db, item, [paid], now);
+          // Paid after all (an order saved under this key earlier): recorded with the naira it paid.
+          if (paid) return markPaidEarlier(db, item, [paid], now, null, { id: null, usdcUnits: null, ngnKobo: (ngn ?? 0n).toString() });
           return stop({ kind: "transient", message: NAIRA_EXPIRED, definite: true, soon: true });
         }
         if (e instanceof RampError) return stop({ kind: "final", keepKey: true, message: `${e.message} Nothing was sent.` });
@@ -773,6 +805,7 @@ export async function payItem(
         bankCode: bank.bankCode,
         accountNumber: bank.accountNumber,
         exactNgn: ngn !== null,
+        linqKey,
       };
       if (placed.bank && (placed.bank.bankCode !== bank.bankCode || placed.bank.accountNumber !== bank.accountNumber)) {
         return stop({ kind: "final", keepKey: true, message: NAIRA_WRONG_BANK });
@@ -785,7 +818,7 @@ export async function payItem(
     // Checked before any money moves: their saved bank account, the naira asked for, the ceiling the owner signed, the
     // largest single payment and the week's limit.
     if (order.bankCode !== bank.bankCode || order.accountNumber !== bank.accountNumber) return stop({ kind: "final", keepKey: true, message: NAIRA_WRONG_BANK });
-    if (ngn !== null && BigInt(order.ngnKobo) !== ngn) return stop({ kind: "final", keepKey: true, message: NAIRA_CHANGED });
+    if (!orderPays(order, bank, ngn, units)) return stop({ kind: "final", keepKey: true, message: NAIRA_CHANGED });
     const cost = BigInt(order.usdcUnits);
     if (cost <= 0n || (ngn === null && cost !== units)) return stop({ kind: "final", keepKey: true, message: "The naira service's order was for another amount, so nothing was sent." });
     const costUsd = rescale(cost, usdc.decimals, USD_DECIMALS);

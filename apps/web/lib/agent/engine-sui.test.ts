@@ -332,10 +332,10 @@ describe("pay fixed in naira, Sui edition", () => {
     const tolu = await kemiWeek(50_000_000n, "2026-12-11", "p_tolu");
     await runAgent(t.db, { now: NOW });
     expect(startOffRamp).toHaveBeenCalledTimes(1);
-    expect(startOffRamp.mock.calls[0][0]).toMatchObject({ orderId: `${kemi.id}:linq`, chain: "sui", exactNgn: true, ngnKobo: 8_000_000n });
+    expect(startOffRamp.mock.calls[0][0]).toMatchObject({ orderId: `${kemi.id}:linq:058:0123456789:n8000000`, chain: "sui", exactNgn: true, ngnKobo: 8_000_000n });
     const paid = execute.mock.calls.find(([req]) => "recipient" in req && req.recipient === DEPOSIT)!;
     expect(paid[0]).toMatchObject({ amount: 50_000_000n, order: { person: "p_kemi", period: 2971 } });
-    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: kemi.id } })).toMatchObject({ payStatus: "sent", references: JSON.stringify(["digest2@900", `linq:ord_${kemi.id}:linq`]) });
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: kemi.id } })).toMatchObject({ payStatus: "sent", references: JSON.stringify(["digest2@900", `linq:ord_${kemi.id}:linq:058:0123456789:n8000000`]) });
     // Tolu waits a minute for the next run, with the same key: nothing asked of Linq, nothing tried.
     expect(await t.db.planItem.findUniqueOrThrow({ where: { id: tolu.id } })).toMatchObject({ payStatus: "planned", attempts: 0, retryAt: new Date(NOW.getTime() + 60_000) });
     expect(execute.mock.calls.some(([req]) => "recipient" in req && req.recipient === naira.address)).toBe(false);

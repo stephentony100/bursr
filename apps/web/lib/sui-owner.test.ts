@@ -1589,7 +1589,7 @@ describe("pay_naira_owner: the owner pays someone in naira through the naira pro
     const item = await nairaOneOff();
     // Anything the browser sends besides the item is ignored.
     const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id, amount: 1n });
-    expect(ramp.orders).toEqual([expect.objectContaining({ orderId: `${item.id}:owner:0`, exactNgn: true, ngnKobo: 5_000_000n, refundAddress: VAULT_ID })]);
+    expect(ramp.orders).toEqual([expect.objectContaining({ orderId: `${item.id}:owner:0:058:0123456789:n5000000`, exactNgn: true, ngnKobo: 5_000_000n, refundAddress: VAULT_ID })]);
     expect(p.summary).toBe(
       "Pay Chi ₦50,000 (Repairs) to CHI OKAFOR at GTBank: $31.26 from your Bursr wallet, plus Bursr's fee $0.65 (with the one-time $0.50 setup) to Bursr's fee address. Bursr pays the network fee.",
     );
@@ -1608,7 +1608,7 @@ describe("pay_naira_owner: the owner pays someone in naira through the naira pro
 
     h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
     expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "done" });
-    expect(await row(item.id)).toMatchObject({ payStatus: "sent", amountSent: "31260000", amountReceived: "5000000", references: JSON.stringify([digestOf(p), `linq:ord_${item.id}:owner:0`]) });
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", amountSent: "31260000", amountReceived: "5000000", references: JSON.stringify([digestOf(p), `linq:ord_${item.id}:owner:0:058:0123456789:n5000000`]) });
     expect(await t.db.auditEvent.count({ where: { kind: "owner_pay_naira_owner" } })).toBe(1);
   });
 
@@ -1655,7 +1655,7 @@ describe("pay_naira_owner: the owner pays someone in naira through the naira pro
     vi.setSystemTime(new Date(WED.getTime() + 4 * 60_000));
     const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
     expect(h.vaultKeyUsed).toHaveBeenCalledWith("0x" + "0f".repeat(32), suiPaymentKey(`${item.id}:owner:0`));
-    expect(ramp.orders.map((o) => o.orderId)).toEqual([`${item.id}:owner:0`, `${item.id}:owner:1`]);
+    expect(ramp.orders.map((o) => o.orderId)).toEqual([`${item.id}:owner:0:058:0123456789:n5000000`, `${item.id}:owner:1:058:0123456789:n5000000`]);
     const built = decode(p);
     expect(vecU8(built.pure(built.calls[0].args[1]))).toEqual(suiPaymentKey(`${item.id}:owner:1`));
     expect((await row(item.id)).attempts).toBe(1);
@@ -1667,7 +1667,7 @@ describe("pay_naira_owner: the owner pays someone in naira through the naira pro
     vi.setSystemTime(new Date(WED.getTime() + 5 * 60_000));
     h.vaultKeyUsed.mockImplementation(async (_t: string, k: Uint8Array) => Buffer.from(k).equals(Buffer.from(suiPaymentKey(`${item.id}:owner:0`))));
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id })).rejects.toThrow("This payment was already paid.");
-    expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0, references: JSON.stringify([ownerAlreadyPaidRef(item.id, 0), `linq:ord_${item.id}:owner:0`]) });
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0, references: JSON.stringify([ownerAlreadyPaidRef(item.id, 0), `linq:ord_${item.id}:owner:0:058:0123456789:n5000000`]) });
     expect(ramp.orders).toHaveLength(1);
   });
 
@@ -1711,5 +1711,107 @@ describe("Bursr's fee address on the wallet's approved list (Sui, once someone i
     await t.db.payee.update({ where: { id: ids.chi }, data: { removedAt: new Date() } });
     const { calls, pure } = decode(await prepareSuiOwnerTx(t.db, owner, "vault_create"));
     expect(calls.filter((c) => c.fn === "add_payee").map((c) => addr(pure(c.args[1])))).not.toContain(EARNINGS);
+  });
+});
+
+describe("pay_naira_owner after the security review: a changed bank, the setup fee, the naira amount", () => {
+  const WED = new Date("2026-12-09T10:00:00Z");
+  const EARNINGS = "0x" + "ee".repeat(32);
+  const OLD = JSON.stringify({ token: NAIRA_BANK, address: "058:0123456789", memo: "CHI OKAFOR" });
+  const NEW = JSON.stringify({ token: NAIRA_BANK, address: "058:9876543210", memo: "CHI OKAFOR" });
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WED);
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    await withVault();
+    h.chain.balance = 1_000_000_000n;
+    // Linq as its docs say: the same key brings back the original order (here, for the bank first asked).
+    const byKey = new Map<string, (typeof ramp.orders)[number] & { bank: { accountNumber: string } }>();
+    ramp.provider = {
+      name: "linq",
+      chain: "sui",
+      quote: vi.fn(),
+      startOnRamp: vi.fn(),
+      accountName: vi.fn(),
+      startOffRamp: async (p: (typeof ramp.orders)[number] & { bank: { accountNumber: string } }) => {
+        ramp.orders.push(p);
+        const first = byKey.get(p.orderId) ?? p;
+        byKey.set(p.orderId, first);
+        return { depositAddress: "0x" + first.bank.accountNumber.slice(-2).repeat(32), providerOrderId: `ord_${p.orderId}`, usdMicros: 31_260_000n, ngnKobo: first.ngnKobo, koboPerUsd: 159_950n };
+      },
+    };
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  async function oneOff(over: Record<string, unknown> = {}) {
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "approved" } });
+    return t.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "one_off",
+        payeeId: ids.chi,
+        payeeName: "Chi",
+        forWhat: "Repairs",
+        amountUsd: "31250000",
+        payout: OLD,
+        placement: "in",
+        dueKey: `oneoff:${Math.random()}`,
+        payStatus: "waiting",
+        payCode: "owner:naira",
+        payReason: "The agent only pays regular pay in naira. Pay this one yourself.",
+        quote: JSON.stringify({ amountIn: "31250000", minAmountIn: "31250000", amountOut: "5000000", withdrawFee: "0", timeEstimateSec: 60, at: WED.toISOString(), rate: "160000", ngnKobo: "5000000" }),
+        ...over,
+      },
+    });
+  }
+  const row = (id: string) => t.db.planItem.findUniqueOrThrow({ where: { id } });
+  const setupSetting = () => t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } });
+
+  it("their bank changed after an order was saved under the owner's key: never that order; the key moves on after the vault check, with a new order for the new bank", async () => {
+    const item = await oneOff();
+    await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id }).then((p) => cancelSuiOwnerTx(t.db, owner, p.correlationId));
+    await t.db.payee.update({ where: { id: ids.chi }, data: { payout: NEW } });
+    await t.db.planItem.update({ where: { id: item.id }, data: { payout: NEW } });
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+    expect(h.vaultKeyUsed).toHaveBeenCalledWith("0x" + "0f".repeat(32), suiPaymentKey(`${item.id}:owner:0`));
+    expect(ramp.orders.at(-1)).toMatchObject({ orderId: `${item.id}:owner:1:058:9876543210:n5000000` });
+    const built = decode(p);
+    expect(addr(built.pure(built.calls[0].args[2]))).toBe(normalizeSuiAddress("0x" + "10".repeat(32)));
+    expect(vecU8(built.pure(built.calls[0].args[1]))).toEqual(suiPaymentKey(`${item.id}:owner:1`));
+  });
+
+  it("the setup fee is claimed with the approval, given back when it is cancelled, and never charged by two payments", async () => {
+    const a = await oneOff();
+    const b = await oneOff();
+    const pa = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: a.id });
+    expect(pa.summary).toMatch(/one-time \$0\.50 setup/);
+    expect((await setupSetting())?.value).toBe(a.id);
+    // While a's approval holds it, b's approval carries none.
+    const pb = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id });
+    expect(pb.summary).not.toMatch(/setup/);
+    expect(decode(pb).calls.length).toBe(2);
+    expect(u64(decode(pb).pure(decode(pb).calls[1].args[3]))).toBe(150_000n);
+    // a is cancelled: the setup fee is free again.
+    await cancelSuiOwnerTx(t.db, owner, pa.correlationId);
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("a payment that carried the setup fee and was refunded keeps it: the next one carries none", async () => {
+    const a = await oneOff();
+    const pa = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: a.id });
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(pa)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: pa.correlationId, signature: await sign(pa) });
+    await t.db.planItem.update({ where: { id: a.id }, data: { payStatus: "refunded" } });
+    const b = await oneOff();
+    expect((await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id })).summary).not.toMatch(/setup/);
+    expect((await setupSetting())?.value).toBe(a.id);
+  });
+
+  it("a one-off whose naira isn't on record is never paid as dollars", async () => {
+    const item = await oneOff({ quote: null });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id })).rejects.toThrow(/naira amount isn't on record/);
+    expect(ramp.orders).toHaveLength(0);
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:naira" });
   });
 });

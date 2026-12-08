@@ -20,7 +20,7 @@ import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, sui
 import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
-import { withSuiFeeDestination } from "./sui-naira";
+import { keptNairaQuote, withSuiFeeDestination } from "./sui-naira";
 
 // Everything that changes the owner's rules or payees. Each function needs an
 // OwnerSession (lib/owner.ts), and the session must belong to the business's
@@ -339,10 +339,15 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
   await db.payee.update({ where: { id }, data: { payout: JSON.stringify(clean), payoutChangedAt: paidBefore ? now : null } });
   if (!paidBefore) {
     // Their payments not sent yet go to the new address.
-    await db.planItem.updateMany({
-      where: { payeeId: id, placement: "in", payStatus: { in: ["planned", "waiting"] } },
-      data: { payout: JSON.stringify(clean), quote: null, neededUsd: null, quoteError: null },
-    });
+    // Their key doesn't move here, so the naira orders saved under it stay (lib/sui-naira.ts: an order for the old bank
+    // is never paid, and the key moves on only after the wallet says it is unused); so does the naira they're owed.
+    const unsent = await db.planItem.findMany({ where: { payeeId: id, placement: "in", payStatus: { in: ["planned", "waiting"] } }, select: { id: true, quote: true } });
+    for (const u of unsent) {
+      await db.planItem.updateMany({
+        where: { id: u.id, payStatus: { in: ["planned", "waiting"] } },
+        data: { payout: JSON.stringify(clean), quote: keptNairaQuote(u.quote, { keepOrders: true, keepNaira: isNairaPayout(clean) }), neededUsd: null, quoteError: null },
+      });
+    }
     // A payment that failed is tried again at the new address: changing where they're paid is the owner's fix.
     // New request bodies get new idempotency keys (nothing went out under the old ones). Never one delivered to the
     // wrong details (lib/pay.ts DELIVERY_MISMATCH): that money left, and the owner handles it.
@@ -350,10 +355,21 @@ export async function changePayout(db: PrismaClient, owner: OwnerSession, id: st
       where: { payeeId: id, placement: "in", payStatus: { in: ["failed", "refunded"] }, OR: [{ payCode: null }, { NOT: { payCode: "delivery_mismatch" } }] },
     });
     const reset = await notPaidAfterAll(db, failed, now, opts);
-    if (reset.length) {
+    for (const f of reset) {
+      // A new key (the wallet was just asked about the old one): its old orders go, the naira they're owed stays.
       await db.planItem.updateMany({
-        where: { id: { in: reset.map((f) => f.id) }, payStatus: { in: ["failed", "refunded"] } },
-        data: { payout: JSON.stringify(clean), payStatus: "planned", payReason: null, payCode: null, retryAt: null, attempts: { increment: 1 }, quote: null, neededUsd: null, quoteError: null },
+        where: { id: f.id, payStatus: { in: ["failed", "refunded"] } },
+        data: {
+          payout: JSON.stringify(clean),
+          payStatus: "planned",
+          payReason: null,
+          payCode: null,
+          retryAt: null,
+          attempts: { increment: 1 },
+          quote: keptNairaQuote(f.quote, { keepOrders: false, keepNaira: isNairaPayout(clean) }),
+          neededUsd: null,
+          quoteError: null,
+        },
       });
     }
     const reopened = [...new Set(failed.map((f) => f.planId))];
@@ -445,7 +461,10 @@ export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId
       attempts: { increment: 1 },
       ...(amountUsd !== undefined ? { amountUsd: amountUsd.toString() } : {}),
       ...(payee ? { payout: JSON.stringify(payee.payout), payeeName: payee.name } : {}),
-      quote: null, neededUsd: null,
+      // The naira they're owed stays (a retry pays the same naira; a one-off never turns into dollars), unless the owner
+      // gave a new amount. Orders saved under the old key go with it: the wallet was just asked about that key.
+      quote: keptNairaQuote(item.quote, { keepOrders: false, keepNaira: amountUsd === undefined && isNairaPayout(payee?.payout ?? PayoutSchema.nullable().parse(JSON.parse(item.payout))) }),
+      neededUsd: null,
       quoteError: null,
     },
   });
