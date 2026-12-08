@@ -548,7 +548,7 @@ describe("the one-time setup fee is charged once", () => {
     expect(await t.db.auditEvent.count({ where: { kind: "bursr_fee" } })).toBe(1);
   });
 
-  it("a fee that would go over the weekly limit waits: the payout goes, the fee isn't taken now", async () => {
+  it("a fee that would go over the weekly limit is waived: the payout goes, no fee is taken, and the owner is told plainly", async () => {
     // $999.50 already spent of the $1,000 week: the payout fits after this, the fee wouldn't.
     const r = rules({ treasury: USDC, payoutTokens: [USDC], timeZone: "UTC" });
     const spent = BigInt(r.weeklyCapUsd) - 50_500_000n;
@@ -561,7 +561,8 @@ describe("the one-time setup fee is charged once", () => {
     const item = await kemiItem();
     expect(await payItem(t.db, a.account, item, noQuote, WED, opts())).toBe("sent");
     expect(feeOf(a.execute)).toBeUndefined();
-    expect(await t.db.auditEvent.count({ where: { kind: "bursr_fee_deferred" } })).toBe(1);
+    const waived = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee_waived" } });
+    expect(waived.message).toBe("Bursr didn't take its fee on paying Kemi in naira (Weekly pay) because it would have gone over your weekly limit.");
     expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
   });
 });

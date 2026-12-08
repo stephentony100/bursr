@@ -35,7 +35,7 @@ import {
 import { isRateLimited, LinqError } from "./linq";
 import { rampProvider } from "./ramp-orders";
 import type { OffRampOrder } from "./ramp";
-import { BURSR_FEE_ADDRESS, claimSuiSetupFee, LINQ_WINDOW_MS, linqOrderFresh, linqOrderKey, orderPays, nairaBankFor, savedLinqOrder, suiEarningsAddress, suiNairaFees, withLinqSlot, type LinqOrderSaved } from "./sui-naira";
+import { BURSR_FEE_ADDRESS, claimSuiSetupFee, keptNairaQuote, LINQ_WINDOW_MS, linqOrderFresh, linqOrderKey, orderPays, nairaBankFor, savedLinqOrder, suiEarningsAddress, suiNairaFees, withLinqSlot, type LinqOrderSaved } from "./sui-naira";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import {
@@ -555,9 +555,9 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   const bank = nairaBankFor(payout, provider);
   if (!bank) throw new Error(`${item.payeeName}'s bank isn't one Bursr can pay yet.`);
   const usdc = suiUsdcToken();
-  let shown: { ngnKobo?: string } = {};
+  let shown: { ngnKobo?: string; askedIn?: string } = {};
   try {
-    shown = item.quote ? (JSON.parse(item.quote) as { ngnKobo?: string }) : {};
+    shown = item.quote ? (JSON.parse(item.quote) as { ngnKobo?: string; askedIn?: string }) : {};
   } catch {
     /* no naira on record: the dollars are paid */
   }
@@ -570,7 +570,8 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
       : item.kind === "wages" && payee?.recurring?.amountNgn
         ? BigInt(payee.recurring.amountNgn)
         : null;
-  if (ngn === null && item.kind === "one_off") throw new Error("This payment's naira amount isn't on record, so it can't be paid as it is. Ask for it again in naira.");
+  // Asked for in naira: only ever paid as that naira. (A one-off or invoice asked in dollars is paid as exactly those dollars.)
+  if (ngn === null && shown.askedIn === "ngn") throw new Error("This payment's naira amount isn't on record, so it can't be paid as it is. Ask for it again in naira.");
   const units = rescale(BigInt(item.amountUsd), USD_DECIMALS, usdc.decimals);
   if (ngn === null && (units <= 0n || units % 10_000n !== 0n)) throw new Error("This payment isn't in whole cents, which the naira service needs.");
   if (ngn !== null && ngn <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
@@ -794,15 +795,10 @@ async function applyNewRate(db: PrismaClient, rate: RateChange) {
   for (const p of parked) {
     const planned = PayoutSchema.nullable().safeParse(JSON.parse(p.payout));
     if (!payee || !planned.success || !planned.data || !samePayout(payee.payout, planned.data) || isOnPayoutHold(payee, new Date())) continue;
-    // A naira order the agent saved for it (lib/pay.ts) stays with it: the agent asks the vault about its key first.
-    let kept: Record<string, unknown> = {};
-    try {
-      const old = p.quote ? (JSON.parse(p.quote) as Record<string, unknown>) : {};
-      kept = old.linq ? { linq: old.linq } : {};
-    } catch {
-      /* nothing to keep */
-    }
-    const quote = JSON.stringify({ ...priced, ...kept });
+    // The naira orders saved for it (the agent's and the owner's) stay with it: their keys move on only after the vault
+    // says they are unused (lib/pay.ts payNaira, moveOwnerKey). Only the price is new.
+    const slots = JSON.parse(keptNairaQuote(p.quote, { keepOrders: true, keepNaira: false }) ?? "{}") as Record<string, unknown>;
+    const quote = JSON.stringify({ ...priced, ...slots });
     const { count } = await db.planItem.updateMany({
       where: { ...where, id: p.id, payout: p.payout },
       data: { payStatus: "planned", payCode: null, payReason: null, retryAt: null, neededUsd: null, amountUsd: rate.priceUsd.toString(), quote },

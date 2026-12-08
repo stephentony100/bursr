@@ -217,7 +217,7 @@ export function keptNairaQuote(quoteJson: string | null | undefined, { keepOrder
     return null;
   }
   const kept: Record<string, unknown> = {};
-  if (keepNaira && typeof q.ngnKobo === "string") for (const k of ["amountIn", "minAmountIn", "amountOut", "withdrawFee", "timeEstimateSec", "at", "rate", "ngnKobo"]) if (k in q) kept[k] = q[k];
+  if (keepNaira && typeof q.ngnKobo === "string") for (const k of ["amountIn", "minAmountIn", "amountOut", "withdrawFee", "timeEstimateSec", "at", "rate", "ngnKobo", "askedIn"]) if (k in q) kept[k] = q[k];
   if (keepOrders) for (const k of ["linq", "ownerLinq"] as const) if (q[k]) kept[k] = q[k];
   return Object.keys(kept).length ? JSON.stringify(kept) : null;
 }

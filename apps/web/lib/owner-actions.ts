@@ -286,9 +286,12 @@ export async function updatePayeeDetails(
     } else if (naira !== null && nairaRate !== null) {
       const quote = nairaQuote(naira, nairaRate, business.rules.treasury.decimals, now);
       const amountUsd = rescale(BigInt(quote.amountIn), business.rules.treasury.decimals, USD_DECIMALS);
+      // Its key stays, and so do the naira orders saved under it: an order for the old naira is never paid, and the key
+      // moves on only after the wallet says it is unused (lib/pay.ts payNaira, lib/sui-owner.ts moveOwnerKey).
+      const slots = JSON.parse(keptNairaQuote(item.quote, { keepOrders: true, keepNaira: false }) ?? "{}") as Record<string, unknown>;
       await db.planItem.update({
         where: { id: item.id },
-        data: { amountUsd: amountUsd.toString(), payeeName: input.name.trim(), quote: JSON.stringify(quote), neededUsd: null, quoteError: null, retryAt: null, attempts: { increment: 1 } },
+        data: { amountUsd: amountUsd.toString(), payeeName: input.name.trim(), quote: JSON.stringify({ ...quote, ...slots }), neededUsd: null, quoteError: null, retryAt: null },
       });
       await audit(db, owner, "plan_item_updated", `${input.name}'s waiting ${item.forWhat.toLowerCase()} is now ${formatNaira(naira)} (${formatUsd(amountUsd)} at today's rate)`, { itemId: item.id });
     } else if (item.amountUsd !== input.recurring.amountUsd || item.payeeName !== input.name.trim()) {
@@ -427,13 +430,17 @@ async function notPaidAfterAll<T extends { id: string; payStatus: string; payeeN
  * the current one was used (an unclear last try that went through), so it is never paid twice. `account` is for tests.
  */
 export async function retryPayment(db: PrismaClient, owner: OwnerSession, itemId: string, amountUsd?: bigint, opts: { account?: AgentAccount } = {}) {
-  await assertOwner(db, owner);
+  const business = await assertOwner(db, owner);
   const item = await db.planItem.findUnique({ where: { id: itemId }, include: { plan: true } });
   if (!item || item.placement !== "in" || !["failed", "refunded", "waiting"].includes(item.payStatus)) throw new Error("This payment can't be tried again.");
   if (isSuiOwnerCode(item.payCode)) throw new Error("Use 'Pay it yourself' for this one.");
   // Delivered to details other than the saved ones (lib/pay.ts DELIVERY_MISMATCH): never tried again.
   if (item.payCode === "delivery_mismatch") throw new Error("This payment went to different details than the ones you saved, so it can't be tried again. Check this person's details, then add a new payment.");
   if (amountUsd !== undefined && amountUsd <= 0n) throw new Error("The amount must be more than zero.");
+  // Sui: someone paid in naira is owed naira, so a new dollar amount would be a guess at their pay.
+  if (amountUsd !== undefined && business.rules.treasury.chain === "sui" && isNairaPayout(PayoutSchema.nullable().parse(JSON.parse(item.payout)))) {
+    throw new Error("They're paid in naira, so a new amount in dollars can't be used here. Change their naira pay instead.");
+  }
   // Only a set-up vault ("sui", not "sui-pending") can have paid anything.
   if (item.payStatus !== "refunded" && (await getAccountRecord(db))?.backend === "sui") {
     // Loaded here: lib/pay.ts and the account reach back into this file through lib/plans.ts and lib/store.ts.
@@ -690,7 +697,8 @@ export async function requestOneOffPayment(
     const q = nairaQuote(input.naira.ngnKobo, input.naira.koboPerUsd, business.rules.treasury.decimals);
     // The dollars are the naira at that rate, worked out here, never taken on trust.
     if (rescale(BigInt(q.amountIn), business.rules.treasury.decimals, USD_DECIMALS) !== input.amountUsd) throw new Error("The amount changed. Ask again.");
-    quote = JSON.stringify(q);
+    // Asked in naira: it is only ever paid as this naira, never as dollars (lib/sui-owner.ts pay_naira_owner).
+    quote = JSON.stringify({ ...q, askedIn: "ngn" });
   }
   const forWhat = input.early?.forWhat ?? (input.note.trim().slice(0, 80) || "One-off payment");
   const now = new Date();

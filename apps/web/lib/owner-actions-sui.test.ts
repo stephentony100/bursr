@@ -3,7 +3,7 @@ import type { Payout } from "./domain";
 import { telegramOwnerSession } from "./owner";
 import { adminStats } from "./admin";
 import { needsYou } from "./agent/view";
-import { addPayee, changePayout, letAgentTryAgain, markPaidOutside, NotOwnerError, policyNeedsSigning, requestOneOffPayment, skipOwnerPayment, updatePayeeDetails } from "./owner-actions";
+import { addPayee, changePayout, letAgentTryAgain, markPaidOutside, NotOwnerError, policyNeedsSigning, requestOneOffPayment, retryPayment, skipOwnerPayment, updatePayeeDetails } from "./owner-actions";
 import { NAIRA_BANK } from "./naira-payee";
 import { getPayee } from "./store";
 import { dueKeyTaken, handledDueKeys, handledInvoiceIds } from "./plans";
@@ -267,18 +267,31 @@ describe("pay fixed in naira (Sui edition)", () => {
     expect((await getPayee(t.db, id))!.recurring).toEqual({ amountUsd: "50000000", every: "week" });
   });
 
-  it("a new naira amount prices waiting pay again at today's rate; the same naira leaves it as planned", async () => {
+  it("a new naira amount prices waiting pay again at today's rate (same key, naira orders kept); the same naira leaves it as planned", async () => {
     const id = await addKemi();
+    // A naira order the agent asked for under this payment's key, and one the owner's approval made.
+    const linq = { key: "k:linq", requestedAt: "2026-12-09T09:00:00.000Z", order: { id: "ord_1", accountNumber: "0123456789" } };
+    const ownerLinq = { key: "k:owner:0", requestedAt: "2026-12-09T09:01:00.000Z" };
     const item = await t.db.planItem.create({
-      data: { planId, kind: "wages", payeeId: id, payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: "48340000", payout: JSON.stringify(naira), placement: "in", payStatus: "waiting", payCode: "funds" },
+      data: { planId, kind: "wages", payeeId: id, payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: "48340000", payout: JSON.stringify(naira), placement: "in", payStatus: "waiting", payCode: "funds", quote: JSON.stringify({ ngnKobo: "8000000", rate: "165500", linq, ownerLinq }) },
     });
     await updatePayeeDetails(t.db, owner, id, { name: "Kemi", category: "staff", prices: [], recurring: weeklyNgn("8000000") }, NOW);
     expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ amountUsd: "48340000", attempts: 0 });
     expect((await getPayee(t.db, id))!.recurring!.amountUsd).toBe("50000000");
     await updatePayeeDetails(t.db, owner, id, { name: "Kemi", category: "staff", prices: [], recurring: weeklyNgn("9600000") }, NOW);
     const after = await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } });
-    expect(after).toMatchObject({ amountUsd: "60000000", attempts: 1 });
-    expect(JSON.parse(after.quote!)).toMatchObject({ rate: "160000", ngnKobo: "9600000" });
+    // The key doesn't move here: an order for the old naira is never paid, and the key moves only after the wallet's check.
+    expect(after).toMatchObject({ amountUsd: "60000000", attempts: 0 });
+    expect(JSON.parse(after.quote!)).toEqual(expect.objectContaining({ rate: "160000", ngnKobo: "9600000", linq, ownerLinq }));
+  });
+
+  it("'Try again' with a new dollar amount on a payment in naira is refused: their naira pay is changed instead", async () => {
+    const id = await addKemi();
+    const item = await t.db.planItem.create({
+      data: { planId, kind: "wages", payeeId: id, payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: "50000000", payout: JSON.stringify(naira), placement: "in", payStatus: "failed", payCode: "final", quote: JSON.stringify({ ngnKobo: "8000000", rate: "160000" }) },
+    });
+    await expect(retryPayment(t.db, owner, item.id, 60n * M)).rejects.toThrow("They're paid in naira, so a new amount in dollars can't be used here. Change their naira pay instead.");
+    expect(await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "failed", amountUsd: "50000000", attempts: 0 });
   });
 
   it("an older record with dollar pay can be edited without touching its pay; changing the pay asks for naira", async () => {
@@ -302,8 +315,11 @@ describe("pay fixed in naira (Sui edition)", () => {
   it("a one-off asked in naira keeps the naira and the rate; the dollars must be the naira at that rate", async () => {
     const id = await addKemi();
     const { itemId } = await requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 31_250_000n, note: "Bonus", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } });
-    expect(JSON.parse((await t.db.planItem.findUniqueOrThrow({ where: { id: itemId } })).quote!)).toMatchObject({ ngnKobo: "5000000", rate: "160000", amountIn: "31250000" });
+    expect(JSON.parse((await t.db.planItem.findUniqueOrThrow({ where: { id: itemId } })).quote!)).toMatchObject({ ngnKobo: "5000000", rate: "160000", amountIn: "31250000", askedIn: "ngn" });
     await expect(requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 1_000_000n, note: "Bonus", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } })).rejects.toThrow(/changed/);
+    // A dollar one-off to the same person is marked as nothing: it is paid as exactly its dollars.
+    const dollars = await requestOneOffPayment(t.db, owner, { payeeId: id, amountUsd: 20_000_000n, note: "Repairs" });
+    expect((await t.db.planItem.findUniqueOrThrow({ where: { id: dollars.itemId } })).quote).toBeNull();
     await expect(requestOneOffPayment(t.db, owner, { payeeId: "p_cy", amountUsd: 31_250_000n, note: "x", naira: { ngnKobo: 5_000_000n, koboPerUsd: 160_000n } })).rejects.toThrow(/isn't paid in naira/);
   });
 

@@ -26,6 +26,8 @@ export interface PayoutQuote {
   rate?: string;
   /** Sui, pay fixed in naira: the naira it pays, in kobo. */
   ngnKobo?: string;
+  /** Sui: the owner asked for this payment in naira (a chat one-off "Pay Ada ₦50,000"): it is only ever paid in naira. */
+  askedIn?: "ngn";
 }
 
 export type QuoteResult = { ok: true; quote: PayoutQuote } | { ok: false; reason: string };

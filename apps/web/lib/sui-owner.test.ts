@@ -1515,14 +1515,15 @@ describe("rate_update: naira pay whose rate moved past the signed ceiling", () =
     const stale = await parkedForRate({ dueKey: `${ids.chi}@2026-11-30`, payout: JSON.stringify({ token: NAIRA_BANK, address: "058:9999999999", memo: "CHI OKAFOR" }) });
     // A naira order the agent saved on it is kept with it (the agent asks the vault about its key before anything else).
     const linq = { key: `${item.id}:linq`, requestedAt: "2026-12-09T09:00:00.000Z" };
-    await t.db.planItem.update({ where: { id: item.id }, data: { quote: JSON.stringify({ linq }) } });
+    const ownerLinq = { key: `${item.id}:owner:0`, requestedAt: "2026-12-09T09:01:00.000Z" };
+    await t.db.planItem.update({ where: { id: item.id }, data: { quote: JSON.stringify({ linq, ownerLinq }) } });
     rate.koboPerUsd = 150_000n;
     const p = await prepareSuiOwnerTx(t.db, owner, "rate_update", { itemId: item.id });
     h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
     await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
     const back = await t.db.planItem.findUniqueOrThrow({ where: { id: item.id } });
     expect(back).toMatchObject({ payStatus: "planned", payCode: null });
-    expect(JSON.parse(back.quote!)).toMatchObject({ ngnKobo: "24000000", linq });
+    expect(JSON.parse(back.quote!)).toMatchObject({ ngnKobo: "24000000", linq, ownerLinq });
     expect(await t.db.planItem.findUniqueOrThrow({ where: { id: stale.id } })).toMatchObject({ payStatus: "waiting", payCode: "owner:rate" });
   });
 
@@ -1738,7 +1739,7 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
         ramp.orders.push(p);
         const first = byKey.get(p.orderId) ?? p;
         byKey.set(p.orderId, first);
-        return { depositAddress: "0x" + first.bank.accountNumber.slice(-2).repeat(32), providerOrderId: `ord_${p.orderId}`, usdMicros: 31_260_000n, ngnKobo: first.ngnKobo, koboPerUsd: 159_950n };
+        return { depositAddress: "0x" + first.bank.accountNumber.slice(-2).repeat(32), providerOrderId: `ord_${p.orderId}`, usdMicros: first.exactNgn ? 31_260_000n : first.usdMicros, ngnKobo: first.ngnKobo, koboPerUsd: 159_950n };
       },
     };
   });
@@ -1808,10 +1809,20 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     expect((await setupSetting())?.value).toBe(a.id);
   });
 
-  it("a one-off whose naira isn't on record is never paid as dollars", async () => {
-    const item = await oneOff({ quote: null });
+  it("a one-off asked for in naira whose naira isn't on record is never paid as dollars", async () => {
+    const item = await oneOff({ quote: JSON.stringify({ askedIn: "ngn" }) });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id })).rejects.toThrow(/naira amount isn't on record/);
     expect(ramp.orders).toHaveLength(0);
     expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:naira" });
+  });
+
+  it("a one-off asked for in dollars ('Pay Chi $31.25', an invite's one-off) is paid as exactly those dollars", async () => {
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+    const item = await oneOff({ quote: null });
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+    expect(ramp.orders).toEqual([expect.objectContaining({ orderId: `${item.id}:owner:0:058:0123456789:u31250000`, exactNgn: false, usdMicros: 31_250_000n })]);
+    const built = decode(p);
+    expect(built.calls.map((c) => c.fn)).toEqual(["owner_pay"]);
+    expect(u64(built.pure(built.calls[0].args[3]))).toBe(31_250_000n);
   });
 });

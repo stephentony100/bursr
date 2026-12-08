@@ -416,10 +416,10 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
       console.warn(`[bursar] no Bursr fee on the naira payout ${item.id}: Bursr's fee address isn't on the wallet's signed list yet.`);
       return;
     }
-    // Once per payment: a fee already taken (or left for later) is never taken again.
+    // Once per payment: a fee already taken (or waived) is never taken again.
     const itemRef = `"itemId":${JSON.stringify(item.id)}`;
-    if (await db.auditEvent.findFirst({ where: { kind: { in: ["bursr_fee", "bursr_fee_deferred"] }, data: { contains: itemRef } }, select: { id: true } })) return;
-    // The week's limit counts the fee too: if it would go over, the payout stands and the fee waits (never the other way round).
+    if (await db.auditEvent.findFirst({ where: { kind: { in: ["bursr_fee", "bursr_fee_waived"] }, data: { contains: itemRef } }, select: { id: true } })) return;
+    // The week's limit counts the fee too: if it would go over, the payout stands and Bursr waives its fee on it (never the other way round).
     let fees = await suiNairaFees(db, item.id, paidUnits, { claim: false });
     if (fees.totalMicros <= 0n) return;
     const business = await getBusiness(db);
@@ -427,9 +427,9 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
     if (business && usage.spentThisWeekUsd + fees.totalMicros > BigInt(business.rules.weeklyCapUsd)) {
       await db.auditEvent.create({
         data: {
-          kind: "bursr_fee_deferred",
+          kind: "bursr_fee_waived",
           actor: "agent",
-          message: `Bursr's fee for paying ${item.payeeName} in naira (${item.forWhat}) would go over your weekly limit, so it wasn't taken now.`,
+          message: `Bursr didn't take its fee on paying ${item.payeeName} in naira (${item.forWhat}) because it would have gone over your weekly limit.`,
           data: JSON.stringify({ itemId: item.id, feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString() }),
         },
       });
