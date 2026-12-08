@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { readEnv } from "@/lib/env";
 import { linqChain, verifyLinqSignature } from "@/lib/linq";
 import { applyLinqOnrampUpdate, applyLinqUpdate, returnRefunds } from "@/lib/ramp-orders";
+import { applySuiCashOutUpdate } from "@/lib/sui-cash-out";
 import { applySuiLinqUpdate, isSuiLinqOrder } from "@/lib/sui-naira";
 
 // Linq's webhooks for cash-out and naira-in orders (order.processing,
@@ -28,9 +29,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Bad event" }, { status: 400 });
   }
   try {
-    // Sui edition (the event says Sui, or the order is a Sui naira payout): only the Sui handler. A failed Sui payout
-    // is refunded by Linq straight to the business's vault, so the Stellar refund path never runs for it.
+    // Sui edition (the event says Sui, or the order is a Sui cash-out or naira payout): only the Sui handlers. A failed
+    // Sui payout is refunded by Linq straight to the business's vault, so the Stellar refund path never runs for it.
     if (linqChain(parsed.chain ?? undefined) === "sui" || (await isSuiLinqOrder(db(), parsed.orderId))) {
+      await applySuiCashOutUpdate(db(), parsed.orderId, parsed.status, parsed.event);
       await applySuiLinqUpdate(db(), parsed.orderId, parsed.status, parsed.event);
       return NextResponse.json({ ok: true });
     }

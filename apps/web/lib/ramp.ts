@@ -83,6 +83,8 @@ export interface RampProvider {
   startOffRamp(p: OffRampRequest): Promise<OffRampOrder>;
   /** The name on a bank account, so the owner sees who they're paying before they confirm. */
   accountName(bankCode: string, accountNumber: string): Promise<string>;
+  /** A cash-out order's status at the provider (Linq's words, e.g. "initiated"), asked right before the vault pays it. None in practice. */
+  orderStatus?(providerOrderId: string): Promise<string>;
 }
 
 /** Naira for a USD amount. Naira in rounds up (the owner pays enough), naira out rounds down. */
@@ -222,6 +224,9 @@ export function makeLinqRamp(linq: LinqClient, chain: RampChain = "stellar"): Ra
     async accountName(bankCode, accountNumber) {
       checkAccountNumber(accountNumber);
       return linq.verifyBank(bankCode, accountNumber);
+    },
+    async orderStatus(providerOrderId) {
+      return (await linq.status(providerOrderId)).status;
     },
   };
 }

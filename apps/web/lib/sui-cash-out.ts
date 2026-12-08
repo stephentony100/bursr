@@ -8,10 +8,14 @@ import { formatNgn, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type BankA
 import { rampProvider, type RampOrderView } from "./ramp-orders";
 import { readVault, transactionStatus, type SuiTxStatus } from "./sui";
 import {
-  applySuiCashOutUpdate,
+  creditSuiFee,
+  FEE_CREDITED,
   LINQ_WINDOW_MS,
   linqOrderKey,
+  linqOutcome,
   releaseSuiSetupFee,
+  returnSuiFeeCredit,
+  settleSuiFeeCredit,
   SUI_CASH_OUT,
   suiEarningsAddress,
   suiNairaFees,
@@ -19,6 +23,7 @@ import {
 } from "./sui-naira";
 import { SUI_VAULT_ERRORS } from "./sui-vault";
 import { getAccountRecord, getBusiness } from "./store";
+import { scoped } from "./tenant";
 
 // Sui edition: the owner cashes out from the Bursr wallet to their own Nigerian
 // bank account through the naira provider (Linq). No owner-only imports: the
@@ -34,14 +39,16 @@ import { getAccountRecord, getBusiness } from "./store";
 //               -> the network can't say: stays "paying" with "@"; settleSuiCashOuts asks again
 //               -> refused or never ran: back                      -> "quoted" (or "expired")
 //     -> Linq: the naira reached the bank -> "done"; the payout failed and the USDC comes back to the vault (the
-//        agent's sweep pulls it in) -> "refunded"; Linq never saw the money in time -> "failed" (lib/sui-naira.ts)
+//        agent's sweep pulls it in) -> "refunded", and Bursr's fee on it becomes credit; Linq never saw the money in
+//        time -> "failed" (applySuiCashOutUpdate; a send not yet confirmed is settled first)
 //     -> too old to send (Linq's 10-minute window less a minute)   -> "expired"
 //
 // One approval sends the cash-out (owner_pay to Linq's deposit address, key "ramp:<order id>") and Bursr's fee
 // (owner_pay to BURSR_SUI_EARNINGS_ADDRESS, key "ramp-fee:<order id>"): each key pays once on the vault, so neither
 // can be paid twice. Bursr's one-time setup fee is the same claim as on naira payouts (lib/sui-naira.ts), held as
-// "ramp:<order id>", so it is taken once across cash-outs and payouts. Every change is conditional on the state before
-// it. Amounts are integers: Sui USDC units (6 decimals, the same as micro-dollars) and kobo.
+// "ramp:<order id>", so it is taken once across cash-outs and payouts; so is the fee credit it uses (lib/sui-naira.ts),
+// given back whenever the cash-out certainly wasn't sent. Every change is conditional on the state before it. Amounts
+// are integers: Sui USDC units (6 decimals, the same as micro-dollars) and kobo.
 
 /** Linq's order is sent to only while younger than this: its 10-minute deposit window less a minute. */
 export const CASH_OUT_SEND_BY_MS = LINQ_WINDOW_MS - 60_000;
@@ -60,8 +67,11 @@ export const CASH_OUT_NOT_HERE = "Cashing out to a bank isn't available here yet
 export const CASH_OUT_EXPIRED = "This cash-out's quote ran out of time, so nothing was sent. Start again for a fresh one.";
 const NOT_FOUND = "That cash-out wasn't found. Start again.";
 
-/** A Sui cash-out as the screens show it: the Stellar view's shape, plus Bursr's fees together. */
-export type SuiCashOutView = RampOrderView & { feeTotal: string | null };
+/**
+ * A Sui cash-out as the screens show it: the Stellar view's shape, plus Bursr's fees together, the fee credit used,
+ * when the owner can still confirm it, and whether its sending is still being checked.
+ */
+export type SuiCashOutView = RampOrderView & { feeTotal: string | null; creditUsed: string | null; confirmBy: string; checking: boolean };
 
 type Order = NonNullable<Awaited<ReturnType<PrismaClient["rampOrder"]["findFirst"]>>>;
 
@@ -73,6 +83,7 @@ function usdText(micros: bigint): string {
 export function suiCashOutView(o: Order): SuiCashOutView {
   const usd = BigInt(o.usdMicros);
   const fees = BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros);
+  const credit = BigInt(o.creditUsedMicros);
   return {
     id: o.id,
     kind: "off",
@@ -88,11 +99,22 @@ export function suiCashOutView(o: Order): SuiCashOutView {
     fee: null,
     bursrFee: BigInt(o.bursrFeeMicros) > 0n ? usdText(BigInt(o.bursrFeeMicros)) : null,
     setupFee: BigInt(o.setupFeeMicros) > 0n ? usdText(BigInt(o.setupFeeMicros)) : null,
-    total: usdText(usd + fees),
+    total: usdText(usd + fees - credit),
     feeTotal: fees > 0n ? usdText(fees) : null,
+    creditUsed: credit > 0n ? usdText(credit) : null,
     expiresAt: o.expiresAt.toISOString(),
+    // An approval is prepared only until a minute before Linq's order can no longer take the money.
+    confirmBy: new Date(o.createdAt.getTime() + CASH_OUT_SEND_BY_MS - MIN_LEFT_MS).toISOString(),
+    checking: o.status === "paying" && Boolean(o.txHash?.includes("@")),
     txHash: o.txHash && !o.txHash.includes("@") && o.txHash !== CASH_OUT_ALREADY_PAID ? o.txHash : null,
   };
+}
+
+/** A cash-out's receipt for people: its transaction's digest, or "already paid" (an earlier send went through); never the raw reference. */
+export function cashOutReceipt(txHash: string | null): string | null {
+  if (!txHash) return null;
+  if (txHash === CASH_OUT_ALREADY_PAID) return "already paid";
+  return txHash.split("@")[0];
 }
 
 /** Bursr's fees on a cash-out of `units` (none when its earnings address isn't set); the setup fee only looked at, never claimed. */
@@ -265,16 +287,33 @@ export async function releaseSuiCashOut(db: PrismaClient, orderId: string, claim
   if (!order) return false;
   const { count } = await db.rampOrder.updateMany({
     where: { id: orderId, kind: SUI_CASH_OUT, status: "approving", reference: claimRef },
-    data: { status: tooOld(order, now, MIN_LEFT_MS) ? "expired" : "quoted", reference: null },
+    data: { status: tooOld(order, now, MIN_LEFT_MS) ? "expired" : "quoted", reference: null, creditUsedMicros: "0" },
   });
-  if (count === 1) await releaseSuiSetupFee(db, cashOutSetupClaim(orderId));
+  if (count === 1) await giveBack(db, order);
   return count === 1;
 }
 
+/** Certainly not sent: its setup fee claim and the fee credit it held are free again. */
+async function giveBack(db: PrismaClient, order: Order) {
+  await releaseSuiSetupFee(db, cashOutSetupClaim(order.id));
+  await returnSuiFeeCredit(db, order.businessId, cashOutSetupClaim(order.id));
+}
+
+/** The naira service's order is no longer open (not "initiated"): it can't take this money; nothing is sent, and it's over. */
+async function closeSuiCashOut(db: PrismaClient, order: Order, claimRef: string) {
+  const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "approving", reference: claimRef }, data: { status: "expired", reference: null, creditUsedMicros: "0" } });
+  if (count === 1) await giveBack(db, order);
+}
+
+export const LINQ_NO_ANSWER = "Linq didn't answer. Try again.";
+export const CASH_OUT_CLOSED = "The naira service's order isn't open any more, so nothing was sent. Start again for a fresh one.";
+
 /**
- * Right before sending: the approval still holds the cash-out and Linq's order is still young enough to take the money
- * (less than 9 minutes old). Its transaction's `<digest>@<maxEpoch>` goes on the order first, so from now on only the
- * network decides. True, or the error to show (the cash-out is then released).
+ * Right before sending: the approval still holds the cash-out, Linq's order is still young enough to take the money
+ * (less than 9 minutes old), and Linq itself, asked once, says the order is still "initiated" (waiting for the money).
+ * Its transaction's `<digest>@<maxEpoch>` goes on the order first, so from now on only the network decides. True, or
+ * the error to show (the cash-out is then released: back to the owner if Linq didn't answer, over if its order isn't
+ * open any more).
  */
 export async function markSuiCashOutSending(db: PrismaClient, orderId: string, claimRef: string, txRef: string, now = new Date()): Promise<true | Error> {
   const order = await db.rampOrder.findFirst({ where: { id: orderId, kind: SUI_CASH_OUT } });
@@ -282,6 +321,21 @@ export async function markSuiCashOutSending(db: PrismaClient, orderId: string, c
   if (tooOld(order, now)) {
     await releaseSuiCashOut(db, orderId, claimRef, now);
     return new RampError(CASH_OUT_EXPIRED);
+  }
+  if (order.provider === "linq" && order.providerOrderId) {
+    let status: string;
+    try {
+      const provider = rampProvider();
+      if (!provider?.orderStatus) throw new Error("no status check");
+      status = (await provider.orderStatus(order.providerOrderId)).trim();
+    } catch {
+      await releaseSuiCashOut(db, orderId, claimRef, now);
+      return new RampError(LINQ_NO_ANSWER);
+    }
+    if (status !== "initiated") {
+      await closeSuiCashOut(db, order, claimRef);
+      return new RampError(CASH_OUT_CLOSED);
+    }
   }
   const { count } = await db.rampOrder.updateMany({ where: { id: orderId, kind: SUI_CASH_OUT, status: "approving", reference: claimRef }, data: { status: "paying", reference: null, txHash: txRef } });
   return count === 1 ? true : new RampError("This confirmation ran out of time. Please press the button again.");
@@ -301,7 +355,9 @@ export async function recordSuiCashOutSent(db: PrismaClient, orderId: string, fr
     data: { status: order.provider === "practice" ? "done" : "paying", txHash: digest, reference: null },
   });
   if (count === 0) return false;
+  await settleSuiFeeCredit(db, order.businessId, cashOutSetupClaim(order.id));
   const fees = BigInt(order.bursrFeeMicros) + BigInt(order.setupFeeMicros);
+  const credit = BigInt(order.creditUsedMicros);
   await db.auditEvent.create({
     data: {
       businessId: order.businessId,
@@ -309,7 +365,8 @@ export async function recordSuiCashOutSent(db: PrismaClient, orderId: string, fr
       actor,
       message:
         `You cashed out ${formatNaira(BigInt(order.ngnKobo))} (${formatUsd(BigInt(order.usdMicros))}) to your ${order.bankName ?? "bank"} account` +
-        `${order.accountName ? ` (${order.accountName})` : ""}${fees > 0n ? `, with Bursr's fee of ${formatUsd(fees)}` : ""}${order.provider === "practice" ? " (practice)" : ""}.`,
+        `${order.accountName ? ` (${order.accountName})` : ""}${fees > 0n ? `, with Bursr's fee of ${formatUsd(fees)}${credit > 0n ? ` (${formatUsd(credit)} credit used)` : ""}` : ""}` +
+        `${order.provider === "practice" ? " (practice)" : ""}.`,
       data: JSON.stringify({ orderId, digest }),
     },
   });
@@ -322,9 +379,9 @@ export async function suiCashOutNotSent(db: PrismaClient, orderId: string, txRef
   if (!order) return false;
   const { count } = await db.rampOrder.updateMany({
     where: { id: orderId, kind: SUI_CASH_OUT, status: "paying", txHash: txRef },
-    data: { status: tooOld(order, now, MIN_LEFT_MS) ? "expired" : "quoted", txHash: null },
+    data: { status: tooOld(order, now, MIN_LEFT_MS) ? "expired" : "quoted", txHash: null, creditUsedMicros: "0" },
   });
-  if (count === 1) await releaseSuiSetupFee(db, cashOutSetupClaim(orderId));
+  if (count === 1) await giveBack(db, order);
   return count === 1;
 }
 
@@ -339,8 +396,8 @@ export async function settleSuiCashOuts(
   { orderId, now = new Date(), status = transactionStatus }: { orderId?: string; now?: Date; status?: typeof transactionStatus } = {},
 ): Promise<void> {
   const rows = await db.rampOrder.findMany({ where: { kind: SUI_CASH_OUT, status: { in: ["quoted", "approving", "paying"] }, ...(orderId ? { id: orderId } : {}) } });
-  const actor = rows.length ? ((await db.business.findFirst({ select: { ownerAccountId: true } }))?.ownerAccountId ?? "owner") : "owner";
   for (const o of rows) {
+    const actor = (await db.business.findFirst({ where: { id: o.businessId }, select: { ownerAccountId: true } }))?.ownerAccountId ?? "owner";
     if (o.status === "quoted") {
       if (tooOld(o, now)) await db.rampOrder.updateMany({ where: { id: o.id, status: "quoted" }, data: { status: "expired" } });
       continue;
@@ -383,7 +440,7 @@ export async function refreshSuiCashOuts(
   for (const o of open) {
     try {
       const st = await ask(o.providerOrderId!);
-      await applySuiCashOutUpdate(db, o.providerOrderId!, st.status);
+      await applySuiCashOutUpdate(db, o.providerOrderId!, st.status, undefined, { status });
     } catch (e) {
       console.error("[bursar] Linq cash-out status check", e);
     }
@@ -395,4 +452,47 @@ export async function suiCashOutStatus(db: PrismaClient, orderId: string, opts: 
   await refreshSuiCashOuts(db, opts).catch((e) => console.error("[bursar] Sui cash-out refresh", e));
   const o = await db.rampOrder.findFirst({ where: { id: orderId, kind: SUI_CASH_OUT } });
   return o ? suiCashOutView(o) : null;
+}
+
+/**
+ * Linq's word on the owner's cash-out (its webhook, `db` unscoped, or the status check), mapped like a payout
+ * (linqOutcome): the naira reached their bank (done); the bank payout failed and Linq sends the USDC back to the vault,
+ * where the agent's sweep pulls it into the balance (refunded: Bursr's fee on it becomes credit on the next payout); or
+ * Linq never saw the money in time (failed). Only an order still "paying" moves, once. A send the network hadn't
+ * confirmed is settled first (lib/sui.ts transactionStatus): if it never happened, the order goes back (its setup fee
+ * claim and credit freed) and Linq's word isn't applied; while the network can't say, nothing moves.
+ */
+export async function applySuiCashOutUpdate(
+  anyDb: PrismaClient,
+  linqOrderId: string,
+  status: string,
+  event?: string,
+  { status: txStatus = transactionStatus }: { status?: typeof transactionStatus } = {},
+): Promise<void> {
+  const o = linqOutcome(status, event);
+  if (o.state === "pending") return;
+  const found = await anyDb.rampOrder.findFirst({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } });
+  if (!found || found.status !== "paying") return;
+  // The business's own client from here: its settings (the setup fee claim) are kept per business.
+  const db = scoped(anyDb, found.businessId);
+  let order: Order | null = found;
+  if (order.txHash?.includes("@")) {
+    await settleSuiCashOuts(db, { orderId: order.id, status: txStatus });
+    order = await db.rampOrder.findFirst({ where: { id: order.id } });
+    if (!order || order.status !== "paying" || order.txHash?.includes("@")) return;
+  }
+  const next = o.state === "done" ? "done" : o.state === "refunded" ? "refunded" : "failed";
+  const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" }, data: { status: next } });
+  if (count === 0) return;
+  const credited = next === "refunded" && (await creditSuiFee(db, order.businessId, cashOutSetupClaim(order.id), BigInt(order.bursrFeeMicros) + BigInt(order.setupFeeMicros)));
+  const ngn = formatNaira(BigInt(order.ngnKobo));
+  const message =
+    next === "done"
+      ? `${ngn} reached your ${order.bankName ? `${order.bankName} account` : "bank"}${order.accountName ? ` (${order.accountName})` : ""}.`
+      : next === "refunded"
+        ? `Cashing out ${ngn} didn't reach your bank: the bank payout failed. The money is back in your wallet.${credited ? ` ${FEE_CREDITED}` : ""}`
+        : `Cashing out ${ngn} didn't go through: the naira service didn't see the money in time. Any money it sends back goes into your Bursr wallet.`;
+  await db.auditEvent.create({
+    data: { businessId: order.businessId, kind: "sui_cash_out_update", actor: "linq", message, data: JSON.stringify({ orderId: order.id, linqOrderId, status, credited }) },
+  });
 }

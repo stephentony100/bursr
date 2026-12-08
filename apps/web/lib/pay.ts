@@ -39,6 +39,13 @@ import {
   LINQ_REF,
   LINQ_WINDOW_MS,
   claimSuiSetupFee,
+  creditSuiPayoutFee,
+  FEE_CREDITED,
+  returnSuiFeeCredit,
+  settleSuiFeeCredit,
+  suiFeeCredit,
+  suiFeeWords,
+  takeSuiFeeCredit,
   linqOrderFresh,
   linqOrderKey,
   nairaBankFor,
@@ -423,8 +430,12 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
     let fees = await suiNairaFees(db, item.id, paidUnits, { claim: false });
     if (fees.totalMicros <= 0n) return;
     const business = await getBusiness(db);
-    const usage = await account.status();
-    if (business && usage.spentThisWeekUsd + fees.totalMicros > BigInt(business.rules.weeklyCapUsd)) {
+    const businessId = business?.id ?? "main";
+    // What would leave the wallet: the fee less the business's fee credit (a fee paid on a payment that came back).
+    const available = await suiFeeCredit(db, businessId);
+    const leaves = fees.totalMicros > available ? fees.totalMicros - available : 0n;
+    const usage = leaves > 0n ? await account.status() : null;
+    if (business && usage && usage.spentThisWeekUsd + leaves > BigInt(business.rules.weeklyCapUsd)) {
       await db.auditEvent.create({
         data: {
           kind: "bursr_fee_waived",
@@ -438,21 +449,31 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
     // The setup fee goes with this payment only if it can claim it now (one claim per business).
     if (fees.setupMicros > 0n && !(await claimSuiSetupFee(db, item.id))) fees = await suiNairaFees(db, item.id, paidUnits, { claim: false });
     if (fees.totalMicros <= 0n) return;
-    const usdc = suiUsdcToken();
-    const amount = rescale(fees.totalMicros, USD_DECIMALS, usdc.decimals);
-    const r = await account.execute({ kind: "withdraw", asset: usdc.assetId, amount, chain: "sui", recipient: to, memo: null }, `${item.id}:fee`);
-    if (r.status === "refused") {
-      // Certainly not paid: the setup fee goes with a later payment instead.
-      if (!r.refusal.keepKey && fees.setupMicros > 0n) await releaseSuiSetupFee(db, item.id);
-      console.warn(`[bursar] Bursr's fee on the naira payout ${item.id} wasn't paid: ${r.refusal.message}`);
-      return;
+    // The credit is taken (compare-and-set, held under this payment) before the fee is paid: never used twice.
+    const credit = (await takeSuiFeeCredit(db, businessId, item.id, fees.totalMicros)) ?? 0n;
+    let correlationId: string | null = null;
+    if (fees.totalMicros > credit) {
+      const usdc = suiUsdcToken();
+      const amount = rescale(fees.totalMicros - credit, USD_DECIMALS, usdc.decimals);
+      const r = await account.execute({ kind: "withdraw", asset: usdc.assetId, amount, chain: "sui", recipient: to, memo: null }, `${item.id}:fee`);
+      if (r.status === "refused") {
+        // Certainly not paid: the setup fee goes with a later payment instead, and the credit is owed again.
+        if (!r.refusal.keepKey) {
+          if (fees.setupMicros > 0n) await releaseSuiSetupFee(db, item.id);
+          await returnSuiFeeCredit(db, businessId, item.id);
+        }
+        console.warn(`[bursar] Bursr's fee on the naira payout ${item.id} wasn't paid: ${r.refusal.message}`);
+        return;
+      }
+      correlationId = r.correlationId;
     }
+    await settleSuiFeeCredit(db, businessId, item.id);
     await db.auditEvent.create({
       data: {
         kind: "bursr_fee",
         actor: "agent",
-        message: `Bursr's fee for paying ${item.payeeName} in naira (${item.forWhat}): ${formatUsd(fees.totalMicros)}${fees.setupMicros > 0n ? `, with the one-time ${formatUsd(fees.setupMicros)} setup` : ""}.`,
-        data: JSON.stringify({ itemId: item.id, correlationId: r.correlationId, feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString() }),
+        message: `${suiFeeWords(fees.totalMicros, credit, fees.setupMicros)}, for paying ${item.payeeName} in naira (${item.forWhat}).`,
+        data: JSON.stringify({ itemId: item.id, correlationId, feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString(), creditUsedMicros: credit.toString() }),
       },
     });
   } catch (e) {
@@ -1203,6 +1224,8 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
       payReason = `They received ${got} of ${formatUsd(BigInt(i.amountUsd))}: the network fee was a little higher than estimated.`;
     }
   }
+  // A naira payout that came back: Bursr's fee on it becomes credit on the next payout (once).
+  if (next === "refunded" && last.startsWith(LINQ_REF) && (await creditSuiPayoutFee(db, i))) payReason = `${payReason ?? ""} ${FEE_CREDITED}`.trim();
   await db.planItem.update({
     where: { id: i.id },
     data: {

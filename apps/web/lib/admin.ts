@@ -4,6 +4,8 @@ import { readEnv } from "./env";
 import { formatUnits } from "./money";
 import type { OwnerSession } from "./owner";
 import { feeKeypair, xlmBalance } from "./stellar";
+import { cashOutReceipt } from "./sui-cash-out";
+import { SUI_CASH_OUT, suiFeeCreditsOwed } from "./sui-naira";
 
 // Bursr's own admin view (/admin): what is happening across every business, for
 // running Bursr and for showing traction. Only owner IDs in BURSR_ADMIN_IDS see
@@ -51,7 +53,20 @@ export interface AdminStats {
   weeks: WeekRow[];
   recent: ActivityRow[];
   feeAccount: { address: string; xlmStroops: bigint } | null;
+  /** Sui: Bursr's fees on refunded payments, owed back to businesses as credit on their next payout. */
+  feeCreditsOwedMicros: bigint;
 }
+
+/** Bursr's fees on an order, once taken. A Sui cash-out's fee stays taken when it's refunded (it becomes the business's credit); the credit it used was never paid. */
+function feesTakenOn(o: { kind: string; status: string; bursrFeeMicros: string; setupFeeMicros: string; creditUsedMicros: string }): bigint | null {
+  const done = o.status === "done";
+  const taken = o.kind === "on" ? done : o.kind === SUI_CASH_OUT ? ["paying", "done", "refunded"].includes(o.status) : o.status === "paying" || done;
+  if (!taken) return null;
+  return BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros) - (o.kind === SUI_CASH_OUT ? BigInt(o.creditUsedMicros) : 0n);
+}
+
+/** An order's receipt for people: a Sui cash-out's bare digest, or "already paid"; never the raw reference. */
+const receiptOf = (o: { kind: string; txHash: string | null }) => (o.kind === SUI_CASH_OUT ? cashOutReceipt(o.txHash) : o.txHash);
 
 const PAID = ["sent", "delivered"];
 /** Payments Bursr made: sent or delivered, but not one the owner paid outside Bursr (Sui, "I paid this another way"). */
@@ -86,7 +101,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     db.payee.findMany({ where: { removedAt: null }, select: { id: true } }),
     db.invoice.count(),
     db.planItem.findMany({ where: PAID_BY_BURSR, select: { businessId: true, payeeId: true, payeeName: true, forWhat: true, amountUsd: true, sentAt: true, references: true } }),
-    db.rampOrder.findMany({ select: { businessId: true, kind: true, status: true, usdMicros: true, ngnKobo: true, bursrFeeMicros: true, setupFeeMicros: true, txHash: true, createdAt: true, updatedAt: true } }),
+    db.rampOrder.findMany({ select: { businessId: true, kind: true, status: true, usdMicros: true, ngnKobo: true, bursrFeeMicros: true, setupFeeMicros: true, creditUsedMicros: true, txHash: true, createdAt: true, updatedAt: true } }),
   ]);
   const name = new Map(businesses.map((b) => [b.id, b.name]));
   const since = (days: number) => now.getTime() - days * DAY;
@@ -121,11 +136,9 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
   const nairaIn = { ...zero(), ngnKobo: 0n };
   const nairaOut = { ...zero(), ngnKobo: 0n };
   for (const o of orders) {
-    const fees = BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros);
+    const fees = feesTakenOn(o);
     const usd = BigInt(o.usdMicros);
-    const done = o.status === "done";
-    const taken = o.kind === "on" ? done : o.status === "paying" || done;
-    if (!taken) continue;
+    if (fees === null) continue;
     const w = week(o.updatedAt);
     w.feesMicros += fees;
     if (o.updatedAt.getTime() >= since(30)) active.add(o.businessId);
@@ -136,7 +149,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
       Object.assign(nairaOut, add(nairaOut, usd), { ngnKobo: nairaOut.ngnKobo + BigInt(o.ngnKobo) });
       w.nairaOut = add(w.nairaOut, usd);
     }
-    recent.push({ at: o.updatedAt, business: name.get(o.businessId) ?? o.businessId, what: o.kind === "on" ? "Added money from naira" : "Cashed out to a bank", usdMicros: usd, txHash: o.txHash });
+    recent.push({ at: o.updatedAt, business: name.get(o.businessId) ?? o.businessId, what: o.kind === "on" ? "Added money from naira" : "Cashed out to a bank", usdMicros: usd, txHash: receiptOf(o) });
   }
 
   let feeAccount: AdminStats["feeAccount"] = null;
@@ -163,6 +176,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     weeks: [...weeks.values()].sort((a, b) => b.week.localeCompare(a.week)),
     recent: recent.sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 50),
     feeAccount,
+    feeCreditsOwedMicros: await suiFeeCreditsOwed(db),
   };
 }
 
@@ -183,7 +197,7 @@ export async function adminCsv(db: PrismaClient, table: "payments" | "naira" | "
   } else {
     rows.push(["created_at", "business", "kind", "provider", "status", "usd", "ngn", "bursr_fee_usd", "setup_fee_usd", "tx"]);
     for (const o of await db.rampOrder.findMany({ orderBy: { createdAt: "asc" } })) {
-      rows.push([o.createdAt.toISOString(), names.get(o.businessId) ?? o.businessId, o.kind === "on" ? "naira_in" : "cash_out", o.provider, o.status, usd(o.usdMicros), formatUnits(BigInt(o.ngnKobo), 2),usd(o.bursrFeeMicros), usd(o.setupFeeMicros), o.txHash ?? ""]);
+      rows.push([o.createdAt.toISOString(), names.get(o.businessId) ?? o.businessId, o.kind === "on" ? "naira_in" : "cash_out", o.provider, o.status, usd(o.usdMicros), formatUnits(BigInt(o.ngnKobo), 2),usd(o.bursrFeeMicros), usd(o.setupFeeMicros), receiptOf(o) ?? ""]);
     }
   }
   const cell = (v: string | number) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));

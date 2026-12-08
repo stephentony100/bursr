@@ -56,6 +56,15 @@ export interface SavedLinqOrder {
   key: string;
   requestedAt: string;
   order?: LinqOrderSaved;
+  /** The owner's approval only: Bursr's fee in it (before the credit used), recorded once it goes out. */
+  fee?: SuiFeeRecord;
+}
+
+/** Bursr's fee on one payment, integer micro-dollars as strings: the fee, the one-time setup in it, and the credit used. */
+export interface SuiFeeRecord {
+  feeMicros: string;
+  setupMicros: string;
+  creditMicros: string;
 }
 
 /** Where on the item: the agent's own order ("linq") or the owner's ("ownerLinq"), never mixed up. */
@@ -184,6 +193,142 @@ export async function suiNairaFees(db: PrismaClient, itemId: string, usdcUnits: 
   return rampFees(usdcUnits, terms, setupDue);
 }
 
+// --- Bursr's fee credit: a fee paid on a payment that came back --------------------------------
+
+/**
+ * When a Sui cash-out or naira payout comes back refunded after Bursr's fee on it was paid, that fee is owed back as a
+ * credit: it comes off the business's next Bursr fee on Sui (a cash-out, a naira payout, or the owner's naira pay), down
+ * to 0, and anything left carries forward. One setting per business (integer micro-dollars), changed only by
+ * compare-and-set, so a credit is never used twice nor recorded twice:
+ * - `credit`: what is owed now;
+ * - `holds`: credit taken by a payment not yet known to have gone out (given back if it certainly didn't);
+ * - `credited`: the payments whose refunded fee was credited (each once).
+ * Keys are written per business by hand, so the webhook's unscoped client and the business's own client agree.
+ */
+interface FeeLedger {
+  credit: string;
+  holds: Record<string, string>;
+  credited: string[];
+}
+const CREDIT_KEY = "sui_fee_credit";
+const creditKey = (businessId: string) => (businessId === "main" ? CREDIT_KEY : `${businessId}:${CREDIT_KEY}`);
+
+function readLedger(value: string | null | undefined): FeeLedger {
+  try {
+    const v = value ? (JSON.parse(value) as Partial<FeeLedger>) : {};
+    return { credit: /^\d+$/.test(v.credit ?? "") ? v.credit! : "0", holds: v.holds ?? {}, credited: Array.isArray(v.credited) ? v.credited : [] };
+  } catch {
+    return { credit: "0", holds: {}, credited: [] };
+  }
+}
+
+/** Applies `change` to the ledger with a compare-and-set, retried on a clash. `change` returns null to leave it as it is. */
+async function changeLedger<T>(db: PrismaClient, businessId: string, change: (l: FeeLedger) => { next: FeeLedger | null; result: T }): Promise<T> {
+  const key = creditKey(businessId);
+  for (let i = 0; i < 50; i++) {
+    const row = await db.setting.findUnique({ where: { key } });
+    const { next, result } = change(readLedger(row?.value));
+    if (!next) return result;
+    const value = JSON.stringify(next);
+    if (!row) {
+      try {
+        await db.setting.create({ data: { key, value } });
+        return result;
+      } catch {
+        continue; // made meanwhile: read it again
+      }
+    }
+    const { count } = await db.setting.updateMany({ where: { key, value: row.value }, data: { value } });
+    if (count === 1) return result;
+  }
+  throw new Error("Bursr's fee credit is busy just now. Please try again.");
+}
+
+/** The business's fee credit now (micro-dollars). */
+export async function suiFeeCredit(db: PrismaClient, businessId: string): Promise<bigint> {
+  return BigInt(readLedger((await db.setting.findUnique({ where: { key: creditKey(businessId) } }))?.value).credit);
+}
+
+/**
+ * Records the refunded payment's fee (`grossMicros`: everything Bursr was paid on it, credit used included) as credit,
+ * once per payment (`payId`: the plan item's id, or "ramp:<order id>"). True when it was credited now.
+ */
+export async function creditSuiFee(db: PrismaClient, businessId: string, payId: string, grossMicros: bigint): Promise<boolean> {
+  if (grossMicros <= 0n) return false;
+  return changeLedger(db, businessId, (l) =>
+    l.credited.includes(payId)
+      ? { next: null, result: false }
+      : { next: { ...l, credit: (BigInt(l.credit) + grossMicros).toString(), credited: [...l.credited, payId] }, result: true },
+  );
+}
+
+/**
+ * Takes credit for a fee on `payId`, in the same compare-and-set as the hold that records it: exactly `amount` (an
+ * approval built with it; null when there's no longer that much), or up to `amount` (what there is). A payment that
+ * already holds credit gets its hold back, never a second one.
+ */
+export async function takeSuiFeeCredit(db: PrismaClient, businessId: string, payId: string, amount: bigint, { exact = false }: { exact?: boolean } = {}): Promise<bigint | null> {
+  return changeLedger<bigint | null>(db, businessId, (l) => {
+    if (l.holds[payId] !== undefined) {
+      const held = BigInt(l.holds[payId]);
+      return { next: null, result: exact && held !== amount ? null : held };
+    }
+    const credit = BigInt(l.credit);
+    const use = credit < amount ? credit : amount;
+    if (exact && use !== amount) return { next: null, result: null };
+    if (use <= 0n) return { next: null, result: 0n };
+    return { next: { ...l, credit: (credit - use).toString(), holds: { ...l.holds, [payId]: use.toString() } }, result: use };
+  });
+}
+
+/** The payment certainly wasn't paid (cancelled, refused, lapsed, never ran): the credit it held is owed again. */
+export async function returnSuiFeeCredit(db: PrismaClient, businessId: string, payId: string): Promise<void> {
+  await changeLedger(db, businessId, (l) => {
+    const held = l.holds[payId];
+    if (held === undefined) return { next: null, result: undefined };
+    const holds = { ...l.holds };
+    delete holds[payId];
+    return { next: { ...l, credit: (BigInt(l.credit) + BigInt(held)).toString(), holds }, result: undefined };
+  });
+}
+
+/** The payment went out: the credit it held is used for good. */
+export async function settleSuiFeeCredit(db: PrismaClient, businessId: string, payId: string): Promise<void> {
+  await changeLedger(db, businessId, (l) => {
+    if (l.holds[payId] === undefined) return { next: null, result: undefined };
+    const holds = { ...l.holds };
+    delete holds[payId];
+    return { next: { ...l, holds }, result: undefined };
+  });
+}
+
+/** "Bursr's fee: $0.65 ($0.16 credit used)", for the approval cards and the records. */
+export function suiFeeWords(grossMicros: bigint, creditMicros: bigint, setupMicros = 0n): string {
+  const notes = [setupMicros > 0n ? `with the one-time ${formatUsd(setupMicros)} setup` : null, creditMicros > 0n ? `${formatUsd(creditMicros)} credit used` : null].filter(Boolean);
+  return `Bursr's fee: ${formatUsd(grossMicros)}${notes.length ? ` (${notes.join(", ")})` : ""}`;
+}
+
+/**
+ * A naira payout came back refunded: the Bursr fee recorded as paid on it (its "bursr_fee" record: the agent's, or the
+ * owner's own naira pay) becomes credit, once. True when credited now.
+ */
+export async function creditSuiPayoutFee(db: PrismaClient, item: { id: string; businessId: string }): Promise<boolean> {
+  const row = await db.auditEvent.findFirst({ where: { kind: "bursr_fee", data: { contains: `"itemId":${JSON.stringify(item.id)}` } } });
+  if (!row?.data) return false;
+  const d = JSON.parse(row.data) as { feeMicros?: string; setupMicros?: string };
+  const gross = BigInt(d.feeMicros ?? "0") + BigInt(d.setupMicros ?? "0");
+  return creditSuiFee(db, item.businessId, item.id, gross);
+}
+
+/** Bursr's fee credits still owed, across every business (`db` unscoped: the admin view). */
+export async function suiFeeCreditsOwed(db: PrismaClient): Promise<bigint> {
+  const rows = await db.setting.findMany({ where: { key: { endsWith: CREDIT_KEY } } });
+  return rows.filter((r) => r.key === CREDIT_KEY || r.key.endsWith(`:${CREDIT_KEY}`)).reduce((sum, r) => sum + BigInt(readLedger(r.value).credit), 0n);
+}
+
+/** Words added to a refund when its fee became credit. */
+export const FEE_CREDITED = "Bursr's fee is credited to your next payout.";
+
 // --- What a naira order pays, bound into its key -----------------------------------------
 
 /**
@@ -238,54 +383,31 @@ export async function isSuiLinqOrder(db: PrismaClient, linqOrderId: string): Pro
 }
 
 /**
- * Linq's word on the owner's cash-out from the Sui wallet (`db` unscoped, or one business's), mapped like a payout
- * (linqOutcome): the naira reached their bank (done); the bank payout failed and Linq sends the USDC back to the vault,
- * where the agent's sweep pulls it into the balance (refunded); or Linq never saw the money in time (failed). Only an
- * order still "paying" moves, once. Bursr's fee on it stays paid (as on a naira payout).
- */
-export async function applySuiCashOutUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string): Promise<void> {
-  const o = linqOutcome(status, event);
-  if (o.state === "pending") return;
-  const order = await db.rampOrder.findFirst({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } });
-  if (!order || order.status !== "paying") return;
-  const next = o.state === "done" ? "done" : o.state === "refunded" ? "refunded" : "failed";
-  const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" }, data: { status: next } });
-  if (count === 0) return;
-  const ngn = formatNaira(BigInt(order.ngnKobo));
-  const usd = formatUsd(BigInt(order.usdMicros));
-  const message =
-    next === "done"
-      ? `${ngn} reached your ${order.bankName ? `${order.bankName} account` : "bank"}${order.accountName ? ` (${order.accountName})` : ""}.`
-      : next === "refunded"
-        ? `Cashing out ${ngn} didn't reach your bank: the bank payout failed. The ${usd} is coming back to your Bursr wallet.`
-        : `Cashing out ${ngn} didn't go through: the naira service didn't see the money in time. Any money it sends back goes into your Bursr wallet.`;
-  await db.auditEvent.create({
-    data: { businessId: order.businessId, kind: "sui_cash_out_update", actor: "linq", message, data: JSON.stringify({ orderId: order.id, linqOrderId, status }) },
-  });
-}
-
-/**
- * Applies a Linq webhook to the Sui edition (unscoped `db`): the owner's cash-out carrying that order, and the naira
- * payouts carrying it, with the same mapping as the status check (linqOutcome). Only a cash-out still "paying" and a
- * payment still "sent" move, so it is idempotent. Never touches the Stellar edition's orders or refunds: on Sui a
- * refund lands on the vault itself.
+ * Applies a Linq webhook to the Sui edition's naira payouts carrying that order (unscoped `db`), with the same mapping
+ * as the status check (linqOutcome). Only a payment still "sent" moves, so it is idempotent. A refunded payout's Bursr
+ * fee becomes credit on the next payout. Never touches the Stellar edition's orders or refunds: on Sui a refund lands
+ * on the vault itself. (The owner's cash-outs: lib/sui-cash-out.ts applySuiCashOutUpdate.)
  */
 export async function applySuiLinqUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string): Promise<void> {
   const o = linqOutcome(status, event);
   if (o.state === "pending") return;
-  await applySuiCashOutUpdate(db, linqOrderId, status, event);
   const items = await db.planItem.findMany({ where: { payStatus: "sent", references: { contains: JSON.stringify(`${LINQ_REF}${linqOrderId}`) } } });
   for (const i of items) {
     const next = o.state === "done" ? "delivered" : o.state;
     const { count } = await db.planItem.updateMany({ where: { id: i.id, payStatus: "sent" }, data: { payStatus: next, payReason: o.state === "done" ? null : (o.reason ?? null) } });
     if (count === 0) continue;
+    let reason = o.reason;
+    if (next === "refunded" && (await creditSuiPayoutFee(db, i))) {
+      reason = `${o.reason} ${FEE_CREDITED}`;
+      await db.planItem.updateMany({ where: { id: i.id, payStatus: "refunded" }, data: { payReason: reason } });
+    }
     const ngn = i.amountReceived ? formatNaira(BigInt(i.amountReceived)) : "Their naira";
     await db.auditEvent.create({
       data: {
         businessId: i.businessId,
         kind: o.state === "done" ? "payment_delivered" : "payment_failed",
         actor: "linq",
-        message: o.state === "done" ? `${ngn} reached ${i.payeeName}'s bank (${i.forWhat}).` : `Paying ${i.payeeName} in naira (${i.forWhat}) didn't go through. ${o.reason}`,
+        message: o.state === "done" ? `${ngn} reached ${i.payeeName}'s bank (${i.forWhat}).` : `Paying ${i.payeeName} in naira (${i.forWhat}) didn't go through. ${reason}`,
         data: JSON.stringify({ itemId: i.id, linqOrderId, status }),
       },
     });

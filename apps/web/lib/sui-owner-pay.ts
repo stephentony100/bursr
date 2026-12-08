@@ -1,6 +1,6 @@
 import { PayoutSchema } from "./domain";
 import { isNairaPayout } from "./naira-payee";
-import { LINQ_REF, releaseSuiSetupFee, savedLinqOrder } from "./sui-naira";
+import { LINQ_REF, releaseSuiSetupFee, returnSuiFeeCredit, savedLinqOrder, settleSuiFeeCredit, suiFeeWords } from "./sui-naira";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { getBusiness } from "./store";
@@ -93,8 +93,9 @@ export async function releaseOwnerPay(db: PrismaClient, itemId: string, payingCo
     where: { id: itemId, payStatus: "paying", payCode: payingCode, ...(unsentOnly ? { references: "[]" } : {}) },
     data: { payStatus: "waiting", payCode: claimOf(payingCode).parked, retryAt: claimOf(payingCode).before, references: "[]" },
   });
-  // Certainly not paid (cancelled, refused, failed, lapsed unsent): a one-time setup fee it carried is free again.
-  if (count === 1) await releaseSuiSetupFee(db, itemId);
+  // Certainly not paid (cancelled, refused, failed, lapsed unsent): a one-time setup fee it carried, and the fee credit it
+  // held, are free again.
+  if (count === 1) await giveBackFees(db, itemId);
   return count === 1;
 }
 
@@ -114,7 +115,8 @@ export async function recordOwnerPaid(
   const token = PayoutSchema.nullable().parse(JSON.parse(row.payout))?.token;
   const amountOut = rescale(BigInt(row.amountUsd), USD_DECIMALS, token?.decimals ?? USD_DECIMALS).toString();
   // Paid in naira (pay_naira_owner): the naira order it paid, followed at Linq for the bank side; the vault sent its USDC.
-  const naira = savedLinqOrder(row.quote, "ownerLinq", ownerPayKey(row.id, row.attempts))?.order;
+  const slot = savedLinqOrder(row.quote, "ownerLinq", ownerPayKey(row.id, row.attempts));
+  const naira = slot?.order;
   const references = naira?.id ? [ref, `${LINQ_REF}${naira.id}`] : [ref];
   const amounts = naira ? { amountSent: naira.usdcUnits, amountReceived: naira.ngnKobo } : { amountSent: amountOut, amountReceived: amountOut };
   const { count } = await db.planItem.updateMany({
@@ -132,6 +134,21 @@ export async function recordOwnerPaid(
     },
   });
   if (count === 0) return false;
+  // Bursr's fee in the owner's naira approval went out with it: recorded (so a refund of this payment credits it back),
+  // and the fee credit it used is used for good.
+  const fee = slot?.fee;
+  const gross = fee ? BigInt(fee.feeMicros) + BigInt(fee.setupMicros) : 0n;
+  if (fee && gross > 0n) {
+    await settleSuiFeeCredit(db, row.businessId, itemId);
+    await db.auditEvent.create({
+      data: {
+        kind: "bursr_fee",
+        actor,
+        message: `${suiFeeWords(gross, BigInt(fee.creditMicros), BigInt(fee.setupMicros))}, for paying ${row.payeeName} in naira (${row.forWhat}).`,
+        data: JSON.stringify({ itemId, feeMicros: fee.feeMicros, setupMicros: fee.setupMicros, creditUsedMicros: fee.creditMicros }),
+      },
+    });
+  }
   await db.auditEvent.create({
     data: {
       kind: `owner_${ownerPayKindFor(row)}`,
@@ -141,6 +158,12 @@ export async function recordOwnerPaid(
     },
   });
   return true;
+}
+
+async function giveBackFees(db: PrismaClient, itemId: string) {
+  await releaseSuiSetupFee(db, itemId);
+  const row = await db.planItem.findUnique({ where: { id: itemId }, select: { businessId: true } });
+  if (row) await returnSuiFeeCredit(db, row.businessId, itemId);
 }
 
 /** The reference for "an earlier try with this key went through" (lib/agent-account/sui.ts reads it as paid). */
@@ -168,7 +191,7 @@ export async function settleOwnerPays(
           where: { id: row.id, payStatus: "paying", payCode: code, references: "[]", retryAt: { lt: now } },
           data: { payStatus: "waiting", payCode: claimOf(code).parked, retryAt: claimOf(code).before },
         });
-        if (lapsed.count === 1) await releaseSuiSetupFee(db, row.id);
+        if (lapsed.count === 1) await giveBackFees(db, row.id);
       }
       continue;
     }

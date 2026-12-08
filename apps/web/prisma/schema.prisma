@@ -363,6 +363,8 @@ model RampOrder {
   bursrFeeMicros String    @default("0")
   /// Bursr's one-time setup fee, if this order is the business's first (micro-dollars), on top of usdMicros.
   setupFeeMicros String    @default("0")
+  /// sui_off: the part of Bursr's fees (above) paid with the business's fee credit (lib/sui-naira.ts), not from the vault.
+  creditUsedMicros String  @default("0")
   /// The Stellar transaction that moved the USDC. sui_off: the Sui transaction's digest ("<digest>@<maxEpoch>" until confirmed).
   txHash         String?
   expiresAt      DateTime

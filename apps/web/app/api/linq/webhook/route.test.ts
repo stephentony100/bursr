@@ -6,11 +6,13 @@ const calls = vi.hoisted(() => ({
   onramp: vi.fn(async () => {}),
   refunds: vi.fn(async () => {}),
   sui: vi.fn(async () => {}),
+  suiCashOut: vi.fn(async () => {}),
   isSui: vi.fn(async () => false),
 }));
 vi.mock("@/lib/db", () => ({ db: () => ({}) }));
 vi.mock("@/lib/ramp-orders", () => ({ applyLinqUpdate: calls.update, applyLinqOnrampUpdate: calls.onramp, returnRefunds: calls.refunds }));
 vi.mock("@/lib/sui-naira", () => ({ applySuiLinqUpdate: calls.sui, isSuiLinqOrder: calls.isSui }));
+vi.mock("@/lib/sui-cash-out", () => ({ applySuiCashOutUpdate: calls.suiCashOut }));
 
 import { POST } from "./route";
 
@@ -35,6 +37,7 @@ describe("Linq webhook", () => {
     expect(calls.update).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
     expect(calls.onramp).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
     expect(calls.sui).not.toHaveBeenCalled();
+    expect(calls.suiCashOut).not.toHaveBeenCalled();
   });
 
   it("returns refunds after a failed Stellar order", async () => {
@@ -50,6 +53,7 @@ describe("Linq webhook", () => {
     }
     expect(calls.sui).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
     expect(calls.sui).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "failed", "order.failed");
+    expect(calls.suiCashOut).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "failed", "order.failed");
     expect(calls.update).not.toHaveBeenCalled();
     expect(calls.onramp).not.toHaveBeenCalled();
     expect(calls.refunds).not.toHaveBeenCalled();

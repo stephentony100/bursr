@@ -16,7 +16,7 @@ import { changePayout, retryPayment } from "./owner-actions";
 import { getPlan, type PlanItemView } from "./plans";
 import type { quotePayout } from "./quotes";
 import { RampError, type OffRampOrder, type OffRampRequest, type RampProvider } from "./ramp";
-import { applySuiLinqUpdate, claimSuiSetupFee, linqOutcome, savedLinqOrder } from "./sui-naira";
+import { applySuiLinqUpdate, claimSuiSetupFee, creditSuiFee, linqOutcome, savedLinqOrder, suiFeeCredit } from "./sui-naira";
 import { suiUsdcToken } from "./sui-network";
 import { saveSignedSuiState } from "./sui-state";
 import { createTestDb } from "./test-db";
@@ -301,7 +301,7 @@ describe("Bursr's fee on naira pay (0.5% plus the one-time $0.50 setup, to its e
     expect(fee).toEqual({ kind: "withdraw", asset: USDC.assetId, amount: 750_000n, chain: "sui", recipient: EARNINGS, memo: null });
     expect(key).toBe(`${item.id}:fee`);
     expect("order" in fee).toBe(false);
-    expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee" } })).message).toBe("Bursr's fee for paying Kemi in naira (Weekly pay): $0.75, with the one-time $0.50 setup.");
+    expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee" } })).message).toBe("Bursr's fee: $0.75 (with the one-time $0.50 setup), for paying Kemi in naira (Weekly pay).");
 
     const next = await kemiItem({ dueKey: "k2", payPeriod: "2026-12-14" });
     await saveSignedSuiState(t.db, { tzShifted: 840, orders: { p_kemi: { kind: 0, max: "52500000", ngn: NGN.toString(), koboPerUsd: "160000" } } });
@@ -335,6 +335,56 @@ describe("Bursr's fee on naira pay (0.5% plus the one-time $0.50 setup, to its e
     expect((await row(item.id)).payStatus).toBe("sent");
     expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
     warn.mockRestore();
+  });
+});
+
+describe("Bursr's fee credit on the agent's naira pay (a fee paid on a payment that came back)", () => {
+  beforeEach(async () => {
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", EARNINGS);
+    await setPolicy([OWNER, EARNINGS]);
+  });
+
+  it("comes off the fee; what's left of the credit carries forward", async () => {
+    await creditSuiFee(t.db, "main", "earlier", 160_000n);
+    const { account, execute } = fakeAccount();
+    const item = await kemiItem();
+    expect(await payItem(t.db, account, item, noQuote, WED, opts())).toBe("sent");
+    expect(execute.mock.calls[1][0]).toMatchObject({ recipient: EARNINGS, amount: 590_000n });
+    expect(await suiFeeCredit(t.db, "main")).toBe(0n);
+    const fee = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee" } });
+    expect(fee.message).toBe("Bursr's fee: $0.75 (with the one-time $0.50 setup, $0.16 credit used), for paying Kemi in naira (Weekly pay).");
+    expect(JSON.parse(fee.data!)).toMatchObject({ feeMicros: "250000", setupMicros: "500000", creditUsedMicros: "160000" });
+  });
+
+  it("covers the whole fee: nothing more leaves the wallet, and the rest stays owed", async () => {
+    await creditSuiFee(t.db, "main", "earlier", 1_000_000n);
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, await kemiItem(), noQuote, WED, opts())).toBe("sent");
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(await suiFeeCredit(t.db, "main")).toBe(250_000n);
+    expect(await t.db.auditEvent.count({ where: { kind: "bursr_fee" } })).toBe(1);
+  });
+
+  it("a refused fee gives the credit back", async () => {
+    await creditSuiFee(t.db, "main", "earlier", 160_000n);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { account } = fakeAccount((req) =>
+      req.kind === "withdraw" && req.recipient === EARNINGS ? { status: "refused", refusal: { code: "spend_budget_exceeded", layer: "budget", message: "Weekly limit" } } : { status: "accepted", correlationId: "D1@812", simulated: false },
+    );
+    await payItem(t.db, account, await kemiItem(), noQuote, WED, opts());
+    expect(await suiFeeCredit(t.db, "main")).toBe(160_000n);
+    warn.mockRestore();
+  });
+
+  it("a payout that comes back refunded credits its fee once, by the status check or the webhook", async () => {
+    const item = await kemiItem();
+    await payItem(t.db, fakeAccount().account, item, noQuote, WED, opts());
+    const outcome = vi.fn<AgentAccount["outcome"]>(async (ref: string): Promise<Outcome> => (ref.startsWith("linq:") ? linqOutcome("failed") : { state: "done", txHash: "D1" }));
+    await refreshLivePayments(t.db, { ...fakeAccount().account, outcome });
+    expect(await row(item.id)).toMatchObject({ payStatus: "refunded", payReason: expect.stringMatching(/Bursr's fee is credited to your next payout\.$/) });
+    expect(await suiFeeCredit(t.db, "main")).toBe(750_000n);
+    await applySuiLinqUpdate(t.db, `ord_${item.id}:linq:058:0123456789:n8000000`, "failed", "order.failed");
+    expect(await suiFeeCredit(t.db, "main")).toBe(750_000n);
   });
 });
 

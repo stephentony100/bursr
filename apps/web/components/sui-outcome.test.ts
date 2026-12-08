@@ -116,7 +116,7 @@ describe("a saved change whose passkey confirmation didn't finish (Sui)", () => 
 });
 
 describe("a cash-out to the owner's bank (Sui)", () => {
-  const view = (status: string, practice = false): SuiCashOutView => ({
+  const view = (status: string, practice = false, checking = false): SuiCashOutView => ({
     id: "o1",
     kind: "off",
     status,
@@ -133,6 +133,9 @@ describe("a cash-out to the owner's bank (Sui)", () => {
     setupFee: "$0.50",
     total: "$31.91",
     feeTotal: "$0.65",
+    creditUsed: null,
+    confirmBy: "2026-12-09T10:08:00.000Z",
+    checking,
     expiresAt: "2026-12-09T10:09:00.000Z",
     txHash: null,
   });
@@ -147,6 +150,8 @@ describe("a cash-out to the owner's bank (Sui)", () => {
     expect(suiCashOutWords(view("quoted"))).toBeNull();
     expect(suiCashOutWords(view("approving"))).toBeNull();
     expect(suiCashOutWords(view("paying"))).toEqual({ tone: "waiting", text: "Sent. ₦50,000 is on its way to your GTBank account (ADA OBI)." });
+    // Sent, but not confirmed by the network yet: not "Sent".
+    expect(suiCashOutWords(view("paying", false, true))).toEqual({ tone: "waiting", text: "Checking that it went through…" });
     expect(suiCashOutWords(view("done", true))).toEqual({ tone: "ok", text: "₦50,000 reached your GTBank account (ADA OBI). (Practice: no naira moves.)" });
     expect(suiCashOutWords(view("refunded"))?.text).toBe("Your bank payout failed. The $31.26 is coming back to your Bursr wallet.");
     expect(suiCashOutWords(view("failed"))?.tone).toBe("refuse");

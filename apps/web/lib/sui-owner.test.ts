@@ -12,7 +12,8 @@ import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
-import { CASH_OUT_EXPIRED, settleSuiCashOuts } from "./sui-cash-out";
+import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts } from "./sui-cash-out";
+import { applySuiLinqUpdate, creditSuiFee, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
 import { ownerAlreadyPaidRef, settleOwnerPays } from "./sui-owner-pay";
 import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
 import { onboardingState } from "./onboarding";
@@ -1554,6 +1555,7 @@ describe("pay_naira_owner: the owner pays someone in naira through the naira pro
       quote: vi.fn(),
       startOnRamp: vi.fn(),
       accountName: vi.fn(),
+      orderStatus: async () => "initiated",
       startOffRamp: async (p: (typeof ramp.orders)[number]) => {
         ramp.orders.push(p);
         return { depositAddress: DEPOSIT, providerOrderId: `ord_${p.orderId}`, usdMicros: 31_260_000n, ngnKobo: p.ngnKobo, koboPerUsd: 159_950n };
@@ -1736,6 +1738,7 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
       quote: vi.fn(),
       startOnRamp: vi.fn(),
       accountName: vi.fn(),
+      orderStatus: async () => "initiated",
       startOffRamp: async (p: (typeof ramp.orders)[number] & { bank: { accountNumber: string } }) => {
         ramp.orders.push(p);
         const first = byKey.get(p.orderId) ?? p;
@@ -1810,6 +1813,46 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     expect((await setupSetting())?.value).toBe(a.id);
   });
 
+  it("Linq is asked once right before sending: an order no longer open is never paid, and the next try moves on to a fresh one", async () => {
+    const item = await oneOff();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+    (ramp.provider as { orderStatus: unknown }).orderStatus = async () => "timeout: no deposit received";
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/isn't open any more/);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:naira" });
+    expect(JSON.parse((await row(item.id)).quote!).ownerLinq.requestedAt).toBe(new Date(0).toISOString());
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("Linq not answering sends nothing; the payment waits for the owner again", async () => {
+    const item = await oneOff();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+    (ramp.provider as { orderStatus: unknown }).orderStatus = async () => {
+      throw new Error("down");
+    };
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(LINQ_NO_ANSWER);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:naira" });
+  });
+
+  it("the fee credit comes off the owner's naira fee; once paid it's recorded, and a refund credits the whole fee back", async () => {
+    await creditSuiFee(t.db, "main", "earlier", 160_000n);
+    const item = await oneOff();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id });
+    expect(p.summary).toMatch(/: \$31\.26 from your Bursr wallet\. Bursr's fee: \$0\.65 \(with the one-time \$0\.50 setup, \$0\.16 credit used\)\. Bursr pays the network fee\.$/);
+    const built = decode(p);
+    expect(u64(built.pure(built.calls[1].args[3]))).toBe(490_000n);
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+    const fee = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "bursr_fee" } });
+    expect(JSON.parse(fee.data!)).toMatchObject({ itemId: item.id, feeMicros: "150000", setupMicros: "500000", creditUsedMicros: "160000" });
+    expect(await suiFeeCredit(t.db, "main")).toBe(0n);
+
+    await applySuiLinqUpdate(t.db, `ord_${item.id}:owner:0:058:0123456789:n5000000`, "failed", "order.failed");
+    expect(await row(item.id)).toMatchObject({ payStatus: "refunded", payReason: expect.stringMatching(/Bursr's fee is credited to your next payout\.$/) });
+    expect(await suiFeeCredit(t.db, "main")).toBe(650_000n);
+  });
+
   it("a one-off asked for in naira whose naira isn't on record is never paid as dollars", async () => {
     const item = await oneOff({ quote: JSON.stringify({ askedIn: "ngn" }) });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: item.id })).rejects.toThrow(/naira amount isn't on record/);
@@ -1838,6 +1881,8 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
   let asked: Asked[] = [];
   let n = 0;
   const accountName = vi.fn(async () => "ADA OBI");
+  // Linq's status of the order, asked right before the vault pays it.
+  const linqStatus = { now: "initiated" as string };
 
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1849,6 +1894,7 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
     asked = [];
     n = 0;
     accountName.mockClear();
+    linqStatus.now = "initiated";
     // Linq, faked: exact naira costs $31.26 for ₦50,000; exact dollars pay ₦1,599.50 a dollar.
     ramp.provider = {
       name: "linq",
@@ -1856,6 +1902,7 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
       quote: async () => ({ ngnKobo: 160_000n, koboPerUsd: 160_000n, expiresAt: new Date(Date.now() + 9 * 60_000) }),
       startOnRamp: vi.fn(),
       accountName,
+      orderStatus: async () => linqStatus.now,
       startOffRamp: async (p: Asked) => {
         asked.push(p);
         n++;
@@ -2066,6 +2113,86 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
     await settleSuiCashOuts(t.db, { now: new Date(WED.getTime() + 5 * 60_000 + 1) });
     expect(await order(view.id)).toMatchObject({ status: "quoted", reference: null });
     expect(await setupSetting()).toBeNull();
+  });
+
+  it("Linq is asked once right before sending: an order no longer waiting for the money is never paid", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    linqStatus.now = "timeout: no deposit received";
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(CASH_OUT_CLOSED);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await order(view.id)).toMatchObject({ status: "expired", reference: null, txHash: null });
+    expect(await setupSetting()).toBeNull();
+  });
+
+  it("Linq not answering sends nothing, and the cash-out can be tried again", async () => {
+    const view = await start();
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    (ramp.provider as { orderStatus: unknown }).orderStatus = async () => {
+      throw new Error("network down");
+    };
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(LINQ_NO_ANSWER);
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await order(view.id)).toMatchObject({ status: "quoted", reference: null });
+  });
+
+  describe("Bursr's fee credit (a fee paid on a payment that came back)", () => {
+    it("comes off the fee, shown plainly on the card; taken with the approval, given back if it's cancelled", async () => {
+      await creditSuiFee(t.db, "main", "ramp:earlier", 160_000n);
+      const view = await start();
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      expect(p.summary).toBe(
+        "Cash out ₦50,000 to your GTBank account (ADA OBI, 0123456789). $31.75 leaves your Bursr wallet. Bursr's fee: $0.65 (with the one-time $0.50 setup, $0.16 credit used). Bursr pays the network fee.",
+      );
+      const { calls, pure } = decode(p);
+      expect(u64(pure(calls[1].args[3]))).toBe(490_000n);
+      expect(await order(view.id)).toMatchObject({ creditUsedMicros: "160000" });
+      expect(await suiFeeCredit(t.db, "main")).toBe(0n);
+      await cancelSuiOwnerTx(t.db, owner, p.correlationId);
+      expect(await suiFeeCredit(t.db, "main")).toBe(160_000n);
+      expect(await order(view.id)).toMatchObject({ creditUsedMicros: "0" });
+
+      const again = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      h.executeSigned.mockResolvedValueOnce(done(digestOf(again)));
+      await submitSuiOwnerTx(t.db, owner, { correlationId: again.correlationId, signature: await sign(again) });
+      expect(await suiFeeCredit(t.db, "main")).toBe(0n);
+      expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "owner_cash_out" } })).message).toMatch(/with Bursr's fee of \$0\.65 \(\$0\.16 credit used\)\.$/);
+    });
+
+    it("covers the whole fee: only the cash-out leaves the wallet, and the rest carries forward", async () => {
+      await creditSuiFee(t.db, "main", "ramp:earlier", 1_000_000n);
+      const view = await start();
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      expect(decode(p).calls.map((c) => c.fn)).toEqual(["owner_pay"]);
+      expect(p.summary).toMatch(/\$31\.26 leaves your Bursr wallet\. Bursr's fee: \$0\.65 \(with the one-time \$0\.50 setup, \$0\.65 credit used\)\./);
+      expect(await suiFeeCredit(t.db, "main")).toBe(350_000n);
+    });
+
+    it("used elsewhere between the card being built and claimed: refused, never used twice", async () => {
+      await creditSuiFee(t.db, "main", "ramp:earlier", 160_000n);
+      const view = await start();
+      const base = h.readVault.getMockImplementation()!;
+      h.readVault.mockImplementationOnce(async (id: string) => {
+        await takeSuiFeeCredit(t.db, "main", "someone-else", 160_000n);
+        return base(id);
+      });
+      await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).rejects.toThrow(/fee credit just changed/);
+      expect(await order(view.id)).toMatchObject({ status: "quoted", creditUsedMicros: "0" });
+      expect(await suiFeeCredit(t.db, "main")).toBe(0n);
+      expect(await setupSetting()).toBeNull();
+    });
+
+    it("a refunded cash-out's fee becomes credit, with plain words", async () => {
+      const view = await start();
+      const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+      h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+      await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
+      const { applySuiCashOutUpdate } = await import("./sui-cash-out");
+      await applySuiCashOutUpdate(t.db, "ord_1", "failed", "order.failed");
+      expect(await order(view.id)).toMatchObject({ status: "refunded" });
+      expect(await suiFeeCredit(t.db, "main")).toBe(650_000n);
+      expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "sui_cash_out_update" } })).message).toMatch(/The money is back in your wallet\. Bursr's fee is credited to your next payout\.$/);
+    });
   });
 
   describe("Bursr's one-time setup fee is charged once, across cash-outs and naira payouts", () => {

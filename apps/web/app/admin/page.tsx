@@ -85,6 +85,7 @@ export default async function AdminPage() {
         <Stat label="Added from naira" value={formatUsd(s.nairaIn.usdMicros)} note={`${s.nairaIn.count} orders · ${formatNgn(s.nairaIn.ngnKobo)}`} />
         <Stat label="Cashed out to banks" value={formatUsd(s.nairaOut.usdMicros)} note={`${s.nairaOut.count} orders · ${formatNgn(s.nairaOut.ngnKobo)}`} />
         {earnings && <Stat label="Bursr's fees earned" value={formatUsd(earnings.earned)} note={`${bpsText(terms.bps)} on naira in and out · ${formatUsd(terms.setupUsdMicros)} setup`} />}
+        {s.feeCreditsOwedMicros > 0n && <Stat label="Fee credits owed" value={formatUsd(s.feeCreditsOwedMicros)} note="Bursr's fees on refunded Sui payments, taken off businesses' next fees" />}
         {xlm !== null && <Stat label="Fee account XLM" value={xlm.toFixed(2)} note={`About ${signupsLeft} more sign-ups before it needs topping up`} />}
       </div>
       <p className="mt-2 text-xs text-muted">
@@ -193,6 +194,10 @@ export default async function AdminPage() {
                     <a className="underline" href={`${net.explorer}/tx/${r.txHash}`} target="_blank" rel="noreferrer">
                       View
                     </a>
+                  ) : r.txHash ? (
+                    <span className="num text-xs text-muted" title={r.txHash}>
+                      {r.txHash.length > 16 ? `${r.txHash.slice(0, 8)}…${r.txHash.slice(-6)}` : r.txHash}
+                    </span>
                   ) : (
                     <span className="text-muted">—</span>
                   )}

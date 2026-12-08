@@ -455,7 +455,7 @@ function SuiNairaOut({ balance, practice }: { balance: string; practice: boolean
           </p>
           <FeeLines order={order} />
           <p className="mt-1 text-muted">
-            {order.usd} at {order.rate}. Confirm before {until(order.expiresAt)}.
+            {order.usd} at {order.rate}. Confirm before {until(order.confirmBy)}.
           </p>
           <div className="mt-3">
             {a.prepared ? (

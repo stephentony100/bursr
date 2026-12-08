@@ -49,6 +49,9 @@ import {
   suiCashOutNotSent,
   type SuiCashOutView,
 } from "./sui-cash-out";
+import { LINQ_NO_ANSWER } from "./sui-cash-out";
+import { suiFeeCredit, suiFeeWords, takeSuiFeeCredit } from "./sui-naira";
+import type { SuiFeeRecord } from "./sui-naira";
 import { BURSR_FEE_ADDRESS, claimSuiSetupFee, keptNairaQuote, LINQ_WINDOW_MS, linqOrderFresh, linqOrderKey, orderPays, nairaBankFor, savedLinqOrder, suiEarningsAddress, suiNairaFees, withLinqSlot, type LinqOrderSaved } from "./sui-naira";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
@@ -172,6 +175,8 @@ const CONFIRM_CHANGES = "Their regular pay has changes you haven't confirmed yet
 const NAIRA_NOT_HERE = "Paying people in naira isn't available here yet.";
 const NAIRA_BUSY = "The naira service is busy just now. Try again in a minute.";
 const NAIRA_EXPIRED = "This naira payment's order ran out of time, so nothing was sent. Press Pay it yourself again for a fresh one.";
+const NAIRA_CLOSED = "The naira service's order isn't open any more, so nothing was sent. Press Pay it yourself again for a fresh one.";
+const CREDIT_CHANGED = "Your Bursr fee credit just changed. Press the button again to see the new amount.";
 /**
  * The owner's naira order is reused only while young enough to outlast the approval card (4 minutes), its grace
  * (1 minute) and a margin: Linq's deposit window is 10 minutes, and a late deposit is never sent.
@@ -191,8 +196,8 @@ interface OwnerPay {
   to: string;
   /** The item's tries when prepared: its key is `<id>:owner:<attempts>`. */
   attempts: number;
-  /** pay_naira_owner: the naira order it pays (`to` is its deposit address), checked again right before sending. */
-  naira?: { requestedAt: string; bankCode: string; accountNumber: string };
+  /** pay_naira_owner: the naira order it pays (`to` is its deposit address), checked again right before sending (Linq is asked too). */
+  naira?: { requestedAt: string; bankCode: string; accountNumber: string; linqOrderId: string | null };
 }
 
 interface Pending {
@@ -665,7 +670,10 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   const earnings = suiEarningsAddress();
   // Only looked at here: the one-time setup fee is claimed with the payment itself, when the approval claims it.
   const fees = earnings ? await suiNairaFees(db, item.id, cost, { claim: false }) : { feeMicros: 0n, setupMicros: 0n, totalMicros: 0n };
-  const feeUnits = rescale(fees.totalMicros, USD_DECIMALS, usdc.decimals);
+  // Less the business's fee credit (a fee paid on a payment that came back), down to 0; taken with the approval's claim.
+  const available = fees.totalMicros > 0n ? await suiFeeCredit(db, item.businessId) : 0n;
+  const credit = available < fees.totalMicros ? available : fees.totalMicros;
+  const feeUnits = rescale(fees.totalMicros - credit, USD_DECIMALS, usdc.decimals);
   const chain = await readVault(vaultId);
   if (cost + feeUnits > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this payment. Add money first.`);
 
@@ -676,15 +684,22 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   }
   const naira = formatNaira(BigInt(order.ngnKobo));
   const feeWords =
-    feeUnits > 0n ? `, plus Bursr's fee ${usdText(feeUnits)}${fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(fees.setupMicros)} setup)` : ""} to ${BURSR_FEE_ADDRESS}` : "";
+    credit > 0n
+      ? `. ${suiFeeWords(fees.totalMicros, credit, fees.setupMicros)}`
+      : feeUnits > 0n
+        ? `, plus Bursr's fee ${usdText(feeUnits)}${fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(fees.setupMicros)} setup)` : ""} to ${BURSR_FEE_ADDRESS}`
+        : "";
   return {
     itemId: item.id,
     parkedCode: item.payCode!,
     parkedRetryAt: item.retryAt,
     attempts: item.attempts,
     to,
-    naira: { requestedAt: saved!.requestedAt, bankCode: bank.bankCode, accountNumber: bank.accountNumber },
+    naira: { requestedAt: saved!.requestedAt, bankCode: bank.bankCode, accountNumber: bank.accountNumber, linqOrderId: order.id },
     setup: fees.setupMicros > 0n,
+    businessId: item.businessId,
+    credit,
+    fee: { feeMicros: fees.feeMicros.toString(), setupMicros: fees.setupMicros.toString(), creditMicros: credit.toString() },
     summary: `Pay ${item.payeeName} ${naira} (${item.forWhat}) to ${bank.accountName} at ${bank.bankName}: ${usdText(cost)} from your Bursr wallet${feeWords}. ${FEE_WORDS}`,
   };
 }
@@ -846,7 +861,11 @@ async function cashOutCalls(db: PrismaClient, tx: Transaction, vault: Transactio
   if (!orderId) throw new Error(WRONG_APPROVAL);
   const c = await cashOutToApprove(db, orderId);
   const usdc = suiUsdcToken();
-  const feeUnits = c.earnings ? rescale(c.fees.totalMicros, USD_DECIMALS, usdc.decimals) : 0n;
+  // Bursr's fee less the business's fee credit (a fee paid on a payment that came back), down to 0.
+  const gross = c.earnings ? c.fees.totalMicros : 0n;
+  const available = gross > 0n ? await suiFeeCredit(db, c.order.businessId) : 0n;
+  const credit = available < gross ? available : gross;
+  const feeUnits = rescale(gross - credit, USD_DECIMALS, usdc.decimals);
   const chain = await readVault(vaultId);
   if (c.units + feeUnits > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this cash-out and Bursr's fee. Cash out less, or add money first.`);
   vaultCall(tx, "owner_pay", [vault, tx.pure.vector("u8", Array.from(suiPaymentKey(cashOutKey(c.order.id)))), tx.pure.address(c.to), tx.pure.u64(c.units)]);
@@ -856,13 +875,17 @@ async function cashOutCalls(db: PrismaClient, tx: Transaction, vault: Transactio
   const o = c.order;
   const account = `your ${o.bankName ?? "bank"} account${o.accountName ? ` (${o.accountName}, ${o.accountNumber})` : ""}`;
   const fee =
-    feeUnits > 0n
-      ? `, including Bursr's fee of ${usdText(feeUnits)}${c.fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(c.fees.setupMicros)} setup)` : ""}.`
-      : ". No Bursr fee on this one.";
+    credit > 0n
+      ? `. ${suiFeeWords(gross, credit, c.fees.setupMicros)}.`
+      : feeUnits > 0n
+        ? `, including Bursr's fee of ${usdText(feeUnits)}${c.fees.setupMicros > 0n ? ` (with the one-time ${formatUsd(c.fees.setupMicros)} setup)` : ""}.`
+        : ". No Bursr fee on this one.";
   return {
     orderId: o.id,
+    businessId: o.businessId,
     sendBy: c.sendBy,
-    setup: feeUnits > 0n && c.fees.setupMicros > 0n,
+    setup: gross > 0n && c.fees.setupMicros > 0n,
+    credit,
     summary: `Cash out ${formatNaira(BigInt(o.ngnKobo))} to ${account}. ${usdText(c.units + feeUnits)} leaves your Bursr wallet${fee} ${FEE_WORDS}`,
   };
 }
@@ -913,7 +936,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
-  let pay: (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; setup?: boolean }) | null = null;
+  let pay: (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; setup?: boolean; businessId?: string; credit?: bigint; fee?: SuiFeeRecord }) | null = null;
   let cash: Awaited<ReturnType<typeof cashOutCalls>> | null = null;
 
   if (kind === "vault_create") {
@@ -1021,6 +1044,14 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       await releaseSuiCashOut(db, cash.orderId, claimRef);
       throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Continue again.");
     }
+    // The fee credit this approval was built with is taken with its claim (a compare-and-set): never used twice.
+    if (cash.credit > 0n) {
+      if ((await takeSuiFeeCredit(db, cash.businessId, cashOutSetupClaim(cash.orderId), cash.credit, { exact: true })) === null) {
+        await releaseSuiCashOut(db, cash.orderId, claimRef);
+        throw new Error(CREDIT_CHANGED);
+      }
+      await db.rampOrder.updateMany({ where: { id: cash.orderId, status: "approving", reference: claimRef }, data: { creditUsedMicros: cash.credit.toString() } });
+    }
     entry.cashOut = { orderId: cash.orderId, claimRef, ref: `${built.digest}@${maxEpoch}` };
   }
   if (pay) {
@@ -1037,6 +1068,12 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
       throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Pay it yourself again.");
     }
+    if (pay.credit && pay.credit > 0n && (await takeSuiFeeCredit(db, pay.businessId!, pay.itemId, pay.credit, { exact: true })) === null) {
+      await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
+      throw new Error(CREDIT_CHANGED);
+    }
+    // Bursr's fee in this approval, kept with its naira order: recorded as paid (and credited back if it's refunded) once it goes out.
+    if (pay.fee) await saveOwnerFee(db, pay.itemId, payingCode, pay.attempts, pay.fee);
     entry.pay = { itemId: pay.itemId, payingCode, ref: `${built.digest}@${maxEpoch}`, to: pay.to, attempts: pay.attempts, ...(pay.naira ? { naira: pay.naira } : {}) };
   }
   pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
@@ -1213,6 +1250,7 @@ async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error
       const bank = parseNairaAddress((await nairaPayeeNow(db, item)).address);
       if (bank?.bankCode !== pay.naira.bankCode || bank.accountNumber !== pay.naira.accountNumber) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
       else if (!linqOrderFresh(pay.naira, new Date(), OWNER_LINQ_SEND_BY_MS)) problem = new Error(NAIRA_EXPIRED);
+      else problem = await linqStillOpen(db, item, pay);
     } else if ((await payeeNow(db, item)) !== pay.to) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
   } catch (e) {
     problem = e instanceof Error ? e : new Error(String(e));
@@ -1222,6 +1260,37 @@ async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error
     return problem;
   }
   return (await markOwnerPaySending(db, pay.itemId, pay.payingCode, pay.ref)) ? true : new Error(TIMED_OUT);
+}
+
+/**
+ * The naira order, asked of Linq once right before the vault pays it: only "initiated" (waiting for the money) may be
+ * paid. Not open any more: its saved order is marked too old, so the next "Pay it yourself" moves on to a fresh one
+ * (after the vault check, moveOwnerKey). No answer: refused, to try again. Null when it's fine (or practice: no order).
+ */
+async function linqStillOpen(db: PrismaClient, item: ItemRow, pay: OwnerPay): Promise<Error | null> {
+  const id = pay.naira?.linqOrderId;
+  const provider = rampProvider();
+  if (!id || provider?.name !== "linq") return null;
+  let status: string;
+  try {
+    if (!provider.orderStatus) throw new Error("no status check");
+    status = (await provider.orderStatus(id)).trim();
+  } catch {
+    return new Error(LINQ_NO_ANSWER);
+  }
+  if (status === "initiated") return null;
+  const key = ownerPayKey(item.id, pay.attempts);
+  const saved = savedLinqOrder(item.quote, "ownerLinq", key);
+  if (saved) await db.planItem.updateMany({ where: { id: item.id, quote: item.quote }, data: { quote: withLinqSlot(item.quote, "ownerLinq", { ...saved, requestedAt: new Date(0).toISOString() }) } });
+  return new Error(NAIRA_CLOSED);
+}
+
+/** The owner's approval's Bursr fee, on its saved naira order (by key), for when it is recorded as paid. */
+async function saveOwnerFee(db: PrismaClient, itemId: string, payingCode: string, attempts: number, fee: SuiFeeRecord) {
+  const row = await db.planItem.findUnique({ where: { id: itemId } });
+  const saved = row ? savedLinqOrder(row.quote, "ownerLinq", ownerPayKey(itemId, attempts)) : null;
+  if (!row || !saved) return;
+  await db.planItem.updateMany({ where: { id: itemId, payStatus: "paying", payCode: payingCode, quote: row.quote }, data: { quote: withLinqSlot(row.quote, "ownerLinq", { ...saved, fee }) } });
 }
 
 /** Counts what sending cost Bursr toward the day's fee allowance. Never fails the owner's action: a lost count is only logged. */

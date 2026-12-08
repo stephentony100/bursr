@@ -94,6 +94,8 @@ export function suiSavedWords(e: unknown): { ok: boolean; message: string } | nu
 /** What the owner reads about a Sui cash-out at each step (lib/sui-cash-out.ts states). */
 export function suiCashOutWords(o: SuiCashOutView): { tone: "ok" | "waiting" | "refuse"; text: string } | null {
   const to = `your ${o.bankName ?? "bank"} account${o.accountName ? ` (${o.accountName})` : ""}`;
+  // Sent, but the network hasn't confirmed it yet: never "Sent" until it has.
+  if (o.status === "paying" && o.checking) return { tone: "waiting", text: "Checking that it went through…" };
   if (o.status === "paying") return { tone: "waiting", text: `Sent. ${o.ngn} is on its way to ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
   if (o.status === "done") return { tone: "ok", text: `${o.ngn} reached ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
   if (o.status === "refunded") return { tone: "refuse", text: `Your bank payout failed. The ${o.usd} is coming back to your Bursr wallet.` };

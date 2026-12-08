@@ -17,7 +17,9 @@ type Order = { kind: string; status: string; provider: string; usdMicros: string
 
 /** Bursr's fees on an order, once Bursr has taken them. */
 export function earnedOn(o: Order): bigint {
-  const taken = o.kind === "on" ? (FEES_TAKEN.on as readonly string[]).includes(o.status) : (FEES_TAKEN.off as readonly string[]).includes(o.status);
+  // Only the Stellar edition's orders: a Sui cash-out ("sui_off") pays its fee straight to Bursr's Sui address, never this account.
+  const taken =
+    o.kind === "on" ? (FEES_TAKEN.on as readonly string[]).includes(o.status) : o.kind === "off" ? (FEES_TAKEN.off as readonly string[]).includes(o.status) : false;
   return taken ? BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros) : 0n;
 }
 
