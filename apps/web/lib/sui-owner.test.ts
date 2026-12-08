@@ -1802,15 +1802,16 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     expect(await setupSetting()).toBeNull();
   });
 
-  it("a payment that carried the setup fee and was refunded keeps it: the next one carries none", async () => {
+  it("a payment that carried the setup fee and came back refunded gives it up: the next one that goes through carries it", async () => {
     const a = await oneOff();
     const pa = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: a.id });
     h.executeSigned.mockResolvedValueOnce(done(digestOf(pa)));
     await submitSuiOwnerTx(t.db, owner, { correlationId: pa.correlationId, signature: await sign(pa) });
-    await t.db.planItem.update({ where: { id: a.id }, data: { payStatus: "refunded" } });
+    await applySuiLinqUpdate(t.db, `ord_${a.id}:owner:0:058:0123456789:n5000000`, "failed", "order.failed");
+    expect(await setupSetting()).toBeNull();
     const b = await oneOff();
-    expect((await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id })).summary).not.toMatch(/setup/);
-    expect((await setupSetting())?.value).toBe(a.id);
+    expect((await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id })).summary).toMatch(/one-time \$0\.50 setup, \$0\.15 credit used/);
+    expect((await setupSetting())?.value).toBe(b.id);
   });
 
   it("Linq is asked once right before sending: an order no longer open is never paid, and the next try moves on to a fresh one", async () => {
@@ -1850,7 +1851,9 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
 
     await applySuiLinqUpdate(t.db, `ord_${item.id}:owner:0:058:0123456789:n5000000`, "failed", "order.failed");
     expect(await row(item.id)).toMatchObject({ payStatus: "refunded", payReason: expect.stringMatching(/Bursr's fee is credited to your next payout\.$/) });
-    expect(await suiFeeCredit(t.db, "main")).toBe(650_000n);
+    // The percentage only; the setup fee's claim is released for the next payment that goes through.
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect(await setupSetting()).toBeNull();
   });
 
   it("a one-off asked for in naira whose naira isn't on record is never paid as dollars", async () => {
@@ -2190,7 +2193,14 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
       const { applySuiCashOutUpdate } = await import("./sui-cash-out");
       await applySuiCashOutUpdate(t.db, "ord_1", "failed", "order.failed");
       expect(await order(view.id)).toMatchObject({ status: "refunded" });
-      expect(await suiFeeCredit(t.db, "main")).toBe(650_000n);
+      // The percentage only; the setup fee goes with the next cash-out or payout that goes through, once.
+      expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+      expect(await setupSetting()).toBeNull();
+      const next = await start();
+      expect(next).toMatchObject({ setupFee: "$0.50" });
+      const p2 = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: next.id });
+      expect(p2.summary).toMatch(/Bursr's fee: \$0\.65 \(with the one-time \$0\.50 setup, \$0\.15 credit used\)/);
+      expect((await setupSetting())?.value).toBe(`ramp:${next.id}`);
       expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "sui_cash_out_update" } })).message).toMatch(/The money is back in your wallet\. Bursr's fee is credited to your next payout\.$/);
     });
   });

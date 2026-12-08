@@ -196,8 +196,8 @@ export async function suiNairaFees(db: PrismaClient, itemId: string, usdcUnits: 
 // --- Bursr's fee credit: a fee paid on a payment that came back --------------------------------
 
 /**
- * When a Sui cash-out or naira payout comes back refunded after Bursr's fee on it was paid, that fee is owed back as a
- * credit: it comes off the business's next Bursr fee on Sui (a cash-out, a naira payout, or the owner's naira pay), down
+ * When a Sui cash-out or naira payout comes back refunded after Bursr's fee on it was paid, its percentage fee is owed
+ * back as a credit (the setup fee isn't: its claim is released instead, refundSuiFee): it comes off the business's next Bursr fee on Sui (a cash-out, a naira payout, or the owner's naira pay), down
  * to 0, and anything left carries forward. One setting per business (integer micro-dollars), changed only by
  * compare-and-set, so a credit is never used twice nor recorded twice:
  * - `credit`: what is owed now;
@@ -309,21 +309,54 @@ export function suiFeeWords(grossMicros: bigint, creditMicros: bigint, setupMicr
 }
 
 /**
- * A naira payout came back refunded: the Bursr fee recorded as paid on it (its "bursr_fee" record: the agent's, or the
- * owner's own naira pay) becomes credit, once. True when credited now.
+ * A naira payout came back refunded: the percentage fee recorded as paid on it (its "bursr_fee" record: the agent's, or
+ * the owner's own naira pay) becomes credit, and the setup fee claim it held is released (refundSuiFee), once. True
+ * when a fee was credited now.
  */
 export async function creditSuiPayoutFee(db: PrismaClient, item: { id: string; businessId: string }): Promise<boolean> {
   const row = await db.auditEvent.findFirst({ where: { kind: "bursr_fee", data: { contains: `"itemId":${JSON.stringify(item.id)}` } } });
-  if (!row?.data) return false;
-  const d = JSON.parse(row.data) as { feeMicros?: string; setupMicros?: string };
-  const gross = BigInt(d.feeMicros ?? "0") + BigInt(d.setupMicros ?? "0");
-  return creditSuiFee(db, item.businessId, item.id, gross);
+  const d = row?.data ? (JSON.parse(row.data) as { feeMicros?: string }) : {};
+  const fee = BigInt(d.feeMicros ?? "0");
+  // Even with no fee on record, a setup claim this payment held is released.
+  return (await refundSuiFee(db, item.businessId, item.id, fee)) && fee > 0n;
 }
 
 /** Bursr's fee credits still owed, across every business (`db` unscoped: the admin view). */
 export async function suiFeeCreditsOwed(db: PrismaClient): Promise<bigint> {
   const rows = await db.setting.findMany({ where: { key: { endsWith: CREDIT_KEY } } });
   return rows.filter((r) => r.key === CREDIT_KEY || r.key.endsWith(`:${CREDIT_KEY}`)).reduce((sum, r) => sum + BigInt(readLedger(r.value).credit), 0n);
+}
+
+class LedgerClash extends Error {}
+
+/**
+ * A Sui cash-out or naira payout came back refunded (owner decision, 8 Dec 2026): its percentage fee (`feeMicros`)
+ * becomes credit, and the one-time setup fee is not credited but its claim is released (only if this payment still
+ * holds it), so the next payment that goes through carries it, once. Both in one transaction with the ledger's
+ * compare-and-set: the payment is marked credited, so of any number of refund handlers exactly one credits and
+ * releases. True for that one.
+ */
+export async function refundSuiFee(db: PrismaClient, businessId: string, payId: string, feeMicros: bigint): Promise<boolean> {
+  const key = creditKey(businessId);
+  const setupKey = businessId === "main" ? SETUP_KEY : `${businessId}:${SETUP_KEY}`;
+  for (let i = 0; i < 50; i++) {
+    try {
+      return await db.$transaction(async (tx) => {
+        const row = await tx.setting.findUnique({ where: { key } });
+        const l = readLedger(row?.value);
+        if (l.credited.includes(payId)) return false;
+        const value = JSON.stringify({ ...l, credit: (BigInt(l.credit) + (feeMicros > 0n ? feeMicros : 0n)).toString(), credited: [...l.credited, payId] });
+        if (!row) await tx.setting.create({ data: { key, value } });
+        else if ((await tx.setting.updateMany({ where: { key, value: row.value }, data: { value } })).count !== 1) throw new LedgerClash();
+        await tx.setting.deleteMany({ where: { key: setupKey, value: payId } });
+        return true;
+      });
+    } catch (e) {
+      if (e instanceof LedgerClash || /Unique constraint/i.test(String(e))) continue; // changed meanwhile: read it again
+      throw e;
+    }
+  }
+  throw new Error("Bursr's fee credit is busy just now. Please try again.");
 }
 
 /** Words added to a refund when its fee became credit. */

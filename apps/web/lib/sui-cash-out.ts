@@ -8,11 +8,11 @@ import { formatNgn, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type BankA
 import { rampProvider, type RampOrderView } from "./ramp-orders";
 import { readVault, transactionStatus, type SuiTxStatus } from "./sui";
 import {
-  creditSuiFee,
   FEE_CREDITED,
   LINQ_WINDOW_MS,
   linqOrderKey,
   linqOutcome,
+  refundSuiFee,
   releaseSuiSetupFee,
   returnSuiFeeCredit,
   settleSuiFeeCredit,
@@ -484,7 +484,8 @@ export async function applySuiCashOutUpdate(
   const next = o.state === "done" ? "done" : o.state === "refunded" ? "refunded" : "failed";
   const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" }, data: { status: next } });
   if (count === 0) return;
-  const credited = next === "refunded" && (await creditSuiFee(db, order.businessId, cashOutSetupClaim(order.id), BigInt(order.bursrFeeMicros) + BigInt(order.setupFeeMicros)));
+  // Refunded: its percentage fee becomes credit and its setup fee claim is released (charged on the next payment that goes through).
+  const credited = next === "refunded" && (await refundSuiFee(db, order.businessId, cashOutSetupClaim(order.id), BigInt(order.bursrFeeMicros))) && BigInt(order.bursrFeeMicros) > 0n;
   const ngn = formatNaira(BigInt(order.ngnKobo));
   const message =
     next === "done"

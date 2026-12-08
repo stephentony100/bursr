@@ -382,9 +382,11 @@ describe("Bursr's fee credit on the agent's naira pay (a fee paid on a payment t
     const outcome = vi.fn<AgentAccount["outcome"]>(async (ref: string): Promise<Outcome> => (ref.startsWith("linq:") ? linqOutcome("failed") : { state: "done", txHash: "D1" }));
     await refreshLivePayments(t.db, { ...fakeAccount().account, outcome });
     expect(await row(item.id)).toMatchObject({ payStatus: "refunded", payReason: expect.stringMatching(/Bursr's fee is credited to your next payout\.$/) });
-    expect(await suiFeeCredit(t.db, "main")).toBe(750_000n);
+    // Only the percentage is credited; the setup fee's claim is released instead.
+    expect(await suiFeeCredit(t.db, "main")).toBe(250_000n);
+    expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
     await applySuiLinqUpdate(t.db, `ord_${item.id}:linq:058:0123456789:n8000000`, "failed", "order.failed");
-    expect(await suiFeeCredit(t.db, "main")).toBe(750_000n);
+    expect(await suiFeeCredit(t.db, "main")).toBe(250_000n);
   });
 });
 
@@ -569,16 +571,21 @@ describe("the one-time setup fee is charged once", () => {
   });
   const feeOf = (execute: ReturnType<typeof fakeAccount>["execute"]) => execute.mock.calls.find(([req]) => req.kind === "withdraw" && req.recipient === EARNINGS)?.[0];
 
-  it("a payment that carried it and was later refunded keeps it: no second setup fee", async () => {
+  it("a payment that carried it and came back refunded gives it up: the next payment that goes through carries it, once", async () => {
     const first = await kemiItem();
     const a = fakeAccount();
     await payItem(t.db, a.account, first, noQuote, WED, opts());
     expect(feeOf(a.execute)).toMatchObject({ amount: 750_000n });
-    await t.db.planItem.update({ where: { id: first.id }, data: { payStatus: "refunded" } });
+    await applySuiLinqUpdate(t.db, `ord_${first.id}:linq:058:0123456789:n8000000`, "failed", "order.failed");
+    expect((await row(first.id)).payStatus).toBe("refunded");
+    // The next fee: $0.25 + the $0.50 setup, less the $0.25 credit from the refund.
     const next = await kemiItem({ dueKey: "k2" });
     const b = fakeAccount();
     await payItem(t.db, b.account, next, noQuote, WED, opts());
-    expect(feeOf(b.execute)).toMatchObject({ amount: 250_000n });
+    expect(feeOf(b.execute)).toMatchObject({ amount: 500_000n });
+    const third = fakeAccount();
+    await payItem(t.db, third.account, await kemiItem({ dueKey: "k3" }), noQuote, WED, opts());
+    expect(feeOf(third.execute)).toMatchObject({ amount: 250_000n });
   });
 
   it("held by the owner's approval of another payment, the agent's fee carries none", async () => {

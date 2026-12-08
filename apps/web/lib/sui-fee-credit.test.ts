@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { creditSuiFee, returnSuiFeeCredit, settleSuiFeeCredit, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
+import { claimSuiSetupFee, creditSuiFee, refundSuiFee, returnSuiFeeCredit, settleSuiFeeCredit, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
 import { scoped } from "./tenant";
 import { createTestDb } from "./test-db";
 
@@ -65,5 +65,45 @@ describe("Bursr's fee credit (Sui)", () => {
     expect(await suiFeeCredit(t.db, "main")).toBe(0n);
     expect(await takeSuiFeeCredit(scoped(t.db, "b_one"), "b_one", "x", 100_000n)).toBe(100_000n);
     expect(await suiFeeCredit(t.db, "b_one")).toBe(550_000n);
+  });
+});
+
+describe("a refunded payment's fees (owner decision: the setup fee is charged once, on the first payment that goes through)", () => {
+  const setup = () => t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } });
+
+  it("credits only the percentage part, and releases the setup fee claim instead", async () => {
+    expect(await claimSuiSetupFee(t.db, "ramp:o1")).toBe(true);
+    expect(await refundSuiFee(t.db, "main", "ramp:o1", 150_000n)).toBe(true);
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect(await setup()).toBeNull();
+    // The next payment that goes through carries the setup fee, once.
+    expect(await claimSuiSetupFee(t.db, "item2")).toBe(true);
+    expect(await claimSuiSetupFee(t.db, "item3")).toBe(false);
+  });
+
+  it("is handled once: a second refund neither credits again nor releases the next payment's claim", async () => {
+    await claimSuiSetupFee(t.db, "ramp:o1");
+    await refundSuiFee(t.db, "main", "ramp:o1", 150_000n);
+    await claimSuiSetupFee(t.db, "item2");
+    expect(await refundSuiFee(t.db, "main", "ramp:o1", 150_000n)).toBe(false);
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect((await setup())?.value).toBe("item2");
+  });
+
+  it("in a race, exactly one refund handler credits and releases", async () => {
+    await claimSuiSetupFee(t.db, "ramp:o1");
+    const won = await Promise.all([1, 2, 3, 4].map(() => refundSuiFee(t.db, "main", "ramp:o1", 150_000n)));
+    expect(won.filter(Boolean)).toHaveLength(1);
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect(await setup()).toBeNull();
+  });
+
+  it("only its own claim is released (another business's, or another payment's, stays)", async () => {
+    await claimSuiSetupFee(t.db, "item9");
+    await t.db.business.create({ data: { id: "b_two", name: "Two", ownerAccountId: "sui:0x2", rules: "{}" } });
+    await claimSuiSetupFee(scoped(t.db, "b_two"), "ramp:o1");
+    await refundSuiFee(t.db, "b_two", "ramp:o1", 0n);
+    expect((await setup())?.value).toBe("item9");
+    expect(await t.db.setting.findUnique({ where: { key: "b_two:sui_naira_setup_fee" } })).toBeNull();
   });
 });

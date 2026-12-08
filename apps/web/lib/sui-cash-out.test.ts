@@ -120,11 +120,15 @@ describe("Linq's word on a cash-out whose send the network hadn't confirmed: the
     expect(await audits()).toHaveLength(0);
   });
 
-  it("a refund credits Bursr's fee once, however often Linq says it", async () => {
-    await cashOut();
+  it("a refund credits Bursr's percentage fee and releases its setup fee claim, once however often Linq says it", async () => {
+    const o = await cashOut();
+    await t.db.setting.create({ data: { key: "sui_naira_setup_fee", value: `ramp:${o.id}` } });
     await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed");
+    expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
+    await t.db.setting.create({ data: { key: "sui_naira_setup_fee", value: "next-payment" } });
     await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed");
-    expect(await suiFeeCredit(t.db, "main")).toBe(650_000n);
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect((await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } }))?.value).toBe("next-payment");
   });
 });
 
