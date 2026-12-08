@@ -7,12 +7,14 @@ const calls = vi.hoisted(() => ({
   refunds: vi.fn(async () => {}),
   sui: vi.fn(async () => {}),
   suiCashOut: vi.fn(async () => {}),
+  suiNairaIn: vi.fn(async () => {}),
   isSui: vi.fn(async () => false),
 }));
 vi.mock("@/lib/db", () => ({ db: () => ({}) }));
 vi.mock("@/lib/ramp-orders", () => ({ applyLinqUpdate: calls.update, applyLinqOnrampUpdate: calls.onramp, returnRefunds: calls.refunds }));
 vi.mock("@/lib/sui-naira", () => ({ applySuiLinqUpdate: calls.sui, isSuiLinqOrder: calls.isSui }));
 vi.mock("@/lib/sui-cash-out", () => ({ applySuiCashOutUpdate: calls.suiCashOut }));
+vi.mock("@/lib/sui-naira-in", () => ({ applySuiNairaInUpdate: calls.suiNairaIn }));
 
 import { POST } from "./route";
 
@@ -38,6 +40,7 @@ describe("Linq webhook", () => {
     expect(calls.onramp).toHaveBeenCalledWith(expect.anything(), "ord_sui_1", "disbursed", "order.completed");
     expect(calls.sui).not.toHaveBeenCalled();
     expect(calls.suiCashOut).not.toHaveBeenCalled();
+    expect(calls.suiNairaIn).not.toHaveBeenCalled();
   });
 
   it("returns refunds after a failed Stellar order", async () => {
@@ -67,6 +70,17 @@ describe("Linq webhook", () => {
     expect(calls.sui).toHaveBeenCalledTimes(1);
     expect(calls.refunds).not.toHaveBeenCalled();
     expect(calls.update).not.toHaveBeenCalled();
+    calls.isSui.mockResolvedValue(false);
+  });
+
+  it("a Sui naira-in (delivered on Stellar, so its event may say stellar) is found by its order: the Sui naira-in handler only", async () => {
+    calls.isSui.mockResolvedValue(true);
+    const res = await POST(signed({ ...event, orderId: "on_1", chain: "stellar", status: "completed" }));
+    expect(res.status).toBe(200);
+    expect(calls.suiNairaIn).toHaveBeenCalledWith(expect.anything(), "on_1", "completed", "order.completed");
+    expect(calls.onramp).not.toHaveBeenCalled();
+    expect(calls.update).not.toHaveBeenCalled();
+    expect(calls.refunds).not.toHaveBeenCalled();
     calls.isSui.mockResolvedValue(false);
   });
 

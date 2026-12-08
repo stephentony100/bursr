@@ -409,9 +409,15 @@ export function keptNairaQuote(quoteJson: string | null | undefined, { keepOrder
  */
 export const SUI_CASH_OUT = "sui_off";
 
-/** True when a Sui cash-out, or a sent naira payout of the Sui edition, carries this Linq order (found across all businesses: `db` unscoped). */
+/**
+ * RampOrder.kind of naira in for a Sui wallet (lib/sui-naira-in.ts): Linq's Stellar onramp to Bursr's fee account,
+ * then NEAR Intents to the vault. The Stellar edition's order code never touches one of these either.
+ */
+export const SUI_NAIRA_IN = "sui_on";
+
+/** True when a Sui cash-out or naira-in, or a sent naira payout of the Sui edition, carries this Linq order (found across all businesses: `db` unscoped). */
 export async function isSuiLinqOrder(db: PrismaClient, linqOrderId: string): Promise<boolean> {
-  if ((await db.rampOrder.count({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } })) > 0) return true;
+  if ((await db.rampOrder.count({ where: { providerOrderId: linqOrderId, kind: { in: [SUI_CASH_OUT, SUI_NAIRA_IN] } } })) > 0) return true;
   return (await db.planItem.count({ where: { references: { contains: JSON.stringify(`${LINQ_REF}${linqOrderId}`) } } })) > 0;
 }
 

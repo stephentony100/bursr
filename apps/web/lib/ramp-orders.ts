@@ -253,8 +253,15 @@ export async function rampPerson(db: PrismaClient): Promise<RampPersonView | nul
  * The NIN goes to Linq only; Bursr keeps the name, email, phone and whether
  * they are verified.
  */
-export async function verifyForNaira(db: PrismaClient, owner: OwnerSession, p: { firstName: string; lastName: string; email: string; phone: string; nin: string }): Promise<RampPersonView> {
+export async function verifyForNaira(db: PrismaClient, owner: OwnerSession, p: RampPersonInput): Promise<RampPersonView> {
   await assertStellarOwner(db, owner);
+  return verifyRampPerson(db, owner, p);
+}
+
+export type RampPersonInput = { firstName: string; lastName: string; email: string; phone: string; nin: string };
+
+/** verifyForNaira's work, once the caller has checked it's the owner (the Sui edition checks its own way: lib/sui-owner.ts). */
+export async function verifyRampPerson(db: PrismaClient, owner: OwnerSession, p: RampPersonInput): Promise<RampPersonView> {
   const business = await getBusiness(db);
   if (readEnv().LINQ_MODE !== "live") throw new RampError("Verification is only needed for real naira. Practice needs none.");
   const person = { firstName: p.firstName.trim(), lastName: p.lastName.trim(), email: p.email.trim(), phone: p.phone.replace(/\s+/g, "") };
@@ -712,9 +719,13 @@ export async function refreshLinqOrders(db: PrismaClient): Promise<void> {
   await returnRefunds(db);
 }
 
-/** Puts refunded USDC (back in Bursr's fee account) into each waiting business's vault, with Bursr's fees on it, oldest first, while the fee account holds enough. */
+/**
+ * Puts refunded USDC (back in Bursr's fee account) into each waiting business's vault, with Bursr's fees on it, oldest
+ * first, while the fee account holds enough. Cash-outs only: a Sui naira-in Bursr holds ("sui_on", refund_pending) is
+ * the owner's and the admin's to sort out (lib/sui-naira-in.ts), never deposited into a Stellar vault.
+ */
 export async function returnRefunds(db: PrismaClient): Promise<void> {
-  const waiting = await db.rampOrder.findMany({ where: { status: "refund_pending" }, orderBy: { createdAt: "asc" } });
+  const waiting = await db.rampOrder.findMany({ where: { kind: "off", status: "refund_pending" }, orderBy: { createdAt: "asc" } });
   if (waiting.length === 0) return;
   const fee = feeKeypair();
   for (const o of waiting) {

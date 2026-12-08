@@ -332,11 +332,13 @@ model RampOrder {
   businessId     String    @default("main")
   /// "on": naira → USDC into the vault. "off": USDC from the vault → naira to a bank.
   /// "sui_off": the owner's cash-out from the Sui vault (lib/sui-cash-out.ts); the Stellar order code never takes it.
+  /// "sui_on": naira in for a Sui wallet (lib/sui-naira-in.ts): Linq to Bursr's Stellar fee account, then NEAR Intents to the vault.
   kind           String
   /// "practice" (no real money) or "linq".
   provider       String
   /// quoted → awaiting_payment (on) / paying (off) → done, or failed / expired.
   /// sui_off: quoted → approving → paying → done, or refunded (back on the vault) / failed / expired.
+  /// sui_on: awaiting_payment → paying → delivering → swapping → done, or failed (Linq) / refund_pending (Bursr holds it for the owner).
   status         String
   usdMicros      String
   ngnKobo        String
@@ -365,6 +367,9 @@ model RampOrder {
   setupFeeMicros String    @default("0")
   /// sui_off: the part of Bursr's fees (above) paid with the business's fee credit (lib/sui-naira.ts), not from the vault.
   creditUsedMicros String  @default("0")
+  /// sui_on: the 1Click swap as JSON (lib/sui-naira-in.ts SuiSwapState): the vault, the price shown, each try's checked
+  /// quote (with 1Click's signature) and its Stellar send. Null for every other kind.
+  swap           String?
   /// The Stellar transaction that moved the USDC. sui_off: the Sui transaction's digest ("<digest>@<maxEpoch>" until confirmed).
   txHash         String?
   expiresAt      DateTime

@@ -13,7 +13,7 @@ vi.mock("./sui-network", async (importOriginal) => {
   };
 });
 
-import { getStatus, liveQuoteFromSui, ONECLICK_MAINNET_ONLY, QuoteRequestSchema, SUI_USDC_ONECLICK } from "./oneclick";
+import { getStatus, liveQuoteFromSui, ONECLICK_MAINNET_ONLY, quoteStellarToSui, QuoteRequestSchema, STELLAR_USDC_ONECLICK, SUI_USDC_ONECLICK } from "./oneclick";
 import { suiNetwork } from "./sui-network";
 import { USDT_TRON } from "./test-fixtures";
 
@@ -170,5 +170,65 @@ describe("getStatus", () => {
     expect(s.swapDetails?.destinationChainTxHashes?.[0].hash).toBe("tronhash");
     expect(s.swapDetails?.amountOut).toBe("50000000");
     expect(s.quoteResponse?.quoteRequest).toMatchObject({ recipient: TRON, destinationAsset: USDT_TRON.assetId });
+  });
+});
+
+describe("quoteStellarToSui (naira in for a Sui wallet)", () => {
+  const FEE = "GBURSRFEEACCOUNTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+  const STELLAR_DEP = "GDEPOSITADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+  const stellarQuote = (quote: Record<string, unknown> = {}) => ({
+    correlationId: "c1",
+    timestamp: NOW.toISOString(),
+    signature: "ed25519:sig",
+    quoteRequest: { recipient: VAULT, destinationAsset: SUI_USDC_ONECLICK, originAsset: STELLAR_USDC_ONECLICK, refundTo: FEE, swapType: "EXACT_INPUT", depositMode: "MEMO" },
+    quote: { depositAddress: STELLAR_DEP, depositMemo: "12345", amountIn: "306000000", amountInFormatted: "30.6", amountOut: "30550000", minAmountOut: "30245000", deadline: "2026-12-09T10:20:00.000Z", timeEstimate: 52, ...quote },
+  });
+
+  it("the Stellar USDC id is the one 1Click lists (GET /v0/tokens, 8 Dec 2026)", () => {
+    expect(STELLAR_USDC_ONECLICK).toBe("nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu");
+  });
+
+  it("a live quote is refused on testnet, before anything is asked of 1Click", async () => {
+    expect(await quoteStellarToSui({ dry: false, amountIn: 306_000_000n, recipient: VAULT, refundTo: FEE }, NOW)).toEqual({ ok: false, reason: ONECLICK_MAINNET_ONLY });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a dry quote (the price shown first) asks EXACT_INPUT Stellar USDC → Sui USDC, to the vault, refunds to the fee account, MEMO deposit", async () => {
+    fetchMock.mockResolvedValue(reply(stellarQuote({ depositAddress: undefined, depositMemo: undefined, deadline: undefined })));
+    const r = await quoteStellarToSui({ dry: true, amountIn: 306_000_000n, recipient: VAULT, refundTo: FEE }, NOW);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      dry: true,
+      swapType: "EXACT_INPUT",
+      slippageTolerance: 100,
+      originAsset: STELLAR_USDC_ONECLICK,
+      depositType: "ORIGIN_CHAIN",
+      destinationAsset: SUI_USDC_ONECLICK,
+      amount: "306000000",
+      refundTo: FEE,
+      refundType: "ORIGIN_CHAIN",
+      recipient: VAULT,
+      recipientType: "DESTINATION_CHAIN",
+      deadline: "2026-12-09T10:20:00.000Z",
+      depositMode: "MEMO",
+      quoteWaitingTimeMs: 3000,
+    });
+    expect(r).toMatchObject({ ok: true, quote: { depositAddress: null, amountIn: 306_000_000n, amountOut: 30_550_000n, minAmountOut: 30_245_000n, deadline: null } });
+  });
+
+  it("on mainnet a live quote keeps the deposit address, its memo, the signature and the whole answer", async () => {
+    h.network = "mainnet";
+    fetchMock.mockResolvedValue(reply(stellarQuote()));
+    const r = await quoteStellarToSui({ dry: false, amountIn: 306_000_000n, recipient: VAULT, refundTo: FEE }, NOW);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ dry: false, depositMode: "MEMO" });
+    expect(r).toMatchObject({ ok: true, quote: { depositAddress: STELLAR_DEP, depositMemo: "12345", signature: "ed25519:sig", deadline: "2026-12-09T10:20:00.000Z", raw: stellarQuote() } });
+  });
+
+  it("a live answer with no deposit address, or an error, is no quote", async () => {
+    h.network = "mainnet";
+    fetchMock.mockResolvedValueOnce(reply(stellarQuote({ depositAddress: undefined })));
+    expect(await quoteStellarToSui({ dry: false, amountIn: 1n, recipient: VAULT, refundTo: FEE }, NOW)).toMatchObject({ ok: false });
+    fetchMock.mockResolvedValueOnce(reply({ message: "Quoting for this pair is not available" }, 400));
+    expect(await quoteStellarToSui({ dry: false, amountIn: 1n, recipient: VAULT, refundTo: FEE }, NOW)).toEqual({ ok: false, reason: "No price quote: Quoting for this pair is not available" });
   });
 });

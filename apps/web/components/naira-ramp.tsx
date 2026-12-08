@@ -7,6 +7,7 @@ import { friendlyError } from "@/lib/errors";
 import { parseUnits, USD_DECIMALS } from "@/lib/money";
 import type { RampOrderView } from "@/lib/ramp-orders";
 import type { SuiCashOutView } from "@/lib/sui-cash-out";
+import type { SuiNairaInView } from "@/lib/sui-naira-in";
 import { stellarNetwork } from "@/lib/stellar-network";
 import { SuiApprovalCard } from "./sui-approval-card";
 import { suiCashOutWords } from "./sui-outcome";
@@ -16,9 +17,11 @@ import { confirmCashOut, post } from "./wallet";
 // Naira in and out on the Wallet page (lib/ramp-orders.ts). Add money: an
 // amount → where to send the naira → it lands in the Bursr wallet. Cash out:
 // an amount and a bank account → who it goes to → one passkey tap → paid.
-// Sui edition (lib/sui-cash-out.ts): cash out only, in naira or dollars; the
+// Sui edition (lib/sui-cash-out.ts): cash out in naira or dollars; the
 // approval card shows what leaves the wallet (Bursr's fee included) before the
-// passkey, and the page follows the cash-out until the naira lands.
+// passkey, and the page follows the cash-out until the naira lands. Naira in
+// (lib/sui-naira-in.ts) is the same screen, with the price of moving the money
+// to the Sui wallet shown before the owner sends any naira.
 
 const button = "rounded-xl bg-ledger px-4 py-2 text-sm font-semibold text-white hover:bg-indigo disabled:opacity-60";
 const quiet = "rounded-xl border border-line bg-card px-4 py-2 text-sm font-semibold hover:border-ink/40 disabled:opacity-60";
@@ -123,27 +126,39 @@ function VerifyForNaira({ onDone }: { onDone: () => void }) {
   );
 }
 
-export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd: string | null; practice: boolean; needsVerify: boolean }) {
+/** A naira-in as the page has it: the Stellar edition's view, or the Sui edition's (with the price of moving it to Sui). */
+type InOrder = RampOrderView & Partial<Pick<SuiNairaInView, "words" | "held">>;
+
+/** What the page says while a real naira-in is on its way. */
+function inStatusWords(order: InOrder, sui: boolean): string {
+  if (order.status === "awaiting_payment") return "Waiting for your transfer. This page updates by itself, or you can leave it.";
+  if (!sui) return "Transfer received. Your USDC is on its way to your Bursr wallet.";
+  return order.status === "swapping" ? "Your dollars are on their way to your Bursr wallet on Sui. This takes a few minutes." : "Transfer received. Bursr is moving your dollars to your Bursr wallet on Sui.";
+}
+
+export function NairaIn({ suggestedUsd, practice, needsVerify, chain = "stellar" }: { suggestedUsd: string | null; practice: boolean; needsVerify: boolean; chain?: "stellar" | "sui" }) {
   const router = useRouter();
+  const sui = chain === "sui";
   const [amount, setAmount] = useState("");
-  const [order, setOrder] = useState<RampOrderView | null>(null);
+  const [order, setOrder] = useState<InOrder | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const orderId = order?.id ?? null;
-  const waiting = order !== null && !order.practice && (order.status === "awaiting_payment" || order.status === "paying" || order.status === "delivering");
+  const waiting = order !== null && !order.practice && ["awaiting_payment", "paying", "delivering", "swapping"].includes(order.status);
 
   // Real naira: check every 15 seconds until the money lands (Linq's webhook may have done it already).
   useEffect(() => {
     if (!waiting || !orderId) return;
     const t = setInterval(async () => {
       try {
-        const now = await post<RampOrderView | null>("/api/ramp", { step: "in_status", orderId });
+        const now = await post<InOrder | null>("/api/ramp", { step: "in_status", orderId });
         if (!now) return;
         setOrder(now);
         if (now.status === "done") {
-          setMsg({ ok: true, text: `${now.usd} is in your Bursr wallet. Your agent can pay from it now.` });
+          setMsg({ ok: true, text: `${now.words ?? `${now.usd} is in your Bursr wallet`}. Your agent can pay from it now.` });
           router.refresh();
         } else if (now.status === "failed") setMsg({ ok: false, text: "This deposit didn't complete. If you sent naira, it goes back to your bank." });
+        else if (now.status === "refund_pending") setMsg({ ok: false, text: now.held ?? "Bursr is holding your money and will sort it out with you." });
       } catch {
         /* keep waiting */
       }
@@ -155,7 +170,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
     setBusy(true);
     setMsg(null);
     try {
-      if (step === "start") setOrder(await post<RampOrderView>("/api/ramp", { step: "in_start", ngn: ngnKobo(amount) }));
+      if (step === "start") setOrder(await post<InOrder>("/api/ramp", { step: "in_start", ngn: ngnKobo(amount) }));
       else {
         const done = await post<RampOrderView>("/api/ramp", { step: "in_paid", orderId: order!.id });
         setOrder(done);
@@ -178,7 +193,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
       <p className="mt-1 text-sm text-muted">Send naira by bank transfer. It arrives in your Bursr wallet as dollars (USDC).</p>
       {needsVerify ? (
         <VerifyForNaira onDone={() => router.refresh()} />
-      ) : !order || order.status === "done" || order.status === "failed" ? (
+      ) : !order || order.status === "done" || order.status === "failed" || order.status === "refund_pending" ? (
         <div className="mt-3">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm">₦</span>
@@ -196,9 +211,16 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
         <div className="mt-3 rounded-xl bg-paper p-4 text-sm">
           <p>
             Send <strong className="num">{order.ngn}</strong>
-            {order.fee ? <> (includes a {order.fee} transfer fee)</> : null} before {until(order.expiresAt)}. <strong className="num">{order.usd}</strong> lands in your Bursr wallet.
+            {order.fee ? <> (includes a {order.fee} transfer fee)</> : null} before {until(order.expiresAt)}.{" "}
+            {order.words ? (
+              <strong className="num">{order.words}.</strong>
+            ) : (
+              <>
+                <strong className="num">{order.usd}</strong> lands in your Bursr wallet.
+              </>
+            )}
           </p>
-          <FeeLines order={order} />
+          {!order.words && <FeeLines order={order} />}
           <p className="mt-3 font-medium">Send it to:</p>
           <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
             <dt className="text-muted">Bank</dt>
@@ -220,20 +242,18 @@ export function NairaIn({ suggestedUsd, practice, needsVerify }: { suggestedUsd:
                 {busy ? "Adding it to your wallet…" : "I've sent it"}
               </button>
             ) : (
-              <p className="text-muted">
-                {order.status === "awaiting_payment" ? "Waiting for your transfer. This page updates by itself, or you can leave it." : "Transfer received. Your USDC is on its way to your Bursr wallet."}
-              </p>
+              <p className="text-muted">{inStatusWords(order, sui)}</p>
             )}
             <button className={quiet} disabled={busy} onClick={() => (setOrder(null), setMsg(null))}>
               {waiting ? "Hide" : "Start again"}
             </button>
           </div>
-          {order.practice && <p className="mt-2 text-xs text-muted">Practice: no naira moves. Bursr adds test USDC to your Bursr wallet on the Stellar test network.</p>}
+          {order.practice && <p className="mt-2 text-xs text-muted">Practice: no naira moves. Bursr adds test USDC to your Bursr wallet on the {sui ? "Sui" : "Stellar"} test network.</p>}
         </div>
       )}
       {msg && (
         <p role={msg.ok ? "status" : "alert"} className={`mt-3 text-sm ${msg.ok ? "text-ok" : "text-refuse"}`}>
-          {msg.text} {msg.ok && <TxLink hash={order?.txHash ?? null} />}
+          {msg.text} {msg.ok && !sui && <TxLink hash={order?.txHash ?? null} />}
         </p>
       )}
     </section>

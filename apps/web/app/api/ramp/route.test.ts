@@ -9,13 +9,17 @@ const m = vi.hoisted(() => ({
   owner: { accountId: "sui:0xabc", demo: false } as { accountId: string; demo: boolean } | null,
   startSuiNairaOut: vi.fn(async () => ({ id: "o1", status: "quoted" })),
   suiCashOutStatus: vi.fn(async () => ({ id: "o1", status: "paying" })),
+  startSuiNairaIn: vi.fn(async () => ({ id: "n1", status: "awaiting_payment" })),
+  suiNairaInStatus: vi.fn(async () => ({ id: "n1", status: "swapping" })),
+  verifySuiForNaira: vi.fn(async () => ({ verified: true })),
   startNairaOut: vi.fn(async () => ({ id: "s1", status: "quoted" })),
 }));
 vi.mock("@/lib/session", () => ({ getOwner: async () => m.owner, appDb: async () => ({ db: true }) }));
 vi.mock("@/lib/sui-network", () => ({ isSuiEdition: () => m.sui }));
 vi.mock("@/lib/stellar-owner", () => ({ isStellarEdition: () => m.stellar }));
-vi.mock("@/lib/sui-owner", () => ({ startSuiNairaOut: m.startSuiNairaOut }));
+vi.mock("@/lib/sui-owner", () => ({ startSuiNairaOut: m.startSuiNairaOut, startSuiNairaIn: m.startSuiNairaIn, verifySuiForNaira: m.verifySuiForNaira }));
 vi.mock("@/lib/sui-cash-out", () => ({ suiCashOutStatus: m.suiCashOutStatus }));
+vi.mock("@/lib/sui-naira-in", () => ({ suiNairaInStatus: m.suiNairaInStatus }));
 vi.mock("@/lib/ramp-orders", () => ({
   startNairaOut: m.startNairaOut,
   startNairaIn: vi.fn(),
@@ -59,7 +63,27 @@ describe("/api/ramp on Sui", () => {
     const res = await POST(req({ step: "out_status", orderId: "o1" }));
     expect(await res.json()).toEqual({ id: "o1", status: "paying" });
     expect(m.suiCashOutStatus).toHaveBeenCalledWith({ db: true }, "o1");
-    expect((await POST(req({ step: "in_start", ngn: "100" }))).status).toBe(400);
+    expect((await POST(req({ step: "in_paid", orderId: "n1" }))).status).toBe(400);
+    expect((await POST(req({ step: "payouts_start" }))).status).toBe(400);
+  });
+
+  it("naira in: starts in naira or dollars (exactly one), follows it, and verifies the person, for the signed-in owner", async () => {
+    m.sui = true;
+    expect((await POST(req({ step: "in_start", ngn: "5000000" }))).status).toBe(200);
+    expect(m.startSuiNairaIn).toHaveBeenLastCalledWith({ db: true }, m.owner, { ngnKobo: 5_000_000n });
+    expect((await POST(req({ step: "in_start", usd: "20000000" }))).status).toBe(200);
+    expect(m.startSuiNairaIn).toHaveBeenLastCalledWith({ db: true }, m.owner, { usdMicros: 20_000_000n });
+    expect((await POST(req({ step: "in_start" }))).status).toBe(400);
+    expect((await POST(req({ step: "in_start", ngn: "1", usd: "1" }))).status).toBe(400);
+    expect(m.startSuiNairaIn).toHaveBeenCalledTimes(2);
+    expect(await (await POST(req({ step: "in_status", orderId: "n1" }))).json()).toEqual({ id: "n1", status: "swapping" });
+    expect(m.suiNairaInStatus).toHaveBeenCalledWith({ db: true }, "n1");
+    const who = { firstName: "Ada", lastName: "Obi", email: "ada@example.com", phone: "08012345678", nin: "12345678901" };
+    expect((await POST(req({ step: "verify", ...who }))).status).toBe(200);
+    expect(m.verifySuiForNaira).toHaveBeenCalledWith({ db: true }, m.owner, { step: "verify", ...who });
+    m.owner = null;
+    expect((await POST(req({ step: "in_start", ngn: "5000000" }))).status).toBe(401);
+    expect(m.startSuiNairaIn).toHaveBeenCalledTimes(2);
   });
 
   it("a busy naira service is said plainly", async () => {

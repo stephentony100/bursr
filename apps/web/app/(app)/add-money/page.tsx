@@ -12,6 +12,7 @@ import { suiPanelState } from "@/lib/sui-screens";
 import { ownerAddress } from "@/lib/owner-id";
 import { rampPerson, rampProvider, refreshLinqOrders } from "@/lib/ramp-orders";
 import { refreshSuiCashOuts } from "@/lib/sui-cash-out";
+import { refreshSuiNairaIns, suiNairaInLive } from "@/lib/sui-naira-in";
 import { stellarConfig } from "@/lib/stellar";
 import { VAULT_MAX_BALANCE } from "@/lib/stellar-vault";
 import QRCode from "qrcode";
@@ -156,6 +157,10 @@ async function suiMoney(short: bigint) {
   const cashOut = ramp?.chain === "sui" && panel.vaultId && passkey ? ramp : null;
   // Linq tries each webhook once: check cash-outs still on their way.
   if (cashOut?.name === "linq") await refreshSuiCashOuts(db).catch((e) => console.error("[bursar] Linq cash-out refresh", e));
+  // Naira in (lib/sui-naira-in.ts): Linq delivers on Stellar and NEAR Intents moves it to the vault, on mainnet only; a
+  // simulated top-up in practice. Orders on their way are checked here too (1Click has no webhook).
+  const nairaIn = ramp?.chain === "sui" && panel.vaultId && (ramp.name === "practice" || suiNairaInLive()) ? ramp : null;
+  if (nairaIn?.name === "linq") await refreshSuiNairaIns(db).catch((e) => console.error("[bursar] Sui naira-in refresh", e));
   return (
     <>
       <SuiAddMoney
@@ -172,6 +177,14 @@ async function suiMoney(short: bigint) {
         suggestedUsd={short > 0n ? formatUnits(rescale(short, USD_DECIMALS, usdc.decimals), usdc.decimals) : null}
         addressCard={panel.vaultId && qrSvg ? <UsdcDeposit chain="sui" address={panel.vaultId} qrSvg={qrSvg} testnet={net.network === "testnet"} /> : null}
       />
+      {nairaIn && (
+        <NairaIn
+          chain="sui"
+          suggestedUsd={short > 0n ? suggestedDollars(short) : null}
+          practice={nairaIn.name === "practice"}
+          needsVerify={nairaIn.name === "linq" && !(await rampPerson(db))?.verified}
+        />
+      )}
       {cashOut && (
         <NairaOut
           chain="sui"

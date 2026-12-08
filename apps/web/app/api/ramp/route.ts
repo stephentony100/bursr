@@ -7,12 +7,14 @@ import { isStellarEdition } from "@/lib/stellar-owner";
 import { appDb, getOwner } from "@/lib/session";
 import { suiCashOutStatus } from "@/lib/sui-cash-out";
 import { isSuiEdition } from "@/lib/sui-network";
-import { startSuiNairaOut } from "@/lib/sui-owner";
+import { suiNairaInStatus } from "@/lib/sui-naira-in";
+import { startSuiNairaIn, startSuiNairaOut, verifySuiForNaira } from "@/lib/sui-owner";
 
 // Naira in and out (lib/ramp-orders.ts). Cash-out is confirmed through
 // /api/owner/intent (kind "cash_out"), where the owner's passkey signs.
-// Sui edition: only the owner's cash-out to their bank (lib/sui-cash-out.ts),
-// in naira or dollars; its own steps, below. The Stellar steps are unchanged.
+// Sui edition: the owner's cash-out to their bank (lib/sui-cash-out.ts), in
+// naira or dollars, and naira in (lib/sui-naira-in.ts: Linq to Stellar, then
+// NEAR Intents to the Sui wallet); its own steps, below. The Stellar steps are unchanged.
 
 const Usd = z.string().regex(/^\d{1,9}$/); // micro-dollars
 const Body = z.discriminatedUnion("step", [
@@ -30,6 +32,11 @@ const SuiBody = z.discriminatedUnion("step", [
   // Exactly one amount: the naira to land in the bank (kobo), or the dollars to send (micro-dollars).
   z.object({ step: z.literal("out_start"), usd: Usd.optional(), ngn: z.string().regex(/^\d{1,13}$/).optional(), bankCode: z.string().regex(/^\d{3,6}$/), accountNumber: z.string().max(20) }),
   z.object({ step: z.literal("out_status"), orderId: z.string().min(1).max(64) }),
+  // Naira in: exactly one amount, the naira to send (kobo) or the dollars to move (micro-dollars).
+  z.object({ step: z.literal("in_start"), usd: Usd.optional(), ngn: z.string().regex(/^\d{1,13}$/).optional() }),
+  z.object({ step: z.literal("in_status"), orderId: z.string().min(1).max(64) }),
+  // Linq naira in: the business's person, verified once. The NIN is passed to Linq and not kept.
+  z.object({ step: z.literal("verify"), firstName: z.string().max(60), lastName: z.string().max(60), email: z.string().max(120), phone: z.string().max(20), nin: z.string().max(20) }),
 ]);
 
 /** The Sui edition (refused, like the rest of it, where it isn't set up). */
@@ -50,7 +57,10 @@ async function suiRamp(req: Request) {
   try {
     const b = body.data;
     if (b.step === "out_status") return NextResponse.json(await suiCashOutStatus(db, b.orderId));
+    if (b.step === "in_status") return NextResponse.json(await suiNairaInStatus(db, b.orderId));
+    if (b.step === "verify") return NextResponse.json(await verifySuiForNaira(db, owner, b));
     if (!b.ngn === !b.usd) return NextResponse.json({ error: "Enter an amount, in naira or in dollars." }, { status: 400 });
+    if (b.step === "in_start") return NextResponse.json(await startSuiNairaIn(db, owner, b.ngn ? { ngnKobo: BigInt(b.ngn) } : { usdMicros: BigInt(b.usd!) }));
     return NextResponse.json(await startSuiNairaOut(db, owner, b.ngn ? { ngnKobo: BigInt(b.ngn) } : { usdMicros: BigInt(b.usd!) }, b.bankCode, b.accountNumber.trim()));
   } catch (e) {
     console.error(`[bursar] /api/ramp (Sui) ${body.data.step}`, e);

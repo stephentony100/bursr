@@ -5,6 +5,7 @@ import {
   BASE_FEE,
   Contract,
   Keypair,
+  Memo,
   nativeToScVal,
   Operation,
   rpc,
@@ -182,10 +183,13 @@ export function txFromXdr(xdrText: string): Transaction {
 
 export type TxResult = { state: "done"; hash: string; returnValue: unknown; ledger: number } | { state: "failed"; hash: string; reason: string } | { state: "pending"; hash: string };
 
+/** Stellar refused a transaction when it was sent (sendTransaction status ERROR): it was not taken, so it never lands. */
+export class StellarRefusedError extends Error {}
+
 /** Sends a signed transaction. Doesn't wait for it to land; see waitForTx. */
 export async function submit(tx: Transaction): Promise<string> {
   const sent = await rpcServer().sendTransaction(tx);
-  if (sent.status === "ERROR") throw new Error(`Stellar refused the transaction (${sent.errorResult?.toXDR("base64") ?? "error"}).`);
+  if (sent.status === "ERROR") throw new StellarRefusedError(`Stellar refused the transaction (${sent.errorResult?.toXDR("base64") ?? "error"}).`);
   return sent.hash;
 }
 
@@ -386,4 +390,38 @@ export async function startAccount(address: string, xlm = "2"): Promise<void> {
   const hash = await signAndSend(tx, feeKeypair());
   const r = await waitForTx(hash, 40);
   if (r.state !== "done") throw new Error("Stellar didn't open the agent's account. Please try again in a minute.");
+}
+
+/**
+ * A USDC payment (7-decimal units) from Bursr's fee account to a G-account, with a text memo when one is given, built
+ * and signed but NOT sent: the caller records its hash and last valid time first, then sends it (submit), so a send
+ * whose outcome is unclear can be checked by its hash (stellarTxState) and never made twice.
+ */
+export async function prepareFeeUsdcPayment(to: string, amount: bigint, memo: string | null): Promise<{ tx: Transaction; hash: string; maxTime: number }> {
+  if (amount <= 0n) throw new Error("Enter an amount more than zero.");
+  const fee = feeKeypair();
+  const decimal = `${amount / 10_000_000n}.${(amount % 10_000_000n).toString().padStart(7, "0")}`;
+  const b = (await builder(fee.publicKey())).addOperation(Operation.payment({ destination: to, asset: USDC_ASSET(), amount: decimal }));
+  if (memo) b.addMemo(Memo.text(memo));
+  const tx = b.build();
+  const maxTime = Number(tx.timeBounds?.maxTime ?? 0);
+  // Without a last valid time Bursr could never tell that an unclear send won't land later.
+  if (!(maxTime > 0)) throw new Error("A payment without a time limit was refused.");
+  tx.sign(fee);
+  return { tx, hash: Buffer.from(tx.hash()).toString("hex"), maxTime };
+}
+
+/**
+ * What Stellar's full history (Horizon) says about a transaction: landed and succeeded, landed and failed, or not
+ * found (yet: Horizon can lag a few seconds, so "not found" means "never happened" only well after its last valid time).
+ * Throws when Horizon can't say.
+ */
+export async function stellarTxState(hash: string): Promise<"done" | "failed" | "notFound"> {
+  try {
+    const t = await fetchJson(`${stellarConfig().horizonUrl}/transactions/${hash}`, z.object({ successful: z.boolean() }));
+    return t.successful ? "done" : "failed";
+  } catch (e) {
+    if ((e as { status?: number }).status === 404) return "notFound";
+    throw e;
+  }
 }

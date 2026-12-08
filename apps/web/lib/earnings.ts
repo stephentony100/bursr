@@ -15,19 +15,33 @@ const UNITS = 10n;
 
 type Order = { kind: string; status: string; provider: string; usdMicros: string; bursrFeeMicros: string; setupFeeMicros: string; deliverTo: string | null };
 
+/** A Sui naira-in's statuses once its fees are Bursr's: kept on this account as its USDC moves on (lib/sui-naira-in.ts). */
+const SUI_ON_FEES_TAKEN = ["swapping", "done"];
+
 /** Bursr's fees on an order, once Bursr has taken them. */
 export function earnedOn(o: Order): bigint {
-  // Only the Stellar edition's orders: a Sui cash-out ("sui_off") pays its fee straight to Bursr's Sui address, never this account.
+  // Only orders whose fee stays in this account: a Sui cash-out ("sui_off") pays its fee straight to Bursr's Sui
+  // address; a Sui naira-in ("sui_on") leaves its fee here, as the Stellar edition's naira in does.
   const taken =
-    o.kind === "on" ? (FEES_TAKEN.on as readonly string[]).includes(o.status) : o.kind === "off" ? (FEES_TAKEN.off as readonly string[]).includes(o.status) : false;
+    o.kind === "on"
+      ? (FEES_TAKEN.on as readonly string[]).includes(o.status)
+      : o.kind === "off"
+        ? (FEES_TAKEN.off as readonly string[]).includes(o.status)
+        : o.kind === "sui_on"
+          ? SUI_ON_FEES_TAKEN.includes(o.status)
+          : false;
   return taken ? BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros) : 0n;
 }
 
-/** USDC in the fee account that belongs to a business: Linq naira-in not yet in its vault, and refunds not yet returned. Counted generously. */
+/**
+ * USDC in the fee account that belongs to a business: Linq naira-in not yet in its vault (a Sui naira-in until 1Click
+ * says it landed, and while Bursr holds it), and refunds not yet returned. Counted generously.
+ */
 export function owedOn(o: Order, feeAccount: string): bigint {
   const whole = BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros);
   if (o.kind === "on" && o.provider === "linq" && o.deliverTo === feeAccount && ["paying", "delivering"].includes(o.status)) return whole;
   if (o.kind === "off" && ["refund_pending", "refunding"].includes(o.status)) return whole;
+  if (o.kind === "sui_on" && o.provider === "linq" && ["paying", "delivering", "swapping", "refund_pending"].includes(o.status)) return whole;
   return 0n;
 }
 

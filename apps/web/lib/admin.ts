@@ -6,6 +6,7 @@ import type { OwnerSession } from "./owner";
 import { feeKeypair, xlmBalance } from "./stellar";
 import { cashOutReceipt } from "./sui-cash-out";
 import { SUI_CASH_OUT, suiFeeCreditsOwed } from "./sui-naira";
+import { heldSuiNairaIns, SUI_NAIRA_IN } from "./sui-naira-in";
 
 // Bursr's own admin view (/admin): what is happening across every business, for
 // running Bursr and for showing traction. Only owner IDs in BURSR_ADMIN_IDS see
@@ -55,12 +56,15 @@ export interface AdminStats {
   feeAccount: { address: string; xlmStroops: bigint } | null;
   /** Sui: Bursr's fees on refunded payments, owed back to businesses as credit on their next payout. */
   feeCreditsOwedMicros: bigint;
+  /** Sui: naira-in Bursr is holding for owners (it couldn't reach their Sui wallet): each needs sorting out with the owner. */
+  nairaInHeld: { orderId: string; business: string; ngnKobo: bigint; usdMicros: bigint; since: Date; why: string }[];
 }
 
 /** Bursr's fees on an order, once taken. A Sui cash-out's fee stays taken when it's refunded (it becomes the business's credit); the credit it used was never paid. */
 function feesTakenOn(o: { kind: string; status: string; bursrFeeMicros: string; setupFeeMicros: string; creditUsedMicros: string }): bigint | null {
   const done = o.status === "done";
-  const taken = o.kind === "on" ? done : o.kind === SUI_CASH_OUT ? ["paying", "done", "refunded"].includes(o.status) : o.status === "paying" || done;
+  // A Sui naira-in's fee is Bursr's once its USDC went on to the vault (it stays on Bursr's Stellar account).
+  const taken = o.kind === "on" ? done : o.kind === SUI_NAIRA_IN ? ["swapping", "done"].includes(o.status) : o.kind === SUI_CASH_OUT ? ["paying", "done", "refunded"].includes(o.status) : o.status === "paying" || done;
   if (!taken) return null;
   return BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros) - (o.kind === SUI_CASH_OUT ? BigInt(o.creditUsedMicros) : 0n);
 }
@@ -142,14 +146,14 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     const w = week(o.updatedAt);
     w.feesMicros += fees;
     if (o.updatedAt.getTime() >= since(30)) active.add(o.businessId);
-    if (o.kind === "on") {
+    if (o.kind === "on" || o.kind === SUI_NAIRA_IN) {
       Object.assign(nairaIn, add(nairaIn, usd), { ngnKobo: nairaIn.ngnKobo + BigInt(o.ngnKobo) });
       w.nairaIn = add(w.nairaIn, usd);
     } else {
       Object.assign(nairaOut, add(nairaOut, usd), { ngnKobo: nairaOut.ngnKobo + BigInt(o.ngnKobo) });
       w.nairaOut = add(w.nairaOut, usd);
     }
-    recent.push({ at: o.updatedAt, business: name.get(o.businessId) ?? o.businessId, what: o.kind === "on" ? "Added money from naira" : "Cashed out to a bank", usdMicros: usd, txHash: receiptOf(o) });
+    recent.push({ at: o.updatedAt, business: name.get(o.businessId) ?? o.businessId, what: o.kind === "on" || o.kind === SUI_NAIRA_IN ? "Added money from naira" : "Cashed out to a bank", usdMicros: usd, txHash: receiptOf(o) });
   }
 
   let feeAccount: AdminStats["feeAccount"] = null;
@@ -177,6 +181,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     recent: recent.sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 50),
     feeAccount,
     feeCreditsOwedMicros: await suiFeeCreditsOwed(db),
+    nairaInHeld: (await heldSuiNairaIns(db)).map((h) => ({ ...h, business: name.get(h.businessId) ?? h.businessId })),
   };
 }
 
@@ -197,7 +202,7 @@ export async function adminCsv(db: PrismaClient, table: "payments" | "naira" | "
   } else {
     rows.push(["created_at", "business", "kind", "provider", "status", "usd", "ngn", "bursr_fee_usd", "setup_fee_usd", "tx"]);
     for (const o of await db.rampOrder.findMany({ orderBy: { createdAt: "asc" } })) {
-      rows.push([o.createdAt.toISOString(), names.get(o.businessId) ?? o.businessId, o.kind === "on" ? "naira_in" : "cash_out", o.provider, o.status, usd(o.usdMicros), formatUnits(BigInt(o.ngnKobo), 2),usd(o.bursrFeeMicros), usd(o.setupFeeMicros), receiptOf(o) ?? ""]);
+      rows.push([o.createdAt.toISOString(), names.get(o.businessId) ?? o.businessId, o.kind === "on" || o.kind === SUI_NAIRA_IN ? "naira_in" : "cash_out", o.provider, o.status, usd(o.usdMicros), formatUnits(BigInt(o.ngnKobo), 2),usd(o.bursrFeeMicros), usd(o.setupFeeMicros), receiptOf(o) ?? ""]);
     }
   }
   const cell = (v: string | number) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));

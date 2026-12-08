@@ -33,7 +33,8 @@ import {
   type SuiVaultState,
 } from "./sui";
 import { isRateLimited, LinqError } from "./linq";
-import { rampProvider } from "./ramp-orders";
+import { rampProvider, verifyRampPerson, type RampPersonInput, type RampPersonView } from "./ramp-orders";
+import { placeSuiNairaIn, type SuiNairaInView } from "./sui-naira-in";
 import type { OffRampOrder } from "./ramp";
 import {
   CASH_OUT_ALREADY_PAID,
@@ -846,6 +847,21 @@ async function applyNewRate(db: PrismaClient, rate: RateChange) {
  * names the account, Linq makes the order, Bursr works out its fee and checks the wallet covers both. Only the
  * business's owner. Nothing moves until they approve it (kind "cash_out").
  */
+/**
+ * The owner's naira in for the Sui wallet, step 1 (lib/sui-naira-in.ts placeSuiNairaIn): the price of moving it to the
+ * vault, Bursr's fee, and where to send the naira. Linq delivers on Stellar; Bursr moves it on to the vault once it lands.
+ */
+export async function startSuiNairaIn(db: PrismaClient, owner: OwnerSession, amount: { usdMicros: bigint } | { ngnKobo: bigint }): Promise<SuiNairaInView> {
+  await assertSuiOwner(db, owner);
+  return placeSuiNairaIn(db, amount);
+}
+
+/** The business's person, verified once with Linq before naira can come in (the Stellar edition's check, for the Sui owner). */
+export async function verifySuiForNaira(db: PrismaClient, owner: OwnerSession, p: RampPersonInput): Promise<RampPersonView> {
+  await assertSuiOwner(db, owner);
+  return verifyRampPerson(db, owner, p);
+}
+
 export async function startSuiNairaOut(db: PrismaClient, owner: OwnerSession, amount: { usdMicros: bigint } | { ngnKobo: bigint }, bankCode: string, accountNumber: string): Promise<SuiCashOutView> {
   await assertSuiOwner(db, owner);
   return placeSuiCashOut(db, amount, bankCode, accountNumber);

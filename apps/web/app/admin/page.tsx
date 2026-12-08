@@ -100,6 +100,21 @@ export default async function AdminPage() {
         ))}
       </p>
 
+      {s.nairaInHeld.length > 0 && (
+        <section className={`${card} mt-8 border-hold/40`}>
+          <h2 className="text-base font-bold">Naira in Bursr is holding</h2>
+          <p className="mt-1 text-sm text-muted">Naira paid in for a Sui wallet that didn&apos;t reach it. The USDC is on Bursr&apos;s Stellar fee account. Sort each one out with its owner.</p>
+          <ul className="mt-3 space-y-2 text-sm">
+            {s.nairaInHeld.map((h) => (
+              <li key={h.orderId}>
+                <span className="font-semibold">{h.business}</span>: {formatNgn(h.ngnKobo)} ({formatUsd(h.usdMicros)}), since {h.since.toISOString().slice(0, 16).replace("T", " ")} UTC. {h.why}{" "}
+                <span className="num text-muted">Order {h.orderId}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {earnings && (
         <section className={`${card} mt-8`}>
           <h2 className="text-base font-bold">Bursr&apos;s earnings</h2>

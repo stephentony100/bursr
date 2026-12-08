@@ -209,7 +209,7 @@ export interface LiveSuiQuote {
 export type LiveSuiQuoteResult = { ok: true; quote: LiveSuiQuote } | { ok: false; reason: string };
 
 /** suiNetwork() refuses mainnet today (it throws), so this is false on every network this build can run on. */
-function onSuiMainnet(): boolean {
+export function onSuiMainnet(): boolean {
   try {
     return suiNetwork().network === "mainnet";
   } catch {
@@ -294,4 +294,96 @@ export function oneClickErrorMessage(e: unknown): string {
     /* keep the HTTP message */
   }
   return message;
+}
+
+// --- Sui edition: naira in, from USDC on Stellar to the Sui vault (mainnet only) --------------------------------------
+
+/**
+ * Circle's USDC on Stellar as 1Click names it (live GET /v0/tokens, 8 Dec 2026: blockchain "stellar", symbol "USDC",
+ * decimals 7, contractAddress GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN, Circle's mainnet issuer in
+ * lib/stellar-network.ts).
+ */
+export const STELLAR_USDC_ONECLICK = "nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu";
+
+/** A quote that moves Stellar USDC (7 decimals) from Bursr's Stellar fee account to the Sui vault (6 decimals). */
+export interface StellarToSuiQuote {
+  /** Live quotes only: the Stellar account the fee account pays (depositType ORIGIN_CHAIN), and the memo it must carry. */
+  depositAddress: string | null;
+  depositMemo: string | null;
+  /** Stellar USDC units the fee account pays (EXACT_INPUT: exactly what was asked). */
+  amountIn: bigint;
+  /** Sui USDC units the vault should get, and the least it will get after slippage. */
+  amountOut: bigint;
+  minAmountOut: bigint;
+  deadline: string | null;
+  echo: QuoteRequestEcho | null;
+  correlationId: string | null;
+  signature: string | null;
+  timestamp: string | null;
+  timeEstimateSec: number;
+  /** The whole answer, kept with its signature ("Must be saved on the client side (along with the whole quote)"). */
+  raw: QuoteResponse;
+}
+
+export type StellarToSuiQuoteResult = { ok: true; quote: StellarToSuiQuote } | { ok: false; reason: string };
+
+/**
+ * A 1Click quote for `amountIn` Stellar USDC units, EXACT_INPUT, delivered to `recipient` (the Sui vault's object id)
+ * on Sui, with refunds back to `refundTo` (Bursr's Stellar fee account) on Stellar. Stellar deposits take a memo
+ * (OpenAPI QuoteRequest.depositMode: "some (for example `stellar`) only `MEMO`"), so depositMode is MEMO. A dry quote
+ * only prices it (no deposit address); a live one hands out a real deposit address, so it is refused unless the Sui
+ * edition runs on mainnet, and only asked for over https. Nothing here pays: lib/sui-naira-in.ts checks the quote, then
+ * the fee account pays it.
+ */
+export async function quoteStellarToSui(
+  { dry, amountIn, recipient, refundTo }: { dry: boolean; amountIn: bigint; recipient: string; refundTo: string },
+  now = new Date(),
+): Promise<StellarToSuiQuoteResult> {
+  if (!dry && !onSuiMainnet()) return { ok: false, reason: ONECLICK_MAINNET_ONLY };
+  if (amountIn <= 0n) return { ok: false, reason: "Nothing to move." };
+  if (!dry && !isHttps(readEnv().ONECLICK_BASE_URL)) return { ok: false, reason: "Bursr only asks the exchange service for a live price over a secure connection (https)." };
+  const deadline = new Date(now.getTime() + SUI_QUOTE_DEADLINE_MS).toISOString();
+  let res: QuoteResponse;
+  try {
+    res = await getQuote({
+      dry,
+      swapType: "EXACT_INPUT",
+      slippageTolerance: readEnv().ONECLICK_SLIPPAGE_BPS,
+      originAsset: STELLAR_USDC_ONECLICK,
+      depositType: "ORIGIN_CHAIN",
+      destinationAsset: SUI_USDC_ONECLICK,
+      amount: amountIn.toString(),
+      refundTo,
+      refundType: "ORIGIN_CHAIN",
+      recipient,
+      recipientType: "DESTINATION_CHAIN",
+      deadline,
+      depositMode: "MEMO",
+      quoteWaitingTimeMs: 3000,
+    });
+  } catch (e) {
+    return { ok: false, reason: `No price quote: ${oneClickErrorMessage(e)}` };
+  }
+  const q = res.quote;
+  const int = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? BigInt(v) : null);
+  const inUnits = int(q.amountIn);
+  const out = int(q.amountOut);
+  if (inUnits === null || out === null || (!dry && !q.depositAddress)) return { ok: false, reason: "The exchange service's answer didn't say where or how much to pay." };
+  return {
+    ok: true,
+    quote: {
+      depositAddress: q.depositAddress ?? null,
+      depositMemo: q.depositMemo ?? null,
+      amountIn: inUnits,
+      amountOut: out,
+      minAmountOut: int(q.minAmountOut) ?? out,
+      deadline: dry ? null : (q.deadline ?? deadline),
+      echo: res.quoteRequest ?? null,
+      correlationId: res.correlationId ?? null,
+      signature: res.signature ?? null,
+      timestamp: res.timestamp ?? null,
+      timeEstimateSec: q.timeEstimate ?? 60,
+      raw: res,
+    },
+  };
 }
