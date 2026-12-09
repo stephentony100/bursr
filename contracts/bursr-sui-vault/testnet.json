@@ -1,8 +1,8 @@
 {
   "network": "testnet",
-  "packageId": "0x5b382057eb04f2e0aa0ecd8b62aa29d31b2cbdf1c0f0af08170a0713f4598b96",
-  "originalPackageId": "0x5b382057eb04f2e0aa0ecd8b62aa29d31b2cbdf1c0f0af08170a0713f4598b96",
-  "upgradeCapId": "0x02f805fd4845850fb446de114814c11f9c948c92a4474d76f92da87102c683c9",
-  "publishedAt": "2026-12-05T10:24:46.017Z",
+  "packageId": "0x69883678372ffbde4c1dc2f43dc62ff35361cb24e09a799c721cc42c220dc820",
+  "originalPackageId": "0x69883678372ffbde4c1dc2f43dc62ff35361cb24e09a799c721cc42c220dc820",
+  "upgradeCapId": "0x4098c836607aae5edca1e5a48aac5f80cceeb26093c8121d6789a48eb6660e90",
+  "publishedAt": "2026-12-09T05:11:50.209Z",
   "publisher": "0xa4799310895904ab8f3ce43131b67454418ef7f892d533712e8cdb9917b46691"
 }
