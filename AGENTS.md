@@ -49,9 +49,10 @@ npm run vault:build         # only if the fallback vault is used
 npm run vault:test
 npm run vault:deploy:testnet
 npm run vault:sui:build     # Sui vault (Move)
-npm run vault:sui:test
+npm run vault:sui:test      # needs Sui CLI 1.85+ (set SUI_BIN)
 npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
 npm run sui:app:e2e         # Sui edition: the app's owner flows live on testnet, Bursr paying the fees
+npm run vault:sui:publish:mainnet:dry   # mainnet publish-and-lock cost check; signs nothing (the real run needs the owner's OK)
 npm run bot                 # Telegram bot (P1)
 ```
 
