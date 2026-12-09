@@ -18,6 +18,8 @@
 module bursr_sui_vault::vault;
 
 use bursr_sui_vault::periods;
+use std::ascii::String;
+use std::type_name;
 use sui::balance::{Self, Balance};
 use sui::clock::{Self, Clock};
 use sui::coin::{Self, Coin};
@@ -150,6 +152,9 @@ public struct RulesChanged has copy, drop {
 public struct FrozenChanged has copy, drop { vault: ID, frozen: bool, by: address }
 /// `object`, sent to the vault by mistake, was passed on to `to`.
 public struct Recovered has copy, drop { vault: ID, object: ID, to: address, by: address }
+/// `amount` of `coin_type` (its full type name), sent to the vault's object id
+/// as an address balance, was passed on to `to` as a coin.
+public struct FundsRecovered has copy, drop { vault: ID, coin_type: String, amount: u64, to: address, by: address }
 
 // --- setting up and money in -------------------------------------------------
 
@@ -215,6 +220,21 @@ public fun receive_refund<T>(vault: &mut Vault<T>, to_receive: Receiving<Coin<T>
     let coin = transfer::public_receive(&mut vault.id, to_receive);
     let amount = coin::value(&coin);
     balance::join(&mut vault.balance, coin::into_balance(coin));
+    event::emit(RefundReceived { vault: object::id(vault), amount });
+}
+
+/// Money sent to the vault's object id as an address balance, not as a coin
+/// (how NEAR Intents delivers and refunds on Sui, and how gasless wallet sends
+/// and `balance::send_funds` pay), is taken into the balance, even above
+/// `max_balance`, like `receive_refund`. Anyone may call it; it never sends
+/// money out. Aborts (sui::funds_accumulator code 5 on chain) if `amount` is
+/// more than the vault's address balance holds.
+public fun receive_funds<T>(vault: &mut Vault<T>, amount: u64, _ctx: &TxContext) {
+    assert_current(vault);
+    assert!(amount > 0, EBadAmount);
+    let funds = balance::redeem_funds(balance::withdraw_funds_from_object<T>(&mut vault.id, amount));
+    let amount = balance::value(&funds);
+    balance::join(&mut vault.balance, funds);
     event::emit(RefundReceived { vault: object::id(vault), amount });
 }
 
@@ -423,6 +443,20 @@ public fun recover<T, U: key + store>(vault: &mut Vault<T>, to_receive: Receivin
     let object = object::id(&obj);
     transfer::public_transfer(obj, to);
     event::emit(Recovered { vault: object::id(vault), object, to, by: tx_context::sender(ctx) });
+}
+
+/// The address-balance twin of `recover`: passes on `amount` of any coin type
+/// `U` sent to the vault's object id as an address balance, to `to` as a coin.
+/// `U` may be the vault's own coin: the vault's balance is never touched.
+public fun recover_funds<T, U>(vault: &mut Vault<T>, amount: u64, to: address, ctx: &mut TxContext) {
+    assert_current(vault);
+    assert_owner(vault, ctx);
+    assert!(amount > 0, EBadAmount);
+    let funds = balance::redeem_funds(balance::withdraw_funds_from_object<U>(&mut vault.id, amount));
+    let amount = balance::value(&funds);
+    transfer::public_transfer(coin::from_balance(funds, ctx), to);
+    let coin_type = type_name::into_string(type_name::with_defining_ids<U>());
+    event::emit(FundsRecovered { vault: object::id(vault), coin_type, amount, to, by: tx_context::sender(ctx) });
 }
 
 /// After a package upgrade that raises VERSION, an owner moves the vault to
@@ -643,4 +677,14 @@ public fun rules_changed_for_testing(
     kind: u8,
 ): RulesChanged {
     RulesChanged { vault, by, what, subject, person, amount, kind }
+}
+
+#[test_only]
+public fun refund_received_for_testing(vault: ID, amount: u64): RefundReceived {
+    RefundReceived { vault, amount }
+}
+
+#[test_only]
+public fun funds_recovered_for_testing(vault: ID, coin_type: String, amount: u64, to: address, by: address): FundsRecovered {
+    FundsRecovered { vault, coin_type, amount, to, by }
 }

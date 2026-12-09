@@ -13,14 +13,19 @@ The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its mo
 - **Only owners change rules.** Limits, the approved list, standing orders, the agent, owners, the time zone, the balance ceiling, withdrawals and recoveries all need an owner. The agent is never an owner.
 - **Balance ceiling while in beta.** `deposit` won't take the vault above `max_balance` (500 USDC by default). Refunds come back in even above it.
 - **Refunds and stray objects.** Coins sent to the vault's object id come back into the balance with `receive_refund` (anyone may call it; it never sends money out). Any other object sent there by mistake is passed on by an owner with `recover`. `recover` used on a `Coin<T>` moves it without a key or a `Withdrawn` event: it's owner-only, but the app should prefer `withdraw` for coins so the payment-key and event bookkeeping stays consistent.
+- **Money sent as an address balance.** On Sui, money can arrive at an address without a coin: `balance::send_funds` adds it to the address's (or object's) address balance. NEAR Intents pays out and refunds on Sui only this way (its bridge wallet's sends are all `balance::redeem_funds` then `balance::send_funds`, with no coin created), gasless USDC transfers must use it, the Sui SDK docs call it the preferred way to send, and Linq refunds may use it too. `receive_refund` only sees coins, so money sent to the vault's object id this way would be stuck without:
+  - `receive_funds<T>(vault, amount, ctx)`: takes `amount` of `T` from the vault object's address balance into the vault's balance, even above `max_balance`, like `receive_refund`. Anyone may call it; it never sends money out. It emits `RefundReceived`. Zero aborts 4 (`EBadAmount`); more than the address balance holds aborts in `sui::funds_accumulator` (code 5). The app reads the amount with `getBalance({ owner: vaultId, coinType }).addressBalance`.
+  - `recover_funds<T, U>(vault, amount, to, ctx)`: owner only, the address-balance twin of `recover`. Passes `amount` of any coin type `U` from the vault object's address balance to `to`, as a `Coin<U>` (like `withdraw` and payments, so every wallet and exchange sees it). `U` may be the vault's own coin `T`: the vault's balance is never touched, and an owner could take that money out anyway. It emits `FundsRecovered`. Zero aborts 4.
+
+  Both need the `enable_object_funds_withdraw` protocol flag (on for mainnet and testnet at protocol 144).
 - **Version check.** Each vault records the version of the rules it was made for; this package changes only vaults of its own version. After an upgrade that raises the version, an owner calls `migrate`.
 
 ## Who can call what
 
 | Who | Functions |
 |---|---|
-| Anyone | `create` or `new` + `share` (the sender becomes the first owner), `deposit`, `receive_refund`, the read functions |
-| Owner | `set_limits`, `set_max_balance`, `set_time_zone`, `set_agent`, `add_owner`, `remove_owner`, `add_payee`, `remove_payee`, `set_order`, `remove_order`, `unfreeze_payments`, `withdraw`, `owner_pay`, `owner_pay_order`, `recover`, `migrate` |
+| Anyone | `create` or `new` + `share` (the sender becomes the first owner), `deposit`, `receive_refund`, `receive_funds`, the read functions |
+| Owner | `set_limits`, `set_max_balance`, `set_time_zone`, `set_agent`, `add_owner`, `remove_owner`, `add_payee`, `remove_payee`, `set_order`, `remove_order`, `unfreeze_payments`, `withdraw`, `owner_pay`, `owner_pay_order`, `recover`, `recover_funds`, `migrate` |
 | Agent | `pay`, `pay_order` |
 | Owner or agent | `freeze_payments` |
 
@@ -57,12 +62,13 @@ The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred
 |---|---|
 | `Created` | `vault`, `owner`, `agent`, `per_payment_cap`, `weekly_cap`, `tz_shifted_min` |
 | `Deposited` | `vault`, `from`, `amount` |
-| `RefundReceived` | `vault`, `amount` |
+| `RefundReceived` | `vault`, `amount` (from `receive_refund` or `receive_funds`) |
 | `Withdrawn` | `vault`, `key`, `to`, `amount`, `by` |
 | `Paid` | `vault`, `key`, `to`, `amount`, `by`, `person`, `period`, `kind`, `signer` |
 | `RulesChanged` | `vault`, `by`, `what`, `subject`, `person`, `amount`, `kind` |
 | `FrozenChanged` | `vault`, `frozen`, `by` |
 | `Recovered` | `vault`, `object`, `to`, `by` |
+| `FundsRecovered` | `vault`, `coin_type` (the full type name of `U`), `amount`, `to`, `by` |
 
 `Paid.by` is who paid: 0 `BY_AGENT_LIST` (`pay`), 1 `BY_AGENT_ORDER` (`pay_order`), 2 `BY_OWNER` (`owner_pay`), 3 `BY_OWNER_ORDER` (`owner_pay_order`). For order payments `person`, `period` and `kind` (0 weekly, 1 monthly) are the order's; otherwise they are empty, 0 and 255. `signer` sent the transaction.
 
@@ -127,6 +133,8 @@ An earlier period that was already paid returns 14 (`EPeriodPaid`), not 20, beca
 ## Commands
 
 Run from the repo root. They need the Sui CLI (`sui`) on PATH.
+
+The unit tests need Sui CLI 1.85.2 or newer: its test runner tracks address balances. Sui CLI 1.70.2 builds the package (the framework revision in `Move.lock` has `withdraw_funds_from_object`), but its test runner lets any address-balance withdrawal through, so the four tests that take more than was sent fail on it. With the newer CLI, run `cd contracts/bursr-sui-vault && /path/to/sui-1.85.2/sui move test`.
 
 ```
 npm run vault:sui:build            # compile

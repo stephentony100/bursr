@@ -2,7 +2,7 @@
 module bursr_sui_vault::vault_tests;
 
 use bursr_sui_vault::periods;
-use bursr_sui_vault::vault::{Self, Vault, Created, Paid, RulesChanged};
+use bursr_sui_vault::vault::{Self, Vault, Created, FundsRecovered, Paid, RefundReceived, RulesChanged};
 use sui::clock::{Self, Clock};
 use sui::coin::{Self, Coin};
 use sui::event;
@@ -1397,5 +1397,194 @@ fun a_limits_change_shows_both_caps() {
         ], 0);
         ts::return_shared(v);
     };
+    finish(s, clock);
+}
+
+// --- Money sent to the vault's address balance (NEAR Intents, Linq, gasless sends)
+//
+// These need a Sui CLI whose test runner tracks address balances: 1.85.2 does,
+// 1.70.2 lets any withdrawal through, so the "more than is there" tests fail on
+// it. On chain, taking more than is there aborts in sui::funds_accumulator
+// (code 5); the test runner reports it when the transaction ends, as
+// sui::test_scenario code 11.
+
+/// Someone sends `amount` of `C` to the vault's object id as an address balance
+/// (`balance::send_funds`, as NEAR Intents does), not as a coin.
+fun send_funds_to_vault<C>(s: &mut Scenario, amount: u64): ID {
+    let id = the_vault_id(s);
+    sui::balance::send_funds(sui::balance::create_for_testing<C>(amount), object::id_to_address(&id));
+    id
+}
+
+fun anyone_receives_funds(s: &mut Scenario, who: address, amount: u64) {
+    ts::next_tx(s, who);
+    let mut v = ts::take_shared<Vault<USDC>>(s);
+    vault::receive_funds(&mut v, amount, ts::ctx(s));
+    ts::return_shared(v);
+}
+
+fun recovers_funds<C>(s: &mut Scenario, who: address, amount: u64, to: address) {
+    ts::next_tx(s, who);
+    let mut v = ts::take_shared<Vault<USDC>>(s);
+    vault::recover_funds<USDC, C>(&mut v, amount, to, ts::ctx(s));
+    assert!(vault::balance_value(&v) == 400 * USD, 100); // the vault's own balance is never touched
+    ts::return_shared(v);
+}
+
+#[test]
+fun money_sent_to_the_vaults_address_balance_comes_into_its_balance() {
+    let (mut s, clock) = start();
+    let id = send_funds_to_vault<USDC>(&mut s, 150 * USD);
+    // Anyone may pull it in, also over max_balance (400 + 150 > 500), like a refund.
+    ts::next_tx(&mut s, STRANGER);
+    {
+        let mut v = ts::take_shared<Vault<USDC>>(&s);
+        vault::receive_funds(&mut v, 150 * USD, ts::ctx(&mut s));
+        assert!(vault::balance_value(&v) == 550 * USD, 0);
+        assert!(event::events_by_type<RefundReceived>() == vector[vault::refund_received_for_testing(id, 150 * USD)], 1);
+        ts::return_shared(v);
+    };
+    ts::next_tx(&mut s, OWNER); // ends the transaction: the withdrawal was within what was sent
+    finish(s, clock);
+}
+
+#[test]
+fun address_balance_money_can_be_pulled_in_bit_by_bit() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    anyone_receives_funds(&mut s, AGENT, 10 * USD);
+    anyone_receives_funds(&mut s, STRANGER, 15 * USD);
+    ts::next_tx(&mut s, OWNER);
+    let v = ts::take_shared<Vault<USDC>>(&s);
+    assert!(vault::balance_value(&v) == 425 * USD, 0);
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = 11, location = sui::test_scenario)]
+fun receive_funds_cant_take_more_than_was_sent() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    anyone_receives_funds(&mut s, STRANGER, 25 * USD + 1);
+    ts::next_tx(&mut s, OWNER); // the over-withdrawal fails as the transaction ends
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = 11, location = sui::test_scenario)]
+fun the_same_address_balance_money_cant_be_pulled_in_twice() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    anyone_receives_funds(&mut s, STRANGER, 25 * USD);
+    anyone_receives_funds(&mut s, STRANGER, 25 * USD);
+    ts::next_tx(&mut s, OWNER);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = 11, location = sui::test_scenario)]
+fun receive_funds_cant_count_another_coin_as_the_vaults() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<WRONG>(&mut s, 25 * USD); // not USDC: only recover_funds can pass it on
+    anyone_receives_funds(&mut s, STRANGER, 25 * USD);
+    ts::next_tx(&mut s, OWNER);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EBadAmount)]
+fun receive_funds_refuses_zero() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    anyone_receives_funds(&mut s, STRANGER, 0);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EWrongVersion)]
+fun an_old_vault_refuses_receive_funds() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    ts::next_tx(&mut s, STRANGER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::set_version_for_testing(&mut v, 0);
+    vault::receive_funds(&mut v, 25 * USD, ts::ctx(&mut s));
+    ts::return_shared(v);
+    finish(s, clock);
+}
+
+#[test]
+fun an_owner_recovers_another_coin_sent_to_the_vaults_address_balance() {
+    let (mut s, clock) = start();
+    let id = send_funds_to_vault<WRONG>(&mut s, 7 * USD);
+    recovers_funds<WRONG>(&mut s, OWNER, 7 * USD, BACKUP);
+    let coin_type = std::type_name::with_defining_ids<WRONG>().into_string();
+    assert!(event::events_by_type<FundsRecovered>() == vector[
+        vault::funds_recovered_for_testing(id, coin_type, 7 * USD, BACKUP, OWNER),
+    ], 0);
+    ts::next_tx(&mut s, OWNER);
+    let c = ts::take_from_address<Coin<WRONG>>(&s, BACKUP);
+    assert!(coin::value(&c) == 7 * USD, 1);
+    ts::return_to_address(BACKUP, c);
+    finish(s, clock);
+}
+
+#[test]
+fun an_owner_can_pass_on_the_vaults_own_coin_without_it_entering_the_balance() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    recovers_funds<USDC>(&mut s, OWNER, 25 * USD, BACKUP);
+    assert!(received(&mut s, BACKUP, OWNER) == 25 * USD, 0);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotOwner)]
+fun the_agent_cant_recover_address_balance_money() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<WRONG>(&mut s, 7 * USD);
+    recovers_funds<WRONG>(&mut s, AGENT, 7 * USD, AGENT);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::ENotOwner)]
+fun a_stranger_cant_recover_address_balance_money() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<USDC>(&mut s, 25 * USD);
+    recovers_funds<USDC>(&mut s, STRANGER, 25 * USD, STRANGER);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = 11, location = sui::test_scenario)]
+fun recover_funds_cant_take_more_than_was_sent() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<WRONG>(&mut s, 7 * USD);
+    recovers_funds<WRONG>(&mut s, OWNER, 7 * USD + 1, BACKUP);
+    ts::next_tx(&mut s, OWNER);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EBadAmount)]
+fun recover_funds_refuses_zero() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<WRONG>(&mut s, 7 * USD);
+    recovers_funds<WRONG>(&mut s, OWNER, 0, BACKUP);
+    finish(s, clock);
+}
+
+#[test]
+#[expected_failure(abort_code = bursr_sui_vault::vault::EWrongVersion)]
+fun an_old_vault_refuses_recover_funds() {
+    let (mut s, clock) = start();
+    send_funds_to_vault<WRONG>(&mut s, 7 * USD);
+    ts::next_tx(&mut s, OWNER);
+    let mut v = ts::take_shared<Vault<USDC>>(&s);
+    vault::set_version_for_testing(&mut v, 0);
+    vault::recover_funds<USDC, WRONG>(&mut v, 7 * USD, BACKUP, ts::ctx(&mut s));
+    ts::return_shared(v);
     finish(s, clock);
 }
