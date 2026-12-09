@@ -19,6 +19,7 @@ import {
   recordSponsorSpend,
   simulateSponsored,
   sponsorChargeOf,
+  suiClient,
   SUI_FEE_BUDGET_USED_UP,
   SuiFeeBudgetUsedUp,
   SuiOutcomeUnknown,
@@ -29,7 +30,7 @@ import {
   type SuiFeeHold,
   type SuiSponsored,
 } from "../sui";
-import { suiNetwork, suiUsdcToken } from "../sui-network";
+import { isChainRefusal, suiNetwork, suiUsdcToken, verifySuiChain } from "../sui-network";
 import { linqFromEnv } from "../linq";
 import { LINQ_REF, linqOutcome } from "../sui-naira";
 import { isSuiPracticeOrderId } from "../ramp";
@@ -298,11 +299,15 @@ export class SuiVaultAccount implements AgentAccount {
     let sending = false;
     let result: unknown = undefined;
     try {
+      // The node must be this build's network before the agent signs (a refusal here sends nothing).
+      await verifySuiChain(this.cfg.client ?? suiClient());
       const { signature } = await agent.signTransaction(built.bytes);
       sending = true;
       result = await executeSigned(built.bytes, [signature, built.sponsorSignature], { client: this.cfg.client });
     } catch (e) {
       result = e;
+      // A chain refusal (before signing, or executeSigned's backstop) sent nothing: no fee is counted.
+      if (isChainRefusal(e)) sending = false;
       throw e;
     } finally {
       if (sending) await this.countFee(db, sponsorChargeOf(result, built.bytes), built.hold);
@@ -342,6 +347,8 @@ export class SuiVaultAccount implements AgentAccount {
     let sending = false;
     let result: unknown = undefined;
     try {
+      // The node must be this build's network before the agent signs: a refusal here is certainly not sent.
+      await verifySuiChain(this.cfg.client ?? suiClient());
       const { signature } = await agent.signTransaction(built.bytes);
       sending = true;
       const executed = await executeSigned(built.bytes, [signature, built.sponsorSignature], { client: this.cfg.client });
@@ -349,7 +356,11 @@ export class SuiVaultAccount implements AgentAccount {
       return accepted(ref(executed.digest));
     } catch (e) {
       result = e;
-      if (!sending) return this.notSent(e);
+      // A chain refusal (here or executeSigned's backstop) happens before anything reaches the network.
+      if (!sending || isChainRefusal(e)) {
+        sending = false;
+        return this.notSent(e);
+      }
       if (e instanceof SuiVaultRefusal) return this.vaultRefused(e, key);
       if (e instanceof SuiOutcomeUnknown) return accepted(ref(e.digest));
       // Certainly not paid: turned away unrun, or it ran and failed (the network then reports the fee it burned).

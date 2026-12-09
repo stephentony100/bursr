@@ -31,6 +31,7 @@ import {
   SuiPracticeLimit,
   SuiPracticeShort,
   practiceTopUpLimit,
+  suiClient,
   releasePracticeTopUp,
   sweepIntoVault,
   transactionStatus,
@@ -40,6 +41,7 @@ import {
   type SuiTxStatus,
 } from "./sui";
 import { claimSuiSetupFee, releaseSuiSetupFee, SUI_NAIRA_IN, suiSetupFeeFree } from "./sui-naira";
+import { verifySuiChain } from "./sui-network";
 import { suiNairaPractice } from "./sui-practice";
 import { sameAddressOn } from "./sui-route";
 import { getAccountRecord, getBusiness } from "./store";
@@ -799,6 +801,8 @@ export const realNetwork: NairaInNetwork = {
   },
   liveQuote: (p, now) => quoteStellarToSui({ dry: false, ...p }, now),
   preparePayment: async (to, amount, memo) => {
+    // The money is for a vault on Sui mainnet: the Sui node must prove it is mainnet before anything is paid.
+    await verifySuiChain(suiClient(), "mainnet");
     const { tx, hash, maxTime, seq } = await prepareFeeUsdcPayment(to, amount, memo);
     return {
       hash,

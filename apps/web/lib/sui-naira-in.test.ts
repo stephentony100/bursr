@@ -1,5 +1,6 @@
+import { resetSuiNetworkCache, setMainnetDeployForTests } from "./sui-network";
 import { Keypair } from "@stellar/stellar-sdk";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { adminStats } from "./admin";
 import { earnedOn, owedOn } from "./earnings";
 import { type QuoteResponse, type StatusResponse, STELLAR_USDC_ONECLICK, SUI_USDC_ONECLICK, type StellarToSuiQuote } from "./oneclick";
@@ -30,6 +31,10 @@ import {
 import { suiStarterRules } from "./starter-rules";
 import { startSuiNairaIn } from "./sui-owner";
 import { createTestDb } from "./test-db";
+
+// Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
+beforeEach(() => setMainnetDeployForTests({ packageId: `0x${"ab".repeat(32)}`, originalPackageId: `0x${"ab".repeat(32)}` }));
+afterEach(() => resetSuiNetworkCache());
 
 // Naira in for a Sui wallet (lib/sui-naira-in.ts): Linq delivers USDC on Stellar to Bursr's fee account, then 1Click
 // moves it to the vault on Sui. No network: Linq, 1Click, Stellar and the vault are stand-ins, and no live quote is

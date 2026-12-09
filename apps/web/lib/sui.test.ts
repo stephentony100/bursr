@@ -3,7 +3,7 @@ import { Transaction } from "@mysten/sui/transactions";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { ObjectError, SimulationError, TransactionError } from "@mysten/sui/client";
 import type { SuiGrpcClient } from "@mysten/sui/grpc";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "./fixtures/sui-vault-object.json";
 import { bcs } from "@mysten/sui/bcs";
 import { deriveDynamicFieldID } from "@mysten/sui/utils";
@@ -46,11 +46,15 @@ import {
   sweepIntoVault,
   checkBeforeSigning,
 } from "./sui";
-import { resetSuiNetworkCache, SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
+import { resetSuiNetworkCache, setMainnetDeployForTests, SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
 import type { Rules } from "./domain";
 import { localDay } from "./schedule";
 import { scoped } from "./tenant";
 import { createTestDb } from "./test-db";
+
+// Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
+beforeEach(() => setMainnetDeployForTests({ packageId: `0x${"ab".repeat(32)}`, originalPackageId: `0x${"ab".repeat(32)}` }));
+afterEach(() => resetSuiNetworkCache());
 
 // No network here: every test injects a fake client that records its calls.
 // Keys are throwaway Ed25519Keypair.generate() keys, never a real one.
@@ -933,7 +937,7 @@ describe("transactionStatus", () => {
   it("is 'done' for a settled, successful transaction, in one read (no wait)", async () => {
     const { client, calls } = fakeClient({ getTransaction: async () => ({ $kind: "Transaction", Transaction: { digest: "D" } }) });
     expect(await transactionStatus("D", { client })).toEqual({ state: "done" });
-    expect(calls.map((c) => c.method)).toEqual(["getTransaction"]);
+    expect(calls.map((c) => c.method).filter((m) => m !== "getChainIdentifier")).toEqual(["getTransaction"]);
   });
 
   it("is 'failed' with the vault's abort code and module when it aborted in Bursr's package", async () => {
@@ -1230,7 +1234,7 @@ describe("transactions that can never happen", () => {
     });
     expect(await transactionStatus("D", { client, maxEpoch: "11" })).toEqual({ state: "pending" });
     // The epoch first, then not-found read again after it.
-    expect(calls.map((c) => c.method)).toEqual(["getTransaction", "getCurrentSystemState", "getTransaction"]);
+    expect(calls.map((c) => c.method).filter((m) => m !== "getChainIdentifier")).toEqual(["getTransaction", "getCurrentSystemState", "getTransaction"]);
   });
 
   it("transactionStatus with maxEpoch stays pending when the epoch can't be read", async () => {
@@ -1747,5 +1751,27 @@ describe("the chain check before every send (lib/sui-network.ts verifySuiChain)"
     await executeSigned(new Uint8Array([1]), ["A", "B"], { client });
     await executeSigned(new Uint8Array([1]), ["A", "B"], { client });
     expect(calls.filter((c) => c.method === "getChainIdentifier")).toHaveLength(1);
+  });
+});
+
+describe("reads that decide a payment's fate check the chain too", () => {
+  const MAINNET_NODE = SUI_CHAIN_IDS.mainnet;
+
+  it("transactionStatus refuses a node of another network instead of reading 'not found' as 'never ran'", async () => {
+    const notFound = async () => {
+      throw new TransactionError("notFound", "D");
+    };
+    await expect(transactionStatus("D", { client: fakeClient({ chain: MAINNET_NODE, epoch: "99", getTransaction: notFound }).client, maxEpoch: "11" })).rejects.toBeInstanceOf(SuiWrongChain);
+  });
+
+  it("neverHappened is false (keep waiting) on a node of another network, even past the expiry and not found", async () => {
+    const notFound = async () => {
+      throw new TransactionError("notFound", "D");
+    };
+    expect(await neverHappened("D", "11", { client: fakeClient({ chain: MAINNET_NODE, epoch: "99", getTransaction: notFound }).client })).toBe(false);
+  });
+
+  it("currentEpoch refuses a node of another network", async () => {
+    await expect(currentEpoch({ client: fakeClient({ chain: MAINNET_NODE, epoch: "42" }).client })).rejects.toBeInstanceOf(SuiWrongChain);
   });
 });

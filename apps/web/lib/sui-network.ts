@@ -119,25 +119,47 @@ export function resetSuiNetworkCache() {
   verifiedChains = new WeakMap();
 }
 
+/** Tests only: stand in for a locked mainnet.json (null: none), until resetSuiNetworkCache. */
+export function setMainnetDeployForTests(deploy: SuiMainnetDeploy | null) {
+  mainnetDeployCache = { deploy };
+}
+
+/**
+ * Mainnet's package ids: only a package locked for good, as mainnet.json records it (readMainnetDeploy refuses one
+ * that isn't). SUI_VAULT_PACKAGE_ID and SUI_VAULT_ORIGINAL_PACKAGE_ID may repeat those ids, never replace them: a
+ * setting can't point the app at an unlocked package.
+ */
+function mainnetPackage(env: Env): SuiMainnetDeploy {
+  const deploy = repoMainnetDeploy();
+  if (!deploy) throw new Error("There's no locked mainnet vault package yet (contracts/bursr-sui-vault/mainnet.json): publish it with npm run vault:sui:publish:mainnet.");
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  if (env.SUI_VAULT_PACKAGE_ID && !same(env.SUI_VAULT_PACKAGE_ID, deploy.packageId)) {
+    throw new Error("SUI_VAULT_PACKAGE_ID isn't the locked mainnet package in contracts/bursr-sui-vault/mainnet.json. Clear it, or set it to that package.");
+  }
+  if (env.SUI_VAULT_ORIGINAL_PACKAGE_ID && !same(env.SUI_VAULT_ORIGINAL_PACKAGE_ID, deploy.originalPackageId)) {
+    throw new Error("SUI_VAULT_ORIGINAL_PACKAGE_ID isn't the locked mainnet package's in contracts/bursr-sui-vault/mainnet.json. Clear it, or set it to that one.");
+  }
+  return deploy;
+}
+
 /**
  * The network this build runs on. Testnet by default; mainnet only with SUI_ALLOW_MAINNET=1 (otherwise refused with
- * SUI_TESTNET_ONLY). On mainnet the package id is SUI_VAULT_PACKAGE_ID, else the locked package in mainnet.json.
+ * SUI_TESTNET_ONLY). On mainnet the package is only ever the locked one in mainnet.json (mainnetPackage).
  */
 export function suiNetwork(): SuiNetwork {
   const env = readEnv();
   const network = suiNetworkName(env);
   const grpcUrl = env.SUI_GRPC_URL ?? SUI_GRPC_DEFAULTS[network];
   const graphqlUrl = `https://graphql.${network}.sui.io/graphql`;
-  // testnet.json's or mainnet.json's record applies only when its package id is the one in use.
-  const record = env.SUI_VAULT_PACKAGE_ID ? null : network === "testnet" ? testnetDeploy : repoMainnetDeploy();
-  const packageId = env.SUI_VAULT_PACKAGE_ID ?? record?.packageId;
-  if (!packageId) throw new Error("Set SUI_VAULT_PACKAGE_ID: there's no published mainnet vault package yet (contracts/bursr-sui-vault/mainnet.json).");
+  // Testnet: SUI_VAULT_PACKAGE_ID, else testnet.json (whose record applies only when its package id is the one in use).
+  const record = network === "mainnet" ? mainnetPackage(env) : env.SUI_VAULT_PACKAGE_ID ? null : testnetDeploy;
+  const packageId = network === "mainnet" ? record!.packageId : (env.SUI_VAULT_PACKAGE_ID ?? record!.packageId);
   return {
     network,
     grpcUrl,
     graphqlUrl,
     packageId,
-    originalPackageId: env.SUI_VAULT_ORIGINAL_PACKAGE_ID ?? record?.originalPackageId ?? packageId,
+    originalPackageId: network === "mainnet" ? record!.originalPackageId : (env.SUI_VAULT_ORIGINAL_PACKAGE_ID ?? record?.originalPackageId ?? packageId),
     usdcType: SUI_USDC_TYPES[network],
     explorer: (kind, id) => `https://suiscan.xyz/${network}/${kind}/${id}`,
   };
@@ -174,6 +196,19 @@ export class SuiWrongChain extends Error {
     super("Bursr is connected to the wrong Sui network, so it won't send anything. Nothing was sent.", { cause: new Error(detail) });
     this.name = "SuiWrongChain";
   }
+}
+
+/** The node couldn't be asked which network it is (unreachable, timed out): nothing was sent. Asked again next time. */
+export class SuiChainUnchecked extends Error {
+  constructor(cause: unknown) {
+    super("Bursr couldn't check which Sui network it's connected to, so it won't send anything yet. Try again in a moment.", { cause });
+    this.name = "SuiChainUnchecked";
+  }
+}
+
+/** True for a chain-check refusal (SuiWrongChain or SuiChainUnchecked): certainly nothing was sent. */
+export function isChainRefusal(e: unknown): boolean {
+  return e instanceof SuiWrongChain || e instanceof SuiChainUnchecked;
 }
 
 /** Which network a chain identifier (base58, or hex: the full 32 bytes or the CLI's first 4) names, or null. */
@@ -220,11 +255,11 @@ export async function verifySuiChain(client: SuiChainReader, network: SuiNetwork
   try {
     chain = (await client.getChainIdentifier({ signal: AbortSignal.timeout(CHAIN_CHECK_TIMEOUT_MS) })).chainIdentifier;
   } catch (e) {
-    throw new Error("Bursr couldn't check which Sui network it's connected to, so it won't send anything yet. Try again in a moment.", { cause: e });
+    throw new SuiChainUnchecked(e);
   }
-  const actual = suiNetworkOfChain(chain);
-  if (actual !== network) {
-    throw new SuiWrongChain(`Bursr runs on Sui ${network} (chain ${SUI_CHAIN_IDS[network]}), but the node answered chain ${String(chain)} (${actual ?? "unknown"}).`);
+  // Only the exact full base58 digest counts from a node (gRPC getServiceInfo gives that form), never a short or hex one.
+  if (chain !== SUI_CHAIN_IDS[network]) {
+    throw new SuiWrongChain(`Bursr runs on Sui ${network} (chain ${SUI_CHAIN_IDS[network]}), but the node answered chain ${String(chain)} (${suiNetworkOfChain(chain) ?? "unknown"}).`);
   }
   verifiedChains.set(client, network);
 }

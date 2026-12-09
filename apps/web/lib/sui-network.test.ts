@@ -5,14 +5,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import testnetDeploy from "../../../contracts/bursr-sui-vault/testnet.json";
 import { readEnv } from "./env";
 import {
+  isChainRefusal,
   isSuiEdition,
   mainnetDeployFile,
   readMainnetDeploy,
   resetSuiNetworkCache,
+  setMainnetDeployForTests,
   SUI_CHAIN_IDS,
   suiMainnetOn,
   suiNairaPractice,
   suiNetwork,
+  SuiChainUnchecked,
   suiNetworkOfChain,
   suiUsdcToken,
   SuiWrongChain,
@@ -161,8 +164,9 @@ describe("the mainnet switch (SUI_ALLOW_MAINNET)", () => {
     });
   });
 
-  it("with the switch on, mainnet runs: mainnet USDC, URLs and explorer, the package id from SUI_VAULT_PACKAGE_ID", () => {
-    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: PKG, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined, SUI_GRPC_URL: undefined }, () => {
+  it("with the switch on, mainnet runs: mainnet USDC, URLs and explorer, the locked package from mainnet.json", () => {
+    setMainnetDeployForTests({ packageId: PKG, originalPackageId: PKG });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: undefined, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined, SUI_GRPC_URL: undefined }, () => {
       expect(suiMainnetOn()).toBe(true);
       const net = suiNetwork();
       expect(net.network).toBe("mainnet");
@@ -184,14 +188,38 @@ describe("the mainnet switch (SUI_ALLOW_MAINNET)", () => {
     });
   });
 
-  it("mainnet with the switch but no package id and no mainnet.json is refused (the repo has no mainnet.json yet)", () => {
+  it("mainnet with the switch but no locked mainnet.json is refused, even with SUI_VAULT_PACKAGE_ID (the repo has none yet)", () => {
     expect(mainnetDeployFile()).toBeNull();
-    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: undefined }, () => {
-      expect(() => suiNetwork()).toThrow(/Set SUI_VAULT_PACKAGE_ID/);
+    for (const pkg of [undefined, PKG]) {
+      withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: pkg }, () => {
+        expect(() => suiNetwork()).toThrow(/no locked mainnet vault package yet/);
+      });
+    }
+  });
+
+  it("SUI_VAULT_PACKAGE_ID can't move mainnet off the locked package: it may only repeat mainnet.json's ids", () => {
+    setMainnetDeployForTests({ packageId: PKG, originalPackageId: FIRST });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: undefined, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
+      expect(suiNetwork()).toMatchObject({ packageId: PKG, originalPackageId: FIRST });
+    });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: PKG.toUpperCase().replace("0X", "0x"), SUI_VAULT_ORIGINAL_PACKAGE_ID: FIRST }, () => {
+      expect(suiNetwork().packageId).toBe(PKG);
+    });
+    const unlocked = "0x" + "ee".repeat(32);
+    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: unlocked, SUI_VAULT_ORIGINAL_PACKAGE_ID: undefined }, () => {
+      expect(() => suiNetwork()).toThrow(/SUI_VAULT_PACKAGE_ID isn't the locked mainnet package/);
+    });
+    withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: undefined, SUI_VAULT_ORIGINAL_PACKAGE_ID: unlocked }, () => {
+      expect(() => suiNetwork()).toThrow(/SUI_VAULT_ORIGINAL_PACKAGE_ID isn't the locked mainnet package/);
+    });
+    // Testnet is unchanged: SUI_VAULT_PACKAGE_ID still overrides testnet.json there.
+    withEnv({ SUI_NETWORK: "testnet", SUI_VAULT_PACKAGE_ID: unlocked }, () => {
+      expect(suiNetwork().packageId).toBe(unlocked);
     });
   });
 
   it("isSuiEdition: the live Sui edition on mainnet throws without the switch and is on with it", () => {
+    setMainnetDeployForTests({ packageId: PKG, originalPackageId: PKG });
     withEnv({ BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: undefined }, () => {
       expect(() => isSuiEdition()).toThrow("The Sui edition runs on testnet only for now.");
     });
@@ -201,6 +229,7 @@ describe("the mainnet switch (SUI_ALLOW_MAINNET)", () => {
   });
 
   it("naira practice is never on mainnet, switch or not", () => {
+    setMainnetDeployForTests({ packageId: PKG, originalPackageId: PKG });
     for (const flag of [undefined, "1"]) {
       withEnv({ BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: flag, LINQ_MODE: "practice", SUI_VAULT_PACKAGE_ID: PKG }, () => {
         expect(suiNairaPractice()).toBe(false);
@@ -303,6 +332,21 @@ describe("the chain check (verifySuiChain)", () => {
     expect(n).toBe(2);
   });
 
+  it("from a node, only the exact full base58 id counts: a short or hex form of the right id is refused", async () => {
+    for (const id of ["4c78adac", "4c78adacf2a2f5ad80f27ed7d54aa69d3a78f1ca67fdef9ecf5754f5b8bb77b0", ` ${SUI_CHAIN_IDS.testnet}`]) {
+      await expect(verifySuiChain(reader(id), "testnet")).rejects.toBeInstanceOf(SuiWrongChain);
+    }
+  });
+
+  it("an unreachable node is its own refusal, SuiChainUnchecked (nothing sent), never SuiWrongChain", async () => {
+    const down = { getChainIdentifier: async () => Promise.reject(new Error("down")) };
+    const err = await verifySuiChain(down, "testnet").catch((e) => e);
+    expect(err).toBeInstanceOf(SuiChainUnchecked);
+    expect(isChainRefusal(err)).toBe(true);
+    expect(isChainRefusal(new SuiWrongChain("x"))).toBe(true);
+    expect(isChainRefusal(new Error("other"))).toBe(false);
+  });
+
   it("a pass for one network doesn't count for the other", async () => {
     const r = reader(SUI_CHAIN_IDS.testnet);
     await verifySuiChain(r, "testnet");
@@ -310,6 +354,7 @@ describe("the chain check (verifySuiChain)", () => {
   });
 
   it("checks against this build's network by default", async () => {
+    setMainnetDeployForTests({ packageId: PKG, originalPackageId: PKG });
     await withEnvAsync({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: PKG }, async () => {
       await expect(verifySuiChain(reader(SUI_CHAIN_IDS.testnet))).rejects.toBeInstanceOf(SuiWrongChain);
       await verifySuiChain(reader(SUI_CHAIN_IDS.mainnet));

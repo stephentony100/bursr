@@ -6,7 +6,7 @@ import type { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Inputs, Transaction } from "@mysten/sui/transactions";
 import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // lib/sui.ts is faked: these tests cover what SuiVaultAccount does with its
 // answers, not the network. No network here, nothing installed.
@@ -36,7 +36,7 @@ vi.mock("../oneclick", async (importOriginal) => {
   return { ...real, getStatus: h.getStatus };
 });
 
-import { suiNetwork, suiUsdcToken } from "../sui-network";
+import { resetSuiNetworkCache, suiNetwork, suiUsdcToken, SuiWrongChain } from "../sui-network";
 import { recordSponsorSpend, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP } from "../sui";
 import { refusalForSuiVaultError, suiPaymentKey, suiPersonKey } from "../sui-vault";
 import { scoped } from "../tenant";
@@ -159,7 +159,7 @@ const sponsorKey = Ed25519Keypair.generate();
 
 type Call = { method: string; args: any };
 
-function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; executed?: unknown; executeThrows?: unknown; resolveThrows?: Error } = {}) {
+function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; executed?: unknown; executeThrows?: unknown; resolveThrows?: Error; chain?: () => string } = {}) {
   const calls: Call[] = [];
   const success = (digest: string) => ({
     $kind: "Transaction",
@@ -167,7 +167,7 @@ function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; execute
   });
   const client = {
     // Sui testnet's chain identifier (lib/sui-network.ts SUI_CHAIN_IDS): every send checks it first.
-    getChainIdentifier: async () => ({ chainIdentifier: "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" }),
+    getChainIdentifier: async () => ({ chainIdentifier: opts.chain ? opts.chain() : "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" }),
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         // The real gRPC client simulates while it builds, and throws SimulationError when the vault would refuse.
@@ -918,5 +918,81 @@ describe("SuiVaultAccount.standingOrder: the wallet's own record of a person's r
     expect(await account().standingOrder("p_ben")).toBeNull();
     h.readVault.mockResolvedValue(fixtureVault({ ordersTable: null }));
     await expect(account().standingOrder("p_ben")).rejects.toThrow(/standing orders/);
+  });
+});
+
+describe("SuiVaultAccount: a chain-check refusal is never booked as sent", () => {
+  beforeEach(seedBusiness);
+  afterEach(() => resetSuiNetworkCache());
+  const TESTNET = "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD";
+  const MAINNET = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S";
+
+  /**
+   * The node answers testnet's id until `whoSigns` signs; then the remembered pass is forgotten and the node answers
+   * `then` (a string, or an Error to throw): so the check right after that signature is the one that refuses.
+   */
+  function switchingNode(whoSigns: Ed25519Keypair, then: string | Error) {
+    let switched = false;
+    const node = fakeClient({
+      chain: () => {
+        if (!switched) return TESTNET;
+        if (then instanceof Error) throw then;
+        return then;
+      },
+    });
+    const realSign = Ed25519Keypair.prototype.signTransaction;
+    const sign = vi.spyOn(Ed25519Keypair.prototype, "signTransaction").mockImplementation(async function (this: Ed25519Keypair, bytes: Uint8Array) {
+      const out = await realSign.call(this, bytes);
+      if (this.toSuiAddress() === whoSigns.toSuiAddress()) {
+        switched = true;
+        resetSuiNetworkCache();
+      }
+      return out;
+    });
+    return { ...node, restore: () => sign.mockRestore() };
+  }
+
+  it.each([
+    ["a node of the wrong network", MAINNET],
+    ["a node that can't be asked", new Error("unreachable")],
+  ])("checked before the agent signs, %s: not sent, the key kept for a retry, no fee counted", async (_what, then) => {
+    await recordSponsorSpend(BIZ(), 100_000_000n);
+    const node = switchingNode(sponsorKey, then);
+    let out;
+    try {
+      out = await payingAccount({ client: node.client }).execute(withdraw(), "item-1:withdraw");
+    } finally {
+      node.restore();
+    }
+    expect(out).toMatchObject({ status: "refused", refusal: { code: "network_error", layer: "request" } });
+    expect(node.calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    // The hold is released: the allowance is as it was, and the same key pays on the next try.
+    expect(await sponsorSpentToday(BIZ())).toBe(100_000_000n);
+    expect((await payingAccount().execute(withdraw(), "item-1:withdraw")).status).toBe("accepted");
+  });
+
+  it("executeSigned's own check (the backstop) refusing after the agent signed is also not sent, with no fee counted", async () => {
+    await recordSponsorSpend(BIZ(), 100_000_000n);
+    const node = switchingNode(agentKey, MAINNET);
+    let out;
+    try {
+      out = await payingAccount({ client: node.client }).execute(withdraw(), "item-1:withdraw");
+    } finally {
+      node.restore();
+    }
+    expect(out).toMatchObject({ status: "refused", refusal: { code: "network_error", layer: "request", message: "Bursr is connected to the wrong Sui network, so it won't send anything. Nothing was sent." } });
+    expect(node.calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    expect(await sponsorSpentToday(BIZ())).toBe(100_000_000n);
+  });
+
+  it("the emergency freeze refuses the same way: throws, nothing sent, no fee counted", async () => {
+    const node = switchingNode(sponsorKey, MAINNET);
+    try {
+      await expect(payingAccount({ client: node.client }).freezePayments()).rejects.toBeInstanceOf(SuiWrongChain);
+    } finally {
+      node.restore();
+    }
+    expect(node.calls.some((c) => c.method === "executeTransaction")).toBe(false);
+    expect(await sponsorSpentToday(BIZ())).toBe(0n);
   });
 });

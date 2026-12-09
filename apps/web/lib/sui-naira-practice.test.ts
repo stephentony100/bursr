@@ -1,7 +1,7 @@
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
 import { fromHex, normalizeSuiAddress, toBase58 } from "@mysten/sui/utils";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { feeTerms, vaultAmountFor } from "./bursr-fees";
 import { earnedOn } from "./earnings";
 import { adminStats } from "./admin";
@@ -40,11 +40,15 @@ import {
   refreshSuiNairaIns,
   type PracticeNairaInNetwork,
 } from "./sui-naira-in";
-import { SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
+import { resetSuiNetworkCache, setMainnetDeployForTests, SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
 import { finishSuiPracticeNairaIn, startSuiNairaIn } from "./sui-owner";
 import { practiceLinqOutcome, practiceLinqStatus, suiNairaPractice, suiPracticeLinqAddress } from "./sui-practice";
 import { suiStarterRules } from "./starter-rules";
 import { createTestDb } from "./test-db";
+
+// Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
+beforeEach(() => setMainnetDeployForTests({ packageId: `0x${"ab".repeat(32)}`, originalPackageId: `0x${"ab".repeat(32)}` }));
+afterEach(() => resetSuiNetworkCache());
 
 // Practice for naira on the Sui test network (M5 Task 6): the money side is real test USDC (here, a stand-in for the
 // network: no transaction is ever built or sent), the bank side is simulated. Naira in: the owner "sends" naira to

@@ -15,7 +15,9 @@ const nextConfig: NextConfig = {
   env: {
     NEXT_PUBLIC_BURSR_CHAIN: process.env.BURSR_CHAIN ?? rootEnv.BURSR_CHAIN ?? "near",
     NEXT_PUBLIC_STELLAR_NETWORK: process.env.STELLAR_NETWORK ?? rootEnv.STELLAR_NETWORK ?? "testnet",
-    NEXT_PUBLIC_SUI_NETWORK: process.env.SUI_NETWORK ?? rootEnv.SUI_NETWORK ?? "testnet",
+    // Mainnet only with the mainnet switch (SUI_ALLOW_MAINNET=1, lib/sui-network.ts suiMainnetOn): fixed at build time.
+    NEXT_PUBLIC_SUI_NETWORK:
+      (process.env.SUI_NETWORK ?? rootEnv.SUI_NETWORK) === "mainnet" && (process.env.SUI_ALLOW_MAINNET ?? rootEnv.SUI_ALLOW_MAINNET) === "1" ? "mainnet" : "testnet",
   },
   // Pages were renamed to match the menu; old links (e.g. in Telegram messages) still work.
   async redirects() {

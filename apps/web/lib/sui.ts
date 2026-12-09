@@ -435,6 +435,8 @@ export async function transactionStatus(
   digest: string,
   { client = suiClient(), maxEpoch }: ClientOption & { maxEpoch?: string | bigint | null } = {},
 ): Promise<SuiTxStatus> {
+  // What another network says about this digest means nothing here (a "not found" could read as "never ran").
+  await verifySuiChain(client);
   try {
     const result = await client.getTransaction({ digest, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
     if (result.$kind !== "FailedTransaction") return { state: "done" };
@@ -469,6 +471,12 @@ export async function neverHappened(
   maxEpoch: string | bigint | null | undefined,
   { client = suiClient() }: ClientOption = {},
 ): Promise<boolean> {
+  // Only this build's network can say a transaction never ran; any doubt about the node is "keep waiting".
+  try {
+    await verifySuiChain(client);
+  } catch {
+    return false;
+  }
   if (!(await pastEpoch(maxEpoch, client))) return false;
   return (await transactionNotFound(digest, { client })) === "notFound";
 }
@@ -485,6 +493,7 @@ export function maxEpochOf(bytes: Uint8Array): string | null {
 
 /** The network's current epoch (a setup that expired in an earlier epoch can never run). */
 export async function currentEpoch({ client = suiClient() }: ClientOption = {}): Promise<bigint> {
+  await verifySuiChain(client);
   const { systemState } = await withTimeout(client.getCurrentSystemState(), READ_TIMEOUT_MS, "say what epoch it is");
   return BigInt(systemState.epoch);
 }

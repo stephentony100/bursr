@@ -29,7 +29,8 @@ const SUI = 1_000_000_000n;
 
 describe("the publish script's arguments", () => {
   it("reads --dry-run and --confirm, in either form, and refuses anything else", () => {
-    expect(parseArgs([])).toEqual({ dryRun: false, confirm: null, error: null });
+    expect(parseArgs([])).toEqual({ dryRun: false, confirm: null, twoStep: false, error: null });
+    expect(parseArgs(["--two-step"])).toMatchObject({ twoStep: true, error: null });
     expect(parseArgs(["--dry-run"])).toMatchObject({ dryRun: true, error: null });
     expect(parseArgs(["--confirm", "publish to mainnet"])).toMatchObject({ confirm: "publish to mainnet", error: null });
     expect(parseArgs(["--confirm=publish to mainnet"])).toMatchObject({ confirm: "publish to mainnet" });

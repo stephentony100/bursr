@@ -73,7 +73,12 @@ describe("which Sui network checks a wallet sign-in", () => {
   // zkLogin signatures (Slush with Google/Apple) are checked over GraphQL on the network the wallet signed for.
   it("the Sui edition checks on its own network, the same as the browser's Sui wallet kit", () => {
     expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "testnet" })).toEqual({ network: "testnet", url: "https://graphql.testnet.sui.io/graphql" });
-    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet" })).toEqual({ network: "mainnet", url: "https://graphql.mainnet.sui.io/graphql" });
+    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: true })).toEqual({ network: "mainnet", url: "https://graphql.mainnet.sui.io/graphql" });
+  });
+
+  it("the Sui edition's mainnet needs the mainnet switch: without it, sign-in stays on testnet", () => {
+    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: false }).network).toBe("testnet");
+    expect(suiSignInGraphql({ BURSR_CHAIN: "sui", SUI_NETWORK: "mainnet" }).network).toBe("testnet");
   });
 
   it("the NEAR edition (and an unset chain) keeps mainnet, whatever SUI_NETWORK says", () => {

@@ -26,12 +26,13 @@ export const PUBLISH_MARGIN_PERCENT = 20n;
 
 const ID = /^0x[0-9a-fA-F]{64}$/;
 
-/** Reads the command line: `--dry-run`, `--confirm <words>`. Anything else is refused. */
+/** Reads the command line: `--dry-run`, `--confirm <words>`, `--two-step` (the fallback). Anything else is refused. */
 export function parseArgs(argv) {
-  const out = { dryRun: false, confirm: null, error: null };
+  const out = { dryRun: false, confirm: null, twoStep: false, error: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') out.dryRun = true;
+    else if (a === '--two-step') out.twoStep = true;
     else if (a === '--confirm') {
       if (i + 1 >= argv.length) return { ...out, error: 'Give the confirmation after --confirm, in quotes.' };
       out.confirm = argv[++i];
@@ -163,10 +164,12 @@ export function lockedFrom(res, capId) {
 }
 
 /**
- * mainnet.json's content. Unlocked (immutable:false, with the cap id) between the two transactions; locked after.
- * @param {{ packageId: string, publishDigest: string, upgradeCapId: string, publisher: string, publishedAt: string, makeImmutableDigest?: string | null }} r
+ * mainnet.json's content. The one-transaction publish: locked from the start, its make_immutable digest the publish's
+ * own, no cap ever held (`upgradeCapId: null`, `oneTransaction: true`). The two-step fallback: unlocked
+ * (immutable:false, with the cap id) between the two transactions; locked after.
+ * @param {{ packageId: string, publishDigest: string, upgradeCapId?: string | null, publisher: string, publishedAt: string, makeImmutableDigest?: string | null, oneTransaction?: boolean }} r
  */
-export function mainnetRecord({ packageId, publishDigest, upgradeCapId, publisher, publishedAt, makeImmutableDigest = null }) {
+export function mainnetRecord({ packageId, publishDigest, upgradeCapId = null, publisher, publishedAt, makeImmutableDigest = null, oneTransaction = false }) {
   const locked = Boolean(makeImmutableDigest);
   return {
     network: 'mainnet',
@@ -174,6 +177,7 @@ export function mainnetRecord({ packageId, publishDigest, upgradeCapId, publishe
     originalPackageId: packageId,
     immutable: locked,
     makeImmutableDigest: makeImmutableDigest ?? undefined,
+    oneTransaction: oneTransaction || undefined,
     publishDigest,
     upgradeCapId,
     publishedAt,
@@ -186,7 +190,7 @@ export function explorerLinks({ packageId, publishDigest, makeImmutableDigest })
   return [
     `Package:      ${base}/object/${packageId}`,
     `Publish:      ${base}/tx/${publishDigest}`,
-    ...(makeImmutableDigest ? [`Locked:       ${base}/tx/${makeImmutableDigest}`] : []),
+    ...(makeImmutableDigest && makeImmutableDigest !== publishDigest ? [`Locked:       ${base}/tx/${makeImmutableDigest}`] : []),
   ];
 }
 
@@ -197,4 +201,100 @@ export function sui(mist) {
 
 function norm(id) {
   return '0x' + String(id).toLowerCase().replace(/^0x/, '').padStart(64, '0');
+}
+
+// --- the one-transaction publish (the default) ------------------------------------------------------------------------
+//
+// One programmable transaction publishes the package and hands its UpgradeCap straight to
+// sui::package::make_immutable: the cap never exists outside that transaction, so there is no moment when the package
+// is published and not locked. Sui CLI 1.85.2 syntax (sui client ptb --help: "--publish <MOVE_PACKAGE_PATH>",
+// "--assign <NAME>" binds the last command's result, "--move-call <PACKAGE::MODULE::FUNCTION> <TYPE_ARGS> <ARGS>").
+// A mainnet --dry-run of exactly this succeeded on 9 Dec 2026 (1.0401 SUI computation + 0.0697 SUI storage, no
+// UpgradeCap among the created objects).
+
+/** The CLI arguments of the one-transaction publish-and-lock. A dry run prints a table (its --json is ignored). */
+export function ptbPublishArgs(pkgDir, { dryRun = false, gasBudget = null } = {}) {
+  if (!dryRun && !/^\d+$/.test(String(gasBudget ?? ''))) throw new Error('A real publish needs a gas budget.');
+  const run = dryRun ? ['--dry-run'] : ['--json', '--gas-budget', String(gasBudget)];
+  return ['client', 'ptb', ...run, '--publish', pkgDir, '--assign', 'cap', '--move-call', '0x2::package::make_immutable', 'cap'];
+}
+
+/** The cost from the PTB dry run's printed table: { computation, storage, rebate, net, budget } in MIST. */
+export function ptbDryRunCost(out) {
+  const text = String(out ?? '');
+  if (!/execution status:\s*success/i.test(text)) throw new Error("The dry run of the publish-and-lock didn't succeed.");
+  const read = (label) => {
+    const m = text.match(new RegExp(`${label}:\\s*(\\d+)\\s*MIST`));
+    if (!m) throw new Error(`The dry run gave no readable ${label}.`);
+    return BigInt(m[1]);
+  };
+  const computation = read('Computation Cost');
+  const storage = read('Storage Cost');
+  const rebate = read('Storage Rebate');
+  const budget = ((computation + storage) * (100n + PUBLISH_MARGIN_PERCENT) + 99n) / 100n;
+  return { computation, storage, rebate, net: computation + storage - rebate, budget };
+}
+
+/** What the one-transaction publish did: one package, and no UpgradeCap left anywhere (make_immutable took it). */
+export function publishedAndLockedFrom(res) {
+  if (res?.effects?.status?.status !== 'success') throw new Error(`The publish-and-lock failed: ${res?.effects?.status?.error ?? 'no status'}`);
+  const changes = res.objectChanges ?? [];
+  const pubs = changes.filter((c) => c.type === 'published');
+  const caps = changes.filter((c) => c.type !== 'deleted' && /^0x0*2::package::UpgradeCap$/.test(String(c.objectType)));
+  if (pubs.length !== 1) throw new Error(`Expected one package, got ${pubs.length}.`);
+  if (caps.length) throw new Error(`An UpgradeCap survived the transaction (${caps[0].objectId}): the package is NOT locked.`);
+  const packageId = pubs[0].packageId;
+  const digest = res.digest ?? res.effects.transactionDigest;
+  if (!ID.test(String(packageId)) || !digest) throw new Error('The publish result has no readable ids.');
+  return { packageId, digest };
+}
+
+// --- after a failure, and the lock-only mode -----------------------------------------------------------------------
+
+/** The loud words printed whenever a run fails after the publish command was issued. */
+export function notLockedHelp({ publisher, capId = null, packageId = null, oneTransaction = false }) {
+  const cap = capId ?? '<capId>';
+  return [
+    '',
+    '!!! MAY BE PUBLISHED AND NOT LOCKED !!!',
+    oneTransaction
+      ? 'The publish-and-lock was sent as ONE transaction: if it went through, the package is published and already locked (no UpgradeCap exists). Check before doing anything else.'
+      : 'The package may be on mainnet with its UpgradeCap still alive: whoever holds that cap could change the vault. Lock it now.',
+    ...(packageId ? [`Package: ${packageId}`] : []),
+    `Publisher's history: https://suiscan.xyz/mainnet/account/${publisher}`,
+    'Find any UpgradeCap the publisher holds:',
+    '  sui client objects --json   (filter for type 0x2::package::UpgradeCap; its "package" field names the package)',
+    'Then lock it, either by running this script again (with mainnet.json recording the publish, it only locks):',
+    '  npm run vault:sui:publish:mainnet -- --confirm "publish to mainnet"',
+    'or by hand:',
+    `  sui client call --package 0x2 --module package --function make_immutable --args ${cap} --gas-budget ${LOCK_GAS_BUDGET}`,
+    '',
+  ];
+}
+
+/** The GraphQL query capState reads (read-only): the cap object, and the last transaction that touched it. */
+export function capQuery(capId) {
+  if (!ID.test(String(capId))) throw new Error(`Not an object id: ${capId}`);
+  return `{ object(address: "${capId}") { owner { __typename ... on AddressOwner { address { address } } } asMoveObject { contents { type { repr } json } } } transactions(last: 1, filter: { affectedObject: "${capId}" }) { nodes { digest effects { status objectChanges { nodes { address idDeleted } } } } } }`;
+}
+
+/**
+ * Where the recorded UpgradeCap stands, from capQuery's answer. `live` (checked: an UpgradeCap, of the recorded
+ * package, held by the recorded publisher, who is the CLI's active address), `deleted` (with the digest that deleted
+ * it), `unknown` (not visible yet: try again shortly), or `refuse` (with why).
+ */
+export function capState(data, record, activeAddress) {
+  const capId = norm(record.upgradeCapId);
+  const obj = data?.object ?? null;
+  const last = data?.transactions?.nodes?.[0] ?? null;
+  const deletedBy = last?.effects?.status === 'SUCCESS' && (last.effects.objectChanges?.nodes ?? []).some((c) => norm(c.address) === capId && c.idDeleted === true);
+  if (!obj) return deletedBy ? { state: 'deleted', digest: last.digest } : { state: 'unknown' };
+  const type = obj.asMoveObject?.contents?.type?.repr;
+  if (type !== UPGRADE_CAP_TYPE) return { state: 'refuse', why: `${record.upgradeCapId} is not an UpgradeCap (${type}).` };
+  const pkg = obj.asMoveObject?.contents?.json?.package;
+  if (norm(pkg) !== norm(record.packageId)) return { state: 'refuse', why: `That UpgradeCap belongs to ${pkg}, not to ${record.packageId}.` };
+  const owner = obj.owner?.__typename === 'AddressOwner' ? obj.owner.address?.address : null;
+  if (!owner || norm(owner) !== norm(record.publisher)) return { state: 'refuse', why: `That UpgradeCap is held by ${owner ?? 'no address'}, not by the publisher ${record.publisher}.` };
+  if (norm(activeAddress) !== norm(record.publisher)) return { state: 'refuse', why: `The CLI's active address is ${activeAddress}, not the publisher ${record.publisher}: switch to it first.` };
+  return { state: 'live' };
 }

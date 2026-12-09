@@ -16,8 +16,9 @@ import { checkChallenge, SIGN_IN_MESSAGE, signInRecipient } from "./owner";
  * its own network (testnet this milestone); the NEAR edition stays on mainnet.
  * zkLogin signatures only verify on the network they were made for.
  */
-export function suiSignInGraphql(env: { BURSR_CHAIN?: string; SUI_NETWORK?: string } = readEnv()): { network: "testnet" | "mainnet"; url: string } {
-  const network = suiKitNetwork(env.BURSR_CHAIN, env.SUI_NETWORK);
+export function suiSignInGraphql(env: { BURSR_CHAIN?: string; SUI_NETWORK?: string; SUI_ALLOW_MAINNET?: boolean } = readEnv()): { network: "testnet" | "mainnet"; url: string } {
+  // The Sui edition is on mainnet only with the mainnet switch (lib/sui-network.ts suiMainnetOn), like next.config.ts.
+  const network = suiKitNetwork(env.BURSR_CHAIN, env.SUI_NETWORK === "mainnet" && env.SUI_ALLOW_MAINNET ? "mainnet" : "testnet");
   return { network, url: `https://graphql.${network}.sui.io/graphql` };
 }
 

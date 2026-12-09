@@ -113,6 +113,7 @@ vi.mock("./sui", async (importOriginal) => {
     neverHappened: async (digest: string, maxEpoch: string | null) => {
       const { TransactionError } = await import("@mysten/sui/client");
       const network = {
+        getChainIdentifier: async () => ({ chainIdentifier: "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" }),
         getCurrentSystemState: async () => ({ systemState: { epoch: String(await h.currentEpoch()) } }),
         getTransaction: async ({ digest: d }: { digest: string }) => {
           const found = await h.transactionNotFound(d);

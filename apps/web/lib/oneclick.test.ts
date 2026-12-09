@@ -14,8 +14,12 @@ vi.mock("./sui-network", async (importOriginal) => {
 });
 
 import { getStatus, liveQuoteFromSui, ONECLICK_MAINNET_ONLY, onSuiMainnet, quoteStellarToSui, QuoteRequestSchema, STELLAR_USDC_ONECLICK, SUI_USDC_ONECLICK } from "./oneclick";
-import { suiNetwork } from "./sui-network";
+import { resetSuiNetworkCache, setMainnetDeployForTests, suiNetwork } from "./sui-network";
 import { USDT_TRON } from "./test-fixtures";
+
+// Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
+beforeEach(() => setMainnetDeployForTests({ packageId: `0x${"ab".repeat(32)}`, originalPackageId: `0x${"ab".repeat(32)}` }));
+afterEach(() => resetSuiNetworkCache());
 
 const NOW = new Date("2026-12-09T10:00:00Z");
 const VAULT = `0x${"77".repeat(32)}`;
