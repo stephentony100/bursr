@@ -332,13 +332,114 @@ Record each decision with date, reason and the doc line relied on.
   - §4 "Money out and money in": in the "Paying people" table, direct USDC on Sui is done on testnet; other chains through 1Click are **built for mainnet**, not live, per the owner's decision above; naira is out of scope for the Sui edition per earlier decisions. Refunds are done (confirmed 5 Dec, used again this milestone for cross-chain refunds). Naira pay and naira adding money stay out of scope for the Sui edition.
   - §5 "When things go wrong": every row is done — the short-wallet row and the Linq rows carry over from earlier milestones (naira is Stellar-only); "a 1Click payout fails or is refunded" is done (the refunded-week handling above); "a delivery doesn't match the saved details" is done (the freeze above); "a standing order or cap blocks a payment" is done (the owner hand-off kinds). The one line not literally true is "regular pay is retried once automatically" for a refunded cross-chain week: that case is handed straight to the owner instead of being retried once by the agent, because the vault's once-per-period rule has already consumed the period; this is recorded as a mainnet-milestone follow-up above, not silently diverged from.
 
+- 7–9 Dec 2026 (Sui Milestone 5, Part A: naira on Sui, the address-balance fix, practice mode and mainnet readiness). Plan: `docs/superpowers/plans/2026-12-07-sui-m5-naira-and-mainnet.md`, approved by the owner on 7 Dec 2026. Nothing was published, signed or sent on Sui mainnet, Stellar mainnet or Linq. Testnet runs and dry 1Click quotes only. The address balance, Task 7a and Task 7b have their own entries below. This entry covers the rest and the decisions.
+
+  **Owner decisions (approved 7 Dec 2026):**
+  - **Naira in for a Sui wallet goes through NEAR Intents.** Linq's onramp is Stellar only, so Linq delivers USDC on Stellar to Bursr's Stellar fee account. A 1Click swap (Stellar USDC to Sui USDC) then delivers it to the vault, with refunds going back to the fee account. Bursr holds no float, and the owner sees the conversion fee before paying.
+  - **Bursr's naira fee on Sui is the same as Stellar's:** 0.5% plus a one-time $0.50 setup fee (`BURSR_RAMP_FEE_BPS`, `BURSR_SETUP_FEE_CENTS`), paid to `BURSR_SUI_EARNINGS_ADDRESS`.
+    - Cash-out and the owner's naira pay: the fee is paid in the same approval.
+    - The agent's regular naira pay: the earnings address goes on the wallet's approved list ("Bursr's fee address") at setup or with a confirmed change, and the agent pays the fee with `vault::pay`.
+    - Consequence: with the address on the list, the agent key can pay Bursr's address up to the per-payment cap and the weekly limit. Bursr's code pays only the computed fee, but the vault doesn't limit the amount below the caps.
+  - **The sponsor guard.** Each business gets its own daily allowance for its owner's approvals (0.5 SUI), each passkey can create one wallet a day, and there is a global daily ceiling. Built in Task 7b (entry below).
+  - **The vault is locked on mainnet:** the UpgradeCap is destroyed when it is published (the 4 Dec decision; done in one transaction, see Task 7a).
+
+  **Decisions the controller made while building (owner-reviewable):**
+  - **Refunded fees become a credit, and the setup fee is charged once, on the first payment that succeeds.**
+    - When a Sui cash-out or naira payout is refunded, its percentage fee becomes a credit against the next Bursr fee (`sui_fee_credit`, `refundSuiFee` in `lib/sui-naira.ts`).
+    - The setup fee is not credited. Its claim is released instead, so the next payment that goes through pays it, once.
+    - This differs from Stellar, which returns the fees with the refund. On Sui the fee has already left for an external address.
+    - The Task 4 report calls the setup-fee half the owner's call on 8 Dec. It is listed here for review all the same.
+  - **Practice caps on Sui testnet.** Practice naira in is paid from Bursr's sponsor, so it is capped:
+    - $100 per top-up;
+    - $100 and 3 top-ups a day per business, in the business's time zone;
+    - $200 in all per business;
+    - $300 a day across Bursr (UTC).
+  - **More than 10% over is refused for the owner's cross-chain pay.** `pay_crosschain_owner` refuses a quote more than 10% over the pay, with no "pay anyway". This affects small USDT payments on Tron (16% at $5).
+  - **A far-off naira rate holds only that person, for up to 7 days.**
+    - A rate outside ₦500 to `NAIRA_RATE_MAX_PER_USD` (default 5000) per $1 is refused.
+    - So is a rate below half or above double the last good rate, while that rate is under 7 days old (`checkAgainstLastRate`, Setting `naira_rate_last`).
+    - Only the people paid in naira wait. Every other change can still be confirmed.
+    - Trade-off: a genuine move of more than 2x within a week holds those people's pay until the stored rate is 7 days old. There is no owner override.
+  - Smaller choices:
+    - **Linq's idempotency key.** It is bound to the bank, the account and the amount (`linqOrderKey`), so a changed bank or amount always gets a new Linq order. The vault's payment key still allows one payment.
+    - **One new Linq order per business per agent run.** A 429 waits 60 seconds with the same key.
+    - **A dollar one-off to someone paid in naira** is paid as exactly those dollars (Linq's exact-USDC mode). A one-off asked for in naira (`askedIn: "ngn"`) is never paid as dollars.
+    - **The agent's naira fee is tried once.** If it would go over the week's limit, it is waived (`bursr_fee_waived`), never charged later.
+    - **Naira-in guards.** A conversion cost over 5% is refused (`MAX_CONVERSION_BPS`). A live quote must leave at least 7 minutes. An order is held after 3 refused quotes, or after 1 hour with no price.
+    - **1Click refund retries.** A refund is retried only when 1Click reports a `refundedAmount` and the refund transaction is proven on Stellar. Otherwise the order is held with plain words.
+    - **The practice stand-in for Linq** is `SUI_PRACTICE_LINQ_ADDRESS`, or the sponsor's own address by default.
+    - **The practice top-up is the second case where the sponsor sends its own transaction** (after sweeps). It is testnet only, limited to `0x2` balance calls on USDC to that vault, and checked by simulation to move exactly the amount. Its fee comes from the business's sweep allowance.
+
+  **What was built (code and tests; commits `9d4fb41`..`b8cd79d` on `sui-m5`):**
+  - **Pay fixed in naira (Task 1).**
+    - Regular pay is stored in kobo (`recurring.amountNgn`) and priced each payday at the day's rate, rounded up to the cent.
+    - The standing order's ceiling is `ceil(ngn / rate × 1.05)` at the rate when the owner confirmed it.
+    - Above the ceiling, the item is parked (`owner:rate`) with "₦80,000 now costs $53.34, up from $50.00. Pay it?". **Pay it** (`rate_update`) signs that one order again at today's rate, and the agent pays.
+    - The chat accepts ₦ amounts for people paid in naira, and a naira figure is never read as dollars.
+    - The rate is Linq's `GET /b2b/rate` on Sui mainnet with Linq live, and the practice ₦1,600 elsewhere.
+  - **Linq on Sui (Task 2).** `createOfframp` with `chain:"sui"`, `coin:"usdc"`, exact naira (`amountNGN`) or exact USDC, `manualDeposit:false`, `refundAddress` = the vault, and `idempotencyKey` `sui:<key>`. Every reply is checked before any money moves:
+    - the chain is exactly `sui`;
+    - the coin type is the vault's USDC;
+    - the deposit address is a valid Sui address;
+    - the bank is echoed when given;
+    - the exact naira, and a bound on the USDC from the reply's own rate.
+    - A reply whose status isn't `initiated` (an expired or used order returned for a reused key) is refused, so an expired order is never paid.
+  - **Naira payouts (Task 3).** The agent pays regular naira pay with `pay_order` to Linq's deposit address, within the signed ceiling. The order is saved before paying, and its key moves on only after the vault says it is unused. One-offs and invoices go to the owner (`owner:naira`, kind `pay_naira_owner`): `owner_pay` to Linq plus Bursr's fee, in one approval. Linq is asked again right before money moves.
+  - **Cash-out (Task 4).** Owner kind `cash_out`: a Linq order, then one approval with two `owner_pay` calls (Linq's address and Bursr's fee). It is stored as `RampOrder` kind `sui_off`. A failed payout refunds to the vault and the sweep pulls it in.
+  - **Naira in (Task 5), mainnet only.** `RampOrder` kind `sui_on`.
+    - Each order is proven by its own payment (Linq's Stellar `txHash`, claimed once in the `RampFunding` table), never by the fee account's pooled balance.
+    - Every 1Click quote is checked (recipient, assets, `EXACT_INPUT`, refund to the fee account, memo, signature, time left) and saved with its signature.
+    - A send whose outcome is unclear is never re-sent while Horizon lags (`stellarTxLanding`).
+    - Holds have time limits: 6 hours for proof of funds, 3 failed sends, and 2 hours past the quote's deadline. Each comes with plain words.
+    - Blocked today: without `ONECLICK_API_KEY`, dry quotes from Stellar answer "Quoting for this pair is not available" (8 Dec 2026).
+  - **Practice (Task 6),** Sui testnet with `LINQ_MODE=practice`:
+    - A stand-in provider makes Linq-shaped orders that go through the same checks.
+    - The vault really pays test USDC to the stand-in for payouts and cash-outs; the bank side is simulated.
+    - Naira in has the sponsor `send_funds` test USDC into the vault's address balance, and the sweep's `receive_funds` pulls it in.
+    - Only practice is labelled "(practice)". Live words never say "real money".
+
+  **Linq doc lines relied on** (quoted from the owner's copy of Linq's private B2B docs, given 7 Dec 2026, summarised in an uncommitted file; the base URL stays in `LINQ_BASE_URL`):
+  - "Pick the chain with the `chain` field on `POST /b2b/offramp`; the deposit wallet is minted on that chain." The table lists `sui` | USDC | `0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC` | 6 decimals.
+  - `coin`: "`"usdsui"` or `"usdc"` — defaults to `"usdsui"`. Any other value is a 400". Bursr always sends `"usdc"`.
+  - "Always read `chain` and `coinType` back off the response rather than assuming." "Check this matches what you asked for before showing the address — funds sent to an address on the wrong chain are unrecoverable".
+  - `amountNGN` | `amountStableCoin`: "exactly one is required". `refundAddress` is "on the same chain as the order". `idempotencyKey` is required: "Sending the same key twice returns the original order".
+  - Exact naira: "Linq calculates the required stablecoin amount server-side using ceiling rounding … `ceil(amountNGN / rate * 100) / 100` … Your recipient always gets exactly the NGN amount specified."
+  - `manualDeposit:false`: "Your app builds and submits the transfer … NGN payout locked".
+  - "Deposit window | 10 minutes". "10 orders per minute per API key".
+  - "No fee is deducted from the USDSUI. The full deposited amount converts to NGN at the market rate."
+  - "If the bank payout fails, the stablecoin is sent back to `refundAddress` … Without a refundAddress, a failed payout is not refunded automatically."
+  - Statuses: `initiated`, `processing: wallet worker on it..`, `processing: in bank queue`, `disbursed`, `Settled in treasury`, `timeout: no deposit received`, `failed`. The webhook example uses `"chain": "usdsui"` for a Sui order, and "The webhook attempt is made once. Implement polling via GET /b2b/status as a fallback."
+  - "The rate is locked at order creation time — the value returned by this endpoint is for display purposes only."
+  - "The B2B onramp is Stellar only: `"xlm": true` or `"stellar": true`, sent to a Stellar account address (`G…`). Every other flag (`sui`, …) … is refused with `"code": "unsupported_chain"`." This is why naira in goes through NEAR Intents.
+  - "No testnet. Linq runs on mainnet only — this sends real Naira and real crypto. There is no sandbox mode to rehearse this flow in." This is why Sui testnet uses practice.
+  - Not in Linq's docs, so to confirm with the first live order: whether a vault object id is accepted as `refundAddress`; the create reply's `chain` value (`sui` or `usdsui`); whether the reply echoes the bank; whether the onramp status carries `txHash`; and what happens to a late deposit to a timed-out address. All are on the mainnet checklist.
+
+  **Testnet results (9 Dec 2026):**
+  - **Contract.** Vault republished to Sui testnet as package `0x69883678372ffbde4c1dc2f43dc62ff35361cb24e09a799c721cc42c220dc820` (`testnet.json`). `npm run vault:sui:e2e`: 42/42 (5 view checks skipped, CLI output unreadable). Move tests: 107/107 on Sui CLI 1.85.2.
+  - **App.** `npm run sui:app:e2e`: 21/21, "All checks passed on Sui testnet.". It includes the address-balance sweep (step 12) and naira practice (a ₦80 cash-out, tx `Ciwk3f9VCHvapt2EJLKNv1nnrzm2hW73tWiHEpbPiQeF`, and a $0.05 naira in, tx `52akzxkie28tE7QimBGD9SFfAAevrqVz2AL1sVmQPhHZ`).
+  - **SDK finding.** A live run found that the SDK now writes a `Validity` expiration on address-balance-gas transactions, not `ValidDuring`. `checkPracticeTopUp` and `maxEpochOf` now read both (commit `2fe5100`). Before the fix, "never ran" detection was off for such transactions.
+
+  **Follow-ups (not done):**
+  - Port the null-`payCode` repricing fix (Task 1) to `main` and `stellar`, with the owner's OK.
+  - Match a 1Click refund to its arrival in the vault. The sweep pulls address balances in bulk, with no link to a single deposit.
+  - The gRPC form of the `sui::funds_accumulator` code-5 shortfall, as the app's sweep reads it, is not yet seen live. The CLI form was seen on testnet. If it comes back in another form, the sweep treats it as a plain refusal and tries again on its next run.
+  - A Stellar-edition `refund_pending` whose refund has already arrived isn't set aside from the fee account until `returnRefunds` claims it. Harmless while the two editions use separate databases and fee accounts (on the checklist).
+
 - 9 Dec 2026 (Sui Milestone 5: money that arrives in the vault's address balance).
   - **What was found (read-only, 8 Dec).** NEAR Intents (the omft/POA bridge wallet `0x00ea1888…0138`) delivers USDC on Sui with `0x2::balance::redeem_funds` then `0x2::balance::send_funds`: no `Coin` is created, the money lands in the recipient's address balance. All 40 of its latest sends had that shape. A 1Click delivery or refund to the vault's id therefore lands in the vault object's address balance, where `receive_refund` (a `Receiving<Coin<T>>`) can't see it. Gasless USDC transfers must use `send_funds` too, the Sui SDK docs call it the preferred way to send, and Linq refunds on Sui may arrive the same way (their shape is unknown).
   - **Vault (commits `35e2bb2`, `6a0cdbd`).** `receive_funds<T>(vault, amount, ctx)`: anyone may call it; it takes `amount` from the vault object's address balance into `vault.balance` (above `max_balance` too, like `receive_refund`) and emits `FundsReceived`; zero aborts 4, more than is settled aborts in the framework's `sui::funds_accumulator` with code 5. `recover_funds<T, U>`: owner only, passes another coin's address balance on as a `Coin<U>`.
   - **App (`apps/web/lib/sui.ts` `sweepIntoVault`).** After listing the coins, the sweep reads the vault id's USDC address balance (`getBalance({ owner: vaultId, coinType }).balance.addressBalance`, gRPC, `@mysten/sui` 2.39.1) and, when it is at least $0.01 (`SUI_SWEEP_MIN_UNITS`), adds one `vault::receive_funds<USDC>(vault, amount)` to the same sponsored transaction as the coin receives, which then take at most 49 of the 50 commands. The sponsor signs a sweep only if every call is in `SUI_SWEEP_CALLS` (`receive_refund`, `receive_funds`) on USDC: never `recover_funds`, never another type. Its fee comes out of the sweep's own daily limit (`sui_sweep_fee_spent`, `SUI_DAILY_SWEEP_BUDGET`), never the agent's allowance; the agent's own door (`SUI_AGENT_CALLS`) still refuses both.
   - **Settlement and races.** `send_funds` settles at checkpoint boundaries and the balance read shows only settled money, so it is read as late as possible before building. When the withdrawal asks for more than is settled (someone else pulled first, or a deposit wasn't settled), the sweep reads everything again once and retries with the new amount, inside the same sweep limit; a second shortfall ends the run quietly (`notSettled`), and the next run tries again. Only a MoveAbort with code 5 located in package `0x2`, module `funds_accumulator` counts as a shortfall (or the network's own `INSUFFICIENT_FUNDS_FOR_WITHDRAW`, which the SDK passes on as `Unknown` with its description); the vault's own code 5 (`EAlreadyPaid`) and a `funds_accumulator` module in any other package are never taken for it.
   - **Refunds.** Bursr recognises a refund from the provider's status (1Click `REFUNDED`/`INCOMPLETE_DEPOSIT`, Linq's refunded cash-out), never from how the money arrives, and `shieldArrivals()` reports the sweep's whole `amount` (coins plus `fromBalance`). So a refund that arrives as address balance is detected as before and counted once the sweep pulls it in. Nothing keyed on coin arrivals.
-  - **To check on testnet** after a fresh publish (written, not yet run): `npm run vault:sui:e2e -- --publish` (`send_funds` to the vault then `receive_funds`; more than is settled aborts; the agent's `recover_funds` aborts 1; the owner's works) and `npm run sui:app:e2e` (the sponsor sends 0.01 USDC to the vault with `send_funds`, then `shieldArrivals` pulls it in).
+  - **Evidence, read-only on mainnet (8 Dec 2026).** NEAR Intents withdrawals to Sui were matched to their Sui deliveries. The NEAR burn is listed on NearBlocks for `sui-c1b81ecaf27933252d31a963bc5e9458f13c18ce.omft.near`, with the `ft_withdraw` log `WITHDRAW_TO:<address>`. The delivery is sent by the bridge wallet `0x00ea18889868519abd2f238966cab9875750bb2859ed3a34debec37781520138`. Examples:
+    - NEAR `CPQjTAdjiAmP16gbZQewAhXmvkgG7LPbB7jQLTKWz5Wx` → Sui [`DBBqmLKK4VSryzab6nFX6HGQqtj8qMygHTz3hz3tiKov`](https://suiscan.xyz/mainnet/tx/DBBqmLKK4VSryzab6nFX6HGQqtj8qMygHTz3hz3tiKov). Its inputs are a `FundsWithdrawal` from the sender; its commands are `0x2::balance::redeem_funds<USDC>` then `0x2::balance::send_funds<USDC>`. The only changed objects are two `AccumulatorWriteV1` entries: no Coin, no `TransferObjects`.
+    - NEAR `B4e7R8C7dKhovrcQKYsjAxJDrzs5VToC5uJuedDN7u5Z` → Sui `9GJdSTDgLJMkTX62nrYcJhbGjsWCuGMjzGJTmRB9hM5d`.
+    - NEAR `2nMRR9FKr2R9eECPLPcS8k4YehWp1FrfatwEyZvcunFM` → Sui `5RAscAovpYyb5JuQs4BSU4PAt1pUjgwhcQqyyqyo2M2K`.
+    - Each delivery is 0.02 USDC less than the burn, which is the withdraw fee. All 40 of the bridge's latest transactions (08:11Z to 18:38Z, 8 Dec) had the same shape.
+  - **Checked on testnet (9 Dec 2026), against the republished package `0x69883678372ffbde4c1dc2f43dc62ff35361cb24e09a799c721cc42c220dc820`:**
+    - `npm run vault:sui:e2e`: 42/42. Step 26 sends 0.01 SUI to the vault's address balance with `balance::send_funds`. Step 27 takes it in with `receive_funds`. Step 28 asks for more than was sent and is refused by `sui::funds_accumulator`, code 5 (confirmed on chain). Step 31 is the agent's `recover_funds`, refused with code 1. Step 32 is the owner's, which works.
+    - `npm run sui:app:e2e`: 21/21. Step 11 is the sponsor's `send_funds` of 0.01 USDC to the vault (tx [`EiqDbqGmR4CR8jW89LjWKUPUutMZHvmsg7GKTUGYN5nP`](https://suiscan.xyz/testnet/tx/EiqDbqGmR4CR8jW89LjWKUPUutMZHvmsg7GKTUGYN5nP)). Step 12 is `shieldArrivals` pulling it in with `receive_funds` (balance 1000000 → 1010000 units, vault `0xb4f3a11bae24a27e502234a534c60cd5a5c92a6fda267f3d58a26d1571339a2c`), with the fee from the sweep's own allowance. The sponsor signed that sweep (with no `FundsWithdrawal` input), as built.
+    - Not testable on testnet: a real 1Click delivery or refund to a vault id, and a Linq refund. Their shape is on the mainnet checklist.
   - Doc lines relied on: Sui framework `balance.move` (`withdraw_funds_from_object`, `redeem_funds`, `send_funds`; Move.lock rev `c2428b3`) and https://docs.sui.io/references/framework/sui_sui/balance ("Aborts if value exceeds the funds currently available to obj"); Sui v1.84.1 release notes (#28290: `check_object_funds_withdraw_in_execution`); `@mysten/sui` 2.39.1 `src/client/types.ts` (`Balance.addressBalance`, `coinBalance`) and `src/grpc/core.ts` (`getBalance`, `parseGrpcExecutionError`); https://docs.sui.io/develop/transaction-payment/gasless-stablecoin-transfers.
 
 - 9 Dec 2026 (Sui Milestone 5, Task 7a: mainnet readiness, code only; nothing was published, signed or sent on mainnet).
@@ -385,6 +486,9 @@ Record each decision with date, reason and the doc line relied on.
   - [ ] Set `SUI_NETWORK=mainnet` and `SUI_ALLOW_MAINNET=1` only on the mainnet deployment.
   - [ ] Confirm Linq's create-order reply echoes the bank details (account number and bank) Bursr sent.
   - [ ] Confirm the webhook chain value Linq sends for Sui orders (`sui` or `usdsui`; both are accepted today).
+  - [ ] Set `LINQ_BASE_URL`, `LINQ_API_KEY` and `LINQ_WEBHOOK_SECRET` on the mainnet deployment only, and point Linq's webhook at that deployment's `/api/linq/webhook` (it is sent once; Bursr also polls).
+  - [ ] Just before publishing, check again that `enable_object_funds_withdraw` is on at mainnet's protocol version (it was on at 144, 8 Dec 2026). `receive_funds` needs it.
+  - [ ] With the first real delivery or refund to a mainnet vault (1Click or Linq), check that it lands in the vault's address balance and that the sweep pulls it in with `receive_funds`. Use a small amount first.
   - [ ] Run one app instance only: the setup lock, the sweep lock, the daily fee locks and holds (including the sponsor ceiling's holds; only its recorded count is shared across processes) and pending owner approvals are per process.
   - [ ] Check the per-day keys in the business's time zone (fee allowances, practice caps, standing-order periods) around a day boundary on the mainnet deployment.
   - [ ] Trust 1Click only over https (`ONECLICK_BASE_URL`): the live quote and naira in refuse anything else; keep it that way in the mainnet settings.
