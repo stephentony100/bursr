@@ -1182,6 +1182,18 @@ describe("transactions that can never happen", () => {
     expect(maxEpochOf(bytes)).toBe("11");
   });
 
+  it("maxEpochOf also reads a Validity expiration (what the SDK now builds for address-balance gas)", async () => {
+    const tx = new Transaction();
+    tx.setSender(OWNER);
+    tx.setGasOwner(OWNER);
+    tx.setGasPayment([]);
+    tx.setGasBudget(1_000_000);
+    tx.setGasPrice(1000);
+    tx.setExpiration({ Validity: { minEpoch: "1308", maxEpoch: "1309", minTimestamp: null, maxTimestamp: null, chain: "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD", nonce: 1, allowedProposers: { epoch: "1308", proposers: [16, 21, 83] } } } as never);
+    tx.moveCall({ target: "0x2::balance::zero", typeArguments: ["0x2::sui::SUI"] });
+    expect(maxEpochOf(await tx.build())).toBe("1309");
+  });
+
   it("neverHappened: only past the last epoch AND when the network says it has no such transaction", async () => {
     expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "12", getTransaction: notFound }).client })).toBe(true);
     expect(await neverHappened("D", "11", { client: fakeClient({ epoch: "11", getTransaction: notFound }).client })).toBe(false);

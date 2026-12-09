@@ -612,6 +612,8 @@ export async function advancePracticeSuiNairaIn(anyDb: PrismaClient, orderId: st
         await practiceNotAdded(db, o, p);
         if (e instanceof RampError || e instanceof SuiPracticeShort || e instanceof SuiPracticeLimit) return e.message;
         if (e instanceof SuiFeeBudgetUsedUp) return "Bursr's practice allowance for today is used up, so nothing was added. Try again tomorrow.";
+        // The plain words hide the cause from the owner; the log keeps it (never keys or transaction bytes).
+        console.error("[bursar] practice naira in: top-up not prepared:", e instanceof Error ? e.message : String(e), e instanceof Error && e.cause instanceof Error ? `(${e.cause.message})` : "");
         return PRACTICE_NOT_ADDED;
       }
       const sending = { ...p, units: units.toString(), tx: `${top.digest}@${top.maxEpoch ?? ""}` };

@@ -605,6 +605,39 @@ describe("what the sponsor signs for a practice top-up (checkPracticeTopUp)", ()
     expect(why(() => checkPracticeTopUp(topUp({ split: 500_000n, extra: twice }), sponsor, VAULT, UNITS))).not.toBe("signed");
   });
 
+  // Seen on Sui testnet, 9 Dec 2026 (scripts' read-only diagnosis of the failed e2e step 8g): the SDK now binds an
+  // address-balance transaction with a `Validity` expiration (allowed proposers included), not `ValidDuring`; the
+  // simulation succeeded and its balance changes were exactly the amount, wallet first, then the sponsor.
+  const SEEN_TESTNET_CHAIN = "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD";
+  const validity = (chain: string) => ({ Validity: { minEpoch: "1308", maxEpoch: "1309", minTimestamp: null, maxTimestamp: null, chain, nonce: 3159470999, allowedProposers: { epoch: "1308", proposers: [16, 21, 83] } } });
+  function seenTopUp(chain = SEEN_TESTNET_CHAIN, amount = 50_000n) {
+    const tx = new Transaction();
+    tx.setSender(sponsor);
+    tx.setGasOwner(sponsor);
+    tx.setGasPayment([]);
+    tx.setGasBudget(5_000_000);
+    tx.setExpiration(validity(chain) as never);
+    const funds = tx.moveCall({ target: "0x2::balance::redeem_funds", typeArguments: [usdc()], arguments: [tx.withdrawal({ amount, type: usdc() })] });
+    tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [usdc()], arguments: [funds, tx.pure.address(VAULT)] });
+    return tx.getData();
+  }
+
+  it("signs the shape testnet really builds: a Validity expiration naming testnet's chain", () => {
+    expect(seenTopUp().expiration?.$kind).toBe("Validity");
+    expect(why(() => checkPracticeTopUp(seenTopUp(), sponsor, VAULT, 50_000n))).toBe("signed");
+    // Still bound to testnet, and still exactly the amount.
+    expect(why(() => checkPracticeTopUp(seenTopUp(OTHER_CHAIN), sponsor, VAULT, 50_000n))).toMatch(/bound to the Sui test network/);
+    expect(why(() => checkPracticeTopUp(seenTopUp(SEEN_TESTNET_CHAIN, 50_001n), sponsor, VAULT, 50_000n))).toMatch(/more of the sponsor's USDC/);
+  });
+
+  it("the simulation's balance changes as testnet reported them pass", () => {
+    const seen = [
+      { coinType: usdc(), address: VAULT, amount: "50000" },
+      { coinType: usdc(), address: sponsor, amount: "-50000" },
+    ];
+    expect(() => checkPracticeBalanceChanges(seen, sponsor, VAULT, 50_000n)).not.toThrow();
+  });
+
   it("never on mainnet: the network guard itself refuses", () => {
     const data = topUp();
     h.mainnet = true;

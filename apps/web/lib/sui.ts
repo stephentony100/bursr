@@ -477,6 +477,8 @@ export async function neverHappened(
 export function maxEpochOf(bytes: Uint8Array): string | null {
   const exp = Transaction.from(bytes).getData().expiration;
   if (exp?.$kind === "ValidDuring" && exp.ValidDuring.maxEpoch != null) return String(exp.ValidDuring.maxEpoch);
+  // What the SDK builds now for a transaction paying gas from an address balance (seen on testnet, 9 Dec 2026).
+  if (exp?.$kind === "Validity" && exp.Validity.maxEpoch != null) return String(exp.Validity.maxEpoch);
   if (exp?.$kind === "Epoch") return String(exp.Epoch);
   return null;
 }
@@ -1352,7 +1354,7 @@ function pureAddress(data: BuiltData, arg: unknown): string | null {
 /**
  * What the sponsor checks in a practice top-up it sends itself, before it signs (only preparePracticeTopUp calls it;
  * separate from checkBeforeSigning, whose sponsor-as-sender rule stays "sweeps only"): Sui testnet only, and only valid
- * on testnet (ValidDuring with testnet's chain id); sender and gas owner the sponsor, gas from its address balance under
+ * on testnet (a ValidDuring or Validity expiration naming testnet's chain id); sender and gas owner the sponsor, gas from its address balance under
  * the fee ceiling; only the framework's balance and coin calls on USDC (PRACTICE_TOP_UP_CALLS), with exactly one
  * balance::send_funds, to the vault, and change only ever back to the sponsor; no other command but splitting and
  * merging coins; and the sponsor's money it can touch bounded: every USDC withdrawal reservation plus every split,
@@ -1363,8 +1365,11 @@ export function checkPracticeTopUp(data: BuiltData, sponsorAddress: string, vaul
     throw new Error("Bursr couldn't add the practice money.", { cause: new Error(`Bursr won't sign this practice top-up: ${why}`) });
   };
   if (suiNetwork().network !== "testnet") refuse(PRACTICE_TESTNET_ONLY);
+  // Bound to testnet's chain: ValidDuring, or Validity (what the SDK builds now for address-balance gas: seen on testnet,
+  // 9 Dec 2026, with the same chain field and allowed proposers added). Anything else (none, Epoch) isn't bound.
   const exp = data.expiration;
-  if (exp?.$kind !== "ValidDuring" || !isSuiTestnetChain(exp.ValidDuring.chain)) refuse("it isn't bound to the Sui test network.");
+  const chain = exp?.$kind === "ValidDuring" ? exp.ValidDuring.chain : exp?.$kind === "Validity" ? exp.Validity.chain : null;
+  if (!isSuiTestnetChain(chain)) refuse("it isn't bound to the Sui test network.");
   if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) refuse("its amount is more than a practice top-up.");
   if (!data.sender || !sameAddress(data.sender, sponsorAddress)) refuse("it isn't sent by Bursr's sponsor.");
   if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
@@ -1450,33 +1455,12 @@ async function sponsorUsdc(client: SuiGrpcClient, owner: string, coinType: strin
 }
 
 /**
- * Practice naira in, Sui testnet only, for one practice naira-in order (`orderId`) of the business `db` is limited to:
- * Bursr's sponsor sends `units` of its own test USDC into the vault's address balance with balance::send_funds (the way
- * NEAR Intents delivers), signed but not sent yet, so the caller can save its digest first; the vault then pulls it in
- * with vault::receive_funds (sweepIntoVault). In order, none of which a caller can skip:
- * - refused off testnet, outside Sui practice (suiNairaPractice), over SUI_PRACTICE_TOP_UP_MAX, or over a practice cap
- *   (practiceTopUpLimit: SuiPracticeLimit);
- * - built from the sponsor's address balance alone or its coins alone, so it never touches more than the amount;
- *   SuiPracticeShort when neither holds enough;
- * - checked (checkPracticeTopUp), simulated and checked again (checkPracticeBalanceChanges);
- * - its network fee held from the business's sweep limit (SUI_DAILY_SWEEP_BUDGET, never the agent's allowance; past it,
- *   SuiFeeBudgetUsedUp), and its amount reserved against the business's caps and today's shared allowance; all freed by
- *   discard(). A send that certainly added nothing gives the business's reservation back with releasePracticeTopUp.
+ * The practice top-up transaction, unbuilt: `units` of the sponsor's test USDC to the vault's address balance with
+ * balance::send_funds, from its address balance alone or its coins alone (never mixed, so it touches exactly the
+ * amount). SuiPracticeShort when neither holds enough. Exported for preparePracticeTopUp and its read-only diagnosis.
  */
-export async function preparePracticeTopUp(db: PrismaClient, orderId: string, vaultId: string, units: bigint, options: SponsorOption & { now?: Date } = {}): Promise<SuiPracticeTopUp> {
+export async function practiceTopUpTx(client: SuiGrpcClient, sponsorAddress: string, vault: string, units: bigint): Promise<Transaction> {
   const net = suiNetwork();
-  if (net.network !== "testnet") throw new Error(`Bursr won't sign this: ${PRACTICE_TESTNET_ONLY}`);
-  if (!suiNairaPractice()) throw new Error("Practice top-ups are only for Bursr on Sui's test network in practice mode.");
-  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
-  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) throw new Error("One practice top-up can be up to $100.");
-  const now = options.now ?? new Date();
-  const limit = await practiceTopUpLimit(db, units, { exceptOrderId: orderId, now });
-  if (limit) throw new SuiPracticeLimit(limit);
-
-  const client = options.client ?? suiClient();
-  const sponsor = options.sponsor ?? sponsorKeypair();
-  const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
-  const vault = normalizeSuiAddress(vaultId);
   const held = await sponsorUsdc(client, sponsorAddress, net.usdcType);
 
   const tx = new Transaction();
@@ -1511,6 +1495,38 @@ export async function preparePracticeTopUp(db: PrismaClient, orderId: string, va
   } else {
     throw new SuiPracticeShort();
   }
+  return tx;
+}
+
+/**
+ * Practice naira in, Sui testnet only, for one practice naira-in order (`orderId`) of the business `db` is limited to:
+ * Bursr's sponsor sends `units` of its own test USDC into the vault's address balance with balance::send_funds (the way
+ * NEAR Intents delivers), signed but not sent yet, so the caller can save its digest first; the vault then pulls it in
+ * with vault::receive_funds (sweepIntoVault). In order, none of which a caller can skip:
+ * - refused off testnet, outside Sui practice (suiNairaPractice), over SUI_PRACTICE_TOP_UP_MAX, or over a practice cap
+ *   (practiceTopUpLimit: SuiPracticeLimit);
+ * - built from the sponsor's address balance alone or its coins alone, so it never touches more than the amount;
+ *   SuiPracticeShort when neither holds enough;
+ * - checked (checkPracticeTopUp), simulated and checked again (checkPracticeBalanceChanges);
+ * - its network fee held from the business's sweep limit (SUI_DAILY_SWEEP_BUDGET, never the agent's allowance; past it,
+ *   SuiFeeBudgetUsedUp), and its amount reserved against the business's caps and today's shared allowance; all freed by
+ *   discard(). A send that certainly added nothing gives the business's reservation back with releasePracticeTopUp.
+ */
+export async function preparePracticeTopUp(db: PrismaClient, orderId: string, vaultId: string, units: bigint, options: SponsorOption & { now?: Date } = {}): Promise<SuiPracticeTopUp> {
+  const net = suiNetwork();
+  if (net.network !== "testnet") throw new Error(`Bursr won't sign this: ${PRACTICE_TESTNET_ONLY}`);
+  if (!suiNairaPractice()) throw new Error("Practice top-ups are only for Bursr on Sui's test network in practice mode.");
+  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
+  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) throw new Error("One practice top-up can be up to $100.");
+  const now = options.now ?? new Date();
+  const limit = await practiceTopUpLimit(db, units, { exceptOrderId: orderId, now });
+  if (limit) throw new SuiPracticeLimit(limit);
+
+  const client = options.client ?? suiClient();
+  const sponsor = options.sponsor ?? sponsorKeypair();
+  const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
+  const vault = normalizeSuiAddress(vaultId);
+  const tx = await practiceTopUpTx(client, sponsorAddress, vault, units);
   const bytes = await buildReading(tx, client, "prepare the practice top-up", null);
   const data = Transaction.from(bytes).getData();
   checkPracticeTopUp(data, sponsorAddress, vault, units);
