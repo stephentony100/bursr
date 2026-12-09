@@ -28,7 +28,10 @@ import {
   readVault,
   SuiFeeBudgetUsedUp,
   SuiOutcomeUnknown,
+  SuiPracticeLimit,
   SuiPracticeShort,
+  practiceTopUpLimit,
+  releasePracticeTopUp,
   sweepIntoVault,
   transactionStatus,
   vaultAddressBalance,
@@ -443,7 +446,8 @@ function readPractice(o: { swap: string | null }): PracticeRecord | null {
 
 /** What practice naira in asks of the Sui test network (tests pass fakes). */
 export interface PracticeNairaInNetwork {
-  prepare(vaultId: string, units: bigint, db: PrismaClient): Promise<SuiPracticeTopUp>;
+  /** The signed top-up for this order (lib/sui.ts preparePracticeTopUp: the caps and checks are there). */
+  prepare(vaultId: string, units: bigint, db: PrismaClient, orderId: string): Promise<SuiPracticeTopUp>;
   status(digest: string, maxEpoch: string | null): Promise<SuiTxStatus>;
   sweep(vaultId: string, db: PrismaClient): Promise<SuiSweep>;
   /** USDC settled in the vault's address balance, not yet pulled in. */
@@ -453,7 +457,7 @@ export interface PracticeNairaInNetwork {
 }
 
 const realPracticeNetwork: PracticeNairaInNetwork = {
-  prepare: (vaultId, units, db) => preparePracticeTopUp(vaultId, units, { db }),
+  prepare: (vaultId, units, db, orderId) => preparePracticeTopUp(db, orderId, vaultId, units),
   status: (digest, maxEpoch) => transactionStatus(digest, maxEpoch ? { maxEpoch } : {}),
   sweep: (vaultId, db) => sweepIntoVault(vaultId, { db }),
   waiting: (vaultId) => vaultAddressBalance(vaultId),
@@ -492,6 +496,9 @@ async function placePracticeSuiNairaIn(db: PrismaClient, vaultId: string, provid
   const v = await net.vault(vaultId);
   const room = v.maxBalance > v.balance ? v.maxBalance - v.balance : 0n;
   if (usdMicros > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room)} more right now.`);
+  // The practice caps (lib/sui.ts practiceTopUpLimit), told before the owner "sends" anything; checked again when sending.
+  const limit = await practiceTopUpLimit(db, usdMicros);
+  if (limit) throw new RampError(limit);
   const fees = rampFees(usdMicros, terms, setupDue);
   const payFor = usdMicros + fees.totalMicros;
   const q = await provider.quote("on", payFor); // up to $100 an order in practice
@@ -558,13 +565,16 @@ async function movePractice(db: PrismaClient, o: Order, next: PracticeRecord, da
   return count === 1;
 }
 
-/** Back to waiting for the owner's tap, nothing added: its setup fee claim freed. */
+/** Back to waiting for the owner's tap, nothing added: its setup fee claim and its practice reservation freed. */
 async function practiceNotAdded(db: PrismaClient, o: Order, p: PracticeRecord): Promise<void> {
   const { count } = await db.rampOrder.updateMany({
     where: { id: o.id, kind: SUI_NAIRA_IN, status: "delivering", swap: o.swap },
     data: { status: "awaiting_payment", swap: JSON.stringify({ practice: { vault: p.vault } }) },
   });
-  if (count === 1) await releaseSuiSetupFee(db, `ramp:${o.id}`);
+  if (count === 1) {
+    await releaseSuiSetupFee(db, `ramp:${o.id}`);
+    await releasePracticeTopUp(db, o.id);
+  }
 }
 
 /**
@@ -597,15 +607,18 @@ export async function advancePracticeSuiNairaIn(anyDb: PrismaClient, orderId: st
         const v = await net.vault(p.vault);
         const room = v.maxBalance > v.balance ? v.maxBalance - v.balance : 0n;
         if (units > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room)} more right now, so nothing was added.`);
-        top = await net.prepare(p.vault, units, db);
+        top = await net.prepare(p.vault, units, db, o.id);
       } catch (e) {
         await practiceNotAdded(db, o, p);
-        if (e instanceof RampError || e instanceof SuiPracticeShort) return e.message;
+        if (e instanceof RampError || e instanceof SuiPracticeShort || e instanceof SuiPracticeLimit) return e.message;
         if (e instanceof SuiFeeBudgetUsedUp) return "Bursr's practice allowance for today is used up, so nothing was added. Try again tomorrow.";
         return PRACTICE_NOT_ADDED;
       }
       const sending = { ...p, units: units.toString(), tx: `${top.digest}@${top.maxEpoch ?? ""}` };
-      if (!(await movePractice(db, o, sending))) continue; // changed meanwhile: read it again
+      if (!(await movePractice(db, o, sending))) {
+        await top.discard(); // changed meanwhile: never sent; read it again
+        continue;
+      }
       try {
         await top.send();
       } catch (e) {

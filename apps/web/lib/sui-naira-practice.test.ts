@@ -1,13 +1,34 @@
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
-import { normalizeSuiAddress } from "@mysten/sui/utils";
+import { fromHex, normalizeSuiAddress, toBase58 } from "@mysten/sui/utils";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { feeTerms, vaultAmountFor } from "./bursr-fees";
 import { earnedOn } from "./earnings";
+import { adminStats } from "./admin";
 import { readEnv } from "./env";
+import { addPayee } from "./owner-actions";
 import { telegramOwnerSession } from "./owner";
 import { rampProvider } from "./ramp-orders";
-import { checkPracticeTopUp, SuiFeeBudgetUsedUp, SuiOutcomeUnknown, SuiPracticeShort, type SuiSweep } from "./sui";
+import {
+  checkPracticeBalanceChanges,
+  checkPracticeTopUp,
+  PRACTICE_DAILY_COUNT_WORDS,
+  PRACTICE_DAILY_WORDS,
+  PRACTICE_GLOBAL_WORDS,
+  PRACTICE_LIFETIME_WORDS,
+  PRACTICE_TESTNET_ONLY,
+  practiceTopUpLimit,
+  preparePracticeTopUp,
+  releasePracticeTopUp,
+  reservePracticeGlobal,
+  reservePracticeTopUp,
+  SUI_PRACTICE_GLOBAL_KEY,
+  SuiFeeBudgetUsedUp,
+  SuiOutcomeUnknown,
+  SuiPracticeLimit,
+  SuiPracticeShort,
+  type SuiSweep,
+} from "./sui";
 import { claimSuiSetupFee, SUI_NAIRA_IN } from "./sui-naira";
 import {
   advancePracticeSuiNairaIn,
@@ -19,7 +40,7 @@ import {
   refreshSuiNairaIns,
   type PracticeNairaInNetwork,
 } from "./sui-naira-in";
-import { suiNetwork } from "./sui-network";
+import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { finishSuiPracticeNairaIn, startSuiNairaIn } from "./sui-owner";
 import { practiceLinqOutcome, practiceLinqStatus, suiNairaPractice, suiPracticeLinqAddress } from "./sui-practice";
 import { suiStarterRules } from "./starter-rules";
@@ -35,10 +56,16 @@ const OWNER = `sui:0x${"ab".repeat(32)}`;
 // The practice quote runs on the real clock (10 minutes), so the steps here do too.
 const NOW = new Date();
 
-const h = vi.hoisted(() => ({ vault: { balance: 0n, maxBalance: 5_000_000_000n } }));
+const h = vi.hoisted(() => ({ vault: { balance: 0n, maxBalance: 5_000_000_000n }, mainnet: false }));
 // Only the vault read is stood in for (placing an order through the owner's door reads the vault's room); every other
 // network call goes through the fake network passed in.
 vi.mock("./sui", async (importOriginal) => ({ ...(await importOriginal<typeof import("./sui")>()), readVault: async () => ({ ...h.vault }) }));
+// `h.mainnet`: suiNetwork() as it will read on mainnet once the mainnet switch allows it (M5 Task 7), to test the guards
+// that must still refuse there.
+vi.mock("./sui-network", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./sui-network")>();
+  return { ...real, suiNetwork: () => (h.mainnet ? { ...real.suiNetwork(), network: "mainnet" as const } : real.suiNetwork()) };
+});
 
 const t = createTestDb();
 afterAll(() => {
@@ -62,17 +89,20 @@ beforeEach(async () => {
   vi.unstubAllEnvs();
   practiceEnv();
   h.vault = { balance: 0n, maxBalance: 5_000_000_000n };
+  h.mainnet = false;
   await t.db.business.create({ data: { name: "Mama Put", ownerAccountId: OWNER, rules: JSON.stringify(suiStarterRules()) } });
   await t.db.agentAccount.create({ data: { backend: "sui", agentId: VAULT, policy: "{}", policyRevision: 1 } });
 });
 
 /** The Sui test network, stood in for: the vault, the sponsor's send_funds, its status, and the sweep (receive_funds). */
 function fakeNet(over: Partial<PracticeNairaInNetwork> = {}) {
-  const st = { waiting: 0n, prepared: [] as bigint[], sent: 0, sweeps: 0, settled: true };
+  const st = { waiting: 0n, prepared: [] as bigint[], sent: 0, sweeps: 0, settled: true, discarded: 0 };
   const net: PracticeNairaInNetwork = {
     vault: async () => ({ ...h.vault }),
-    prepare: async (vaultId, units) => {
+    prepare: async (vaultId, units, db, orderId) => {
       expect(vaultId).toBe(VAULT);
+      // As preparePracticeTopUp does (lib/sui.ts): the business's practice caps, reserved for this order.
+      await reservePracticeTopUp(db, orderId, units);
       st.prepared.push(units);
       const n = st.prepared.length;
       return {
@@ -82,6 +112,10 @@ function fakeNet(over: Partial<PracticeNairaInNetwork> = {}) {
           st.sent++;
           st.waiting += units;
           return { digest: `D${n}` } as never;
+        },
+        discard: async () => {
+          st.discarded++;
+          await releasePracticeTopUp(db, orderId);
         },
       };
     },
@@ -140,11 +174,14 @@ describe("where Sui naira practice runs", () => {
   });
 
   it("a practice order counts as reached the bank only once asked (after the vault paid it), and only in practice", () => {
-    expect(practiceLinqStatus("practice-abc")).toBe("disbursed");
-    expect(practiceLinqOutcome("practice-abc")).toEqual({ state: "done" });
+    const id = "practice-0123456789abcdef01234567";
+    expect(practiceLinqStatus(id)).toBe("disbursed");
+    expect(practiceLinqOutcome(id)).toEqual({ state: "done" });
     expect(() => practiceLinqStatus("lq_123")).toThrow();
+    expect(() => practiceLinqStatus("practice-abc")).toThrow(); // only the ids Bursr's practice makes
+    expect(() => practiceLinqStatus("practice-0123456789ABCDEF01234567")).toThrow();
     vi.stubEnv("LINQ_MODE", "live");
-    expect(practiceLinqOutcome("practice-abc").state).toBe("pending");
+    expect(practiceLinqOutcome(id).state).toBe("pending");
   });
 });
 
@@ -262,8 +299,8 @@ describe("practice naira in: 'I've sent it' adds test USDC to the wallet", () =>
     const { net, st } = fakeNet();
     const unclear = {
       ...net,
-      prepare: async (vaultId: string, units: bigint) => {
-        const top = await net.prepare(vaultId, units, t.db);
+      prepare: async (vaultId: string, units: bigint, _db: unknown, orderId: string) => {
+        const top = await net.prepare(vaultId, units, t.db, orderId);
         return {
           ...top,
           send: async () => {
@@ -286,8 +323,8 @@ describe("practice naira in: 'I've sent it' adds test USDC to the wallet", () =>
     const { net, st } = fakeNet();
     const lost = {
       ...net,
-      prepare: async (vaultId: string, units: bigint) => {
-        const top = await net.prepare(vaultId, units, t.db);
+      prepare: async (vaultId: string, units: bigint, _db: unknown, orderId: string) => {
+        const top = await net.prepare(vaultId, units, t.db, orderId);
         return {
           ...top,
           send: async () => {
@@ -306,8 +343,8 @@ describe("practice naira in: 'I've sent it' adds test USDC to the wallet", () =>
     // A refused send (the network turned it down) is the same.
     const refused = {
       ...net,
-      prepare: async (vaultId: string, units: bigint) => ({
-        ...(await net.prepare(vaultId, units, t.db)),
+      prepare: async (vaultId: string, units: bigint, _db: unknown, orderId: string) => ({
+        ...(await net.prepare(vaultId, units, t.db, orderId)),
         send: async () => {
           throw new Error("The network turned this down. Nothing changed.");
         },
@@ -315,6 +352,8 @@ describe("practice naira in: 'I've sent it' adds test USDC to the wallet", () =>
     };
     await expect(finishPracticeSuiNairaIn(t.db, view.id, { now: NOW, practice: refused })).rejects.toThrow(PRACTICE_NOT_ADDED);
     expect((await order(view.id)).status).toBe("awaiting_payment");
+    // Nothing was added, so its practice reservation was given back.
+    expect(JSON.parse((await t.db.setting.findUnique({ where: { key: "sui_practice_topups" } }))?.value ?? "{}")).toEqual({});
     expect(st.sent).toBe(0);
   });
 
@@ -360,47 +399,287 @@ describe("practice naira in: 'I've sent it' adds test USDC to the wallet", () =>
   });
 });
 
+
+describe("practice caps: the sponsor's test USDC can't be drained", () => {
+  const OTHER = `sui:0x${"cd".repeat(32)}`;
+  /** A practice naira-in already sending or done for this business, `units` of it, made at `at`. */
+  async function past(units: bigint, at = new Date(), status = "done", businessId = "main") {
+    return t.db.rampOrder.create({
+      data: {
+        businessId,
+        kind: SUI_NAIRA_IN,
+        provider: "practice",
+        status,
+        usdMicros: units.toString(),
+        ngnKobo: "0",
+        koboPerUsd: "160000",
+        expiresAt: at,
+        createdAt: at,
+        deliverTo: VAULT,
+        swap: JSON.stringify({ practice: { vault: VAULT, units: units.toString() } }),
+      },
+    });
+  }
+  const DAY = 24 * 60 * 60_000;
+
+  it("$100 a day per business, told when placing, before anything is sent", async () => {
+    await past(90_000_000n);
+    expect(await practiceTopUpLimit(t.db, 10_000_000n)).toBeNull();
+    expect(await practiceTopUpLimit(t.db, 10_010_000n)).toBe(PRACTICE_DAILY_WORDS);
+    await expect(placeSuiNairaIn(t.db, { usdMicros: 20_000_000n }, { practice: fakeNet().net })).rejects.toThrow("Practice top-ups are limited to $100 a day. Try again tomorrow.");
+    // Orders still waiting, or that came back with nothing added, don't count.
+    await past(50_000_000n, new Date(), "awaiting_payment");
+    await past(50_000_000n, new Date(), "failed");
+    expect(await practiceTopUpLimit(t.db, 10_000_000n)).toBeNull();
+    // Earlier days' don't count toward today.
+    await t.db.rampOrder.updateMany({ data: { createdAt: new Date(Date.now() - 2 * DAY) } });
+    expect(await practiceTopUpLimit(t.db, 10_010_000n)).toBeNull();
+  });
+
+  it("3 a day per business", async () => {
+    for (let i = 0; i < 3; i++) await past(1_000_000n);
+    expect(await practiceTopUpLimit(t.db, 1_000_000n)).toBe(PRACTICE_DAILY_COUNT_WORDS);
+    // The order being sent is counted as itself, not twice.
+    const [first] = await t.db.rampOrder.findMany();
+    expect(await practiceTopUpLimit(t.db, 1_000_000n, { exceptOrderId: first.id })).toBeNull();
+  });
+
+  it("$200 in all per business, over any number of days", async () => {
+    await past(100_000_000n, new Date(Date.now() - 3 * DAY));
+    await past(95_000_000n, new Date(Date.now() - 2 * DAY));
+    expect(await practiceTopUpLimit(t.db, 5_000_000n)).toBeNull();
+    expect(await practiceTopUpLimit(t.db, 5_010_000n)).toBe(PRACTICE_LIFETIME_WORDS);
+  });
+
+  it("$300 a day across every business, reserved with a compare-and-set", async () => {
+    await t.db.business.create({ data: { id: "b_other", name: "Other", ownerAccountId: OTHER, rules: JSON.stringify(suiStarterRules()) } });
+    const { scoped } = await import("./tenant");
+    const a = scoped(t.db, "main");
+    const b = scoped(t.db, "b_other");
+    await reservePracticeGlobal(a, 100_000_000n);
+    await reservePracticeGlobal(b, 100_000_000n);
+    const release = await reservePracticeGlobal(a, 90_000_000n);
+    // The shared allowance is one setting for everyone, whichever business reads it.
+    expect(await practiceTopUpLimit(b, 10_000_000n)).toBeNull();
+    expect(await practiceTopUpLimit(b, 10_010_000n)).toBe(PRACTICE_GLOBAL_WORDS);
+    await expect(reservePracticeGlobal(b, 20_000_000n)).rejects.toThrow(PRACTICE_GLOBAL_WORDS);
+    // A top-up never sent gives its share back, once.
+    await release();
+    await release();
+    await reservePracticeGlobal(b, 90_000_000n);
+    await expect(reservePracticeGlobal(a, 10_010_000n)).rejects.toThrow(SuiPracticeLimit);
+    expect(JSON.parse((await t.db.setting.findUniqueOrThrow({ where: { key: SUI_PRACTICE_GLOBAL_KEY } })).value)).toEqual({ day: new Date().toISOString().slice(0, 10), micros: "290000000" });
+  });
+
+  it("concurrent reservations never pass $300 together", async () => {
+    const tries = await Promise.allSettled(Array.from({ length: 6 }, () => reservePracticeGlobal(t.db, 100_000_000n)));
+    expect(tries.filter((r) => r.status === "fulfilled")).toHaveLength(3);
+    expect(tries.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason instanceof SuiPracticeLimit)).toBe(true);
+  });
+
+  it("concurrent placements, then concurrent taps on 'I've sent it': at most 3 top-ups and $100 a day go out", async () => {
+    const { net, st } = fakeNet();
+    const views = await Promise.all(Array.from({ length: 5 }, () => placeSuiNairaIn(t.db, { usdMicros: 30_000_000n }, { practice: net })));
+    const ends = await Promise.allSettled(views.map((v) => finishPracticeSuiNairaIn(t.db, v.id, { now: NOW, practice: net })));
+    const done = (await t.db.rampOrder.findMany({ where: { status: "done" } })).length;
+    // Reserved one at a time (a compare-and-set on the business's ledger): the first three fit, never more.
+    expect(done).toBe(3);
+    expect(st.sent).toBe(done);
+    expect(st.prepared.reduce((a, b) => a + b, 0n)).toBeLessThanOrEqual(100_000_000n);
+    const refused = ends.filter((e) => e.status === "rejected").map((e) => String((e as PromiseRejectedResult).reason?.message));
+    expect(refused).toHaveLength(5 - done);
+    for (const m of refused) expect(m).toMatch(/^Practice top-ups are limited to/);
+    // The ones refused went back to waiting, nothing added.
+    expect(await t.db.rampOrder.count({ where: { status: "awaiting_payment" } })).toBe(5 - done);
+  });
+
+  it("reservations at once never pass the business's caps together; one given back makes room again", async () => {
+    const tries = await Promise.allSettled(["o1", "o2", "o3", "o4", "o5"].map((id) => reservePracticeTopUp(t.db, id, 30_000_000n)));
+    expect(tries.filter((r) => r.status === "fulfilled")).toHaveLength(3);
+    expect(await practiceTopUpLimit(t.db, 1_000_000n)).toBe(PRACTICE_DAILY_COUNT_WORDS);
+    const kept = ["o1", "o2", "o3", "o4", "o5"].filter((_, i) => tries[i].status === "fulfilled");
+    await releasePracticeTopUp(t.db, kept[0]);
+    await expect(reservePracticeTopUp(t.db, "o6", 10_000_000n)).resolves.toBeUndefined();
+    // Asked again for the same order, its reservation is replaced, not added to.
+    await expect(reservePracticeTopUp(t.db, "o6", 10_000_000n)).resolves.toBeUndefined();
+    await expect(reservePracticeTopUp(t.db, "o7", 1_000_000n)).rejects.toThrow(PRACTICE_DAILY_COUNT_WORDS);
+  });
+
+  it("checked inside preparePracticeTopUp too, before the network is touched", async () => {
+    const untouchable = new Proxy({}, { get: () => () => Promise.reject(new Error("the network must not be asked")) }) as never;
+    await past(100_000_000n);
+    const o = await past(1_000_000n, new Date(), "delivering");
+    await expect(preparePracticeTopUp(t.db, o.id, VAULT, 1_000_000n, { client: untouchable, sponsor: Ed25519Keypair.generate() })).rejects.toThrow(PRACTICE_DAILY_WORDS);
+    // Outside Sui practice, and over one order's limit.
+    vi.stubEnv("LINQ_MODE", "live");
+    await expect(preparePracticeTopUp(t.db, o.id, VAULT, 1_000_000n, { client: untouchable })).rejects.toThrow(/practice mode/);
+    vi.stubEnv("LINQ_MODE", "practice");
+    await expect(preparePracticeTopUp(t.db, o.id, VAULT, 100_000_001n, { client: untouchable })).rejects.toThrow(/up to \$100/);
+  });
+
+  it("refused on mainnet with the network guard's own words", async () => {
+    h.mainnet = true;
+    expect(suiNetwork().network).toBe("mainnet");
+    const untouchable = new Proxy({}, { get: () => () => Promise.reject(new Error("the network must not be asked")) }) as never;
+    await expect(preparePracticeTopUp(t.db, "o1", VAULT, 1_000_000n, { client: untouchable })).rejects.toThrow(PRACTICE_TESTNET_ONLY);
+  });
+});
+
 describe("what the sponsor signs for a practice top-up (checkPracticeTopUp)", () => {
   const sponsor = normalizeSuiAddress(`0x${"50".repeat(32)}`);
   const coin = { objectId: normalizeSuiAddress(`0x${"c0".repeat(32)}`), version: "7", digest: "11111111111111111111111111111111" };
-  function topUp({ to = VAULT, change = sponsor, type = suiNetwork().usdcType, extra }: { to?: string; change?: string; type?: string; extra?: (tx: Transaction) => void } = {}) {
+  /** Sui testnet's chain identifier as a transaction carries it: base58 of 32 bytes starting 4c78adac. */
+  const TESTNET_CHAIN = toBase58(fromHex(`4c78adac${"00".repeat(28)}`));
+  const OTHER_CHAIN = toBase58(fromHex(`35834a8a${"00".repeat(28)}`));
+  const UNITS = 1_000_000n;
+  const usdc = () => suiNetwork().usdcType;
+  const expiry = (chain: string) => ({ ValidDuring: { minEpoch: "900", maxEpoch: "901", minTimestamp: null, maxTimestamp: null, chain, nonce: 7 } });
+  function topUp({ to = VAULT, change = sponsor, type = usdc(), split = UNITS, chain = TESTNET_CHAIN as string | null, extra }: { to?: string; change?: string; type?: string; split?: bigint; chain?: string | null; extra?: (tx: Transaction) => void } = {}) {
     const tx = new Transaction();
     tx.setSender(sponsor);
     tx.setGasOwner(sponsor);
     tx.setGasPayment([]);
     tx.setGasBudget(5_000_000);
+    if (chain) tx.setExpiration(expiry(chain));
     const base = tx.objectRef(coin);
-    const [part] = tx.splitCoins(base, [1_000_000]);
+    const [part] = tx.splitCoins(base, [split]);
     const bal = tx.moveCall({ target: "0x2::coin::into_balance", typeArguments: [type], arguments: [part] });
     tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [type], arguments: [bal, tx.pure.address(to)] });
     tx.moveCall({ target: "0x2::coin::send_funds", typeArguments: [type], arguments: [base, tx.pure.address(change)] });
     extra?.(tx);
     return tx.getData();
   }
+  /** From the sponsor's address balance: one withdrawal of `amount`, redeemed and sent on. */
+  function fromBalance(amount = UNITS) {
+    const tx = new Transaction();
+    tx.setSender(sponsor);
+    tx.setGasOwner(sponsor);
+    tx.setGasPayment([]);
+    tx.setGasBudget(5_000_000);
+    tx.setExpiration(expiry(TESTNET_CHAIN));
+    const funds = tx.moveCall({ target: "0x2::balance::redeem_funds", typeArguments: [usdc()], arguments: [tx.withdrawal({ amount, type: usdc() })] });
+    tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [usdc()], arguments: [funds, tx.pure.address(VAULT)] });
+    return tx;
+  }
+  const why = (f: () => void): string => {
+    try {
+      f();
+    } catch (e) {
+      const err = e as Error;
+      return err.cause instanceof Error ? err.cause.message : err.message;
+    }
+    return "signed";
+  };
 
-  it("signs the sponsor's own USDC to this wallet, change back to itself, on testnet", () => {
-    expect(() => checkPracticeTopUp(topUp(), sponsor, VAULT)).not.toThrow();
+  it("signs the sponsor's own USDC, exactly the amount, to this wallet, change back to itself, bound to testnet", () => {
+    expect(why(() => checkPracticeTopUp(topUp(), sponsor, VAULT, UNITS))).toBe("signed");
+    expect(why(() => checkPracticeTopUp(fromBalance().getData(), sponsor, VAULT, UNITS))).toBe("signed");
+  });
+
+  it("the amount is bounded: what it can withdraw and split off, together, at most the top-up and at most $100", () => {
+    expect(why(() => checkPracticeTopUp(topUp({ split: UNITS + 1n }), sponsor, VAULT, UNITS))).toMatch(/more of the sponsor's USDC/);
+    expect(why(() => checkPracticeTopUp(fromBalance(UNITS + 1n).getData(), sponsor, VAULT, UNITS))).toMatch(/more of the sponsor's USDC/);
+    const both = fromBalance();
+    both.splitCoins(both.objectRef(coin), [1]);
+    expect(why(() => checkPracticeTopUp(both.getData(), sponsor, VAULT, UNITS))).toMatch(/more of the sponsor's USDC/);
+    expect(why(() => checkPracticeTopUp(topUp({ split: 100_000_001n }), sponsor, VAULT, 100_000_001n))).toMatch(/more than a practice top-up/);
+    const sui = fromBalance();
+    sui.moveCall({ target: "0x2::balance::redeem_funds", typeArguments: ["0x2::sui::SUI"], arguments: [sui.withdrawal({ amount: 1, type: "0x2::sui::SUI" })] });
+    expect(why(() => checkPracticeTopUp(sui.getData(), sponsor, VAULT, UNITS))).not.toBe("signed");
+  });
+
+  it("only valid on Sui testnet: a ValidDuring expiration naming testnet's chain", () => {
+    expect(why(() => checkPracticeTopUp(topUp({ chain: null }), sponsor, VAULT, UNITS))).toMatch(/bound to the Sui test network/);
+    expect(why(() => checkPracticeTopUp(topUp({ chain: OTHER_CHAIN }), sponsor, VAULT, UNITS))).toMatch(/bound to the Sui test network/);
   });
 
   it("refuses anything else", () => {
-    expect(() => checkPracticeTopUp(topUp({ to: `0x${"99".repeat(32)}` }), sponsor, VAULT)).toThrow();
-    expect(() => checkPracticeTopUp(topUp({ change: `0x${"99".repeat(32)}` }), sponsor, VAULT)).toThrow();
-    expect(() => checkPracticeTopUp(topUp({ type: "0x2::sui::SUI" }), sponsor, VAULT)).toThrow();
-    expect(() => checkPracticeTopUp(topUp(), `0x${"51".repeat(32)}`, VAULT)).toThrow();
-    expect(() => checkPracticeTopUp(topUp({ extra: (tx) => tx.transferObjects([tx.object(coin.objectId)], tx.pure.address(sponsor)) }), sponsor, VAULT)).toThrow();
-    expect(() => checkPracticeTopUp(topUp({ extra: (tx) => tx.moveCall({ target: `${suiNetwork().packageId}::vault::recover_funds`, typeArguments: [suiNetwork().usdcType], arguments: [] }) }), sponsor, VAULT)).toThrow();
-    expect(() =>
-      checkPracticeTopUp(
-        topUp({ extra: (tx) => tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [suiNetwork().usdcType], arguments: [tx.moveCall({ target: "0x2::balance::zero", typeArguments: [suiNetwork().usdcType] }), tx.pure.address(VAULT)] }) }),
-        sponsor,
-        VAULT,
-      ),
-    ).toThrow();
+    expect(why(() => checkPracticeTopUp(topUp({ to: `0x${"99".repeat(32)}` }), sponsor, VAULT, UNITS))).toMatch(/somewhere other than the wallet/);
+    expect(why(() => checkPracticeTopUp(topUp({ change: `0x${"99".repeat(32)}` }), sponsor, VAULT, UNITS))).toMatch(/change somewhere other/);
+    expect(why(() => checkPracticeTopUp(topUp({ type: "0x2::sui::SUI" }), sponsor, VAULT, UNITS))).toMatch(/isn't USDC/);
+    expect(why(() => checkPracticeTopUp(topUp(), `0x${"51".repeat(32)}`, VAULT, UNITS))).toMatch(/isn't sent by Bursr's sponsor/);
+    expect(why(() => checkPracticeTopUp(topUp({ extra: (tx) => tx.transferObjects([tx.object(coin.objectId)], tx.pure.address(sponsor)) }), sponsor, VAULT, UNITS))).toMatch(/TransferObjects/);
+    const recover = (tx: Transaction) => tx.moveCall({ target: `${suiNetwork().packageId}::vault::recover_funds`, typeArguments: [usdc()], arguments: [] });
+    expect(why(() => checkPracticeTopUp(topUp({ extra: recover }), sponsor, VAULT, UNITS))).toMatch(/recover_funds/);
+    const twice = (tx: Transaction) => tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [usdc()], arguments: [tx.moveCall({ target: "0x2::balance::zero", typeArguments: [usdc()] }), tx.pure.address(VAULT)] });
+    expect(why(() => checkPracticeTopUp(topUp({ split: 500_000n, extra: twice }), sponsor, VAULT, UNITS))).not.toBe("signed");
   });
 
-  it("never on mainnet", () => {
+  it("never on mainnet: the network guard itself refuses", () => {
     const data = topUp();
-    vi.stubEnv("SUI_NETWORK", "mainnet");
-    expect(() => checkPracticeTopUp(data, sponsor, VAULT)).toThrow();
+    h.mainnet = true;
+    expect(why(() => checkPracticeTopUp(data, sponsor, VAULT, UNITS))).toBe(`Bursr won't sign this practice top-up: ${PRACTICE_TESTNET_ONLY}`);
+  });
+});
+
+describe("what the simulation must show (checkPracticeBalanceChanges)", () => {
+  const sponsor = normalizeSuiAddress(`0x${"50".repeat(32)}`);
+  const usdc = () => suiNetwork().usdcType;
+  const ok = (changes: { coinType: string; address: string; amount: string }[]) => {
+    try {
+      checkPracticeBalanceChanges(changes, sponsor, VAULT, 1_000_000n);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("exactly the amount out of the sponsor and into the wallet; network fees in SUI aren't counted", () => {
+    expect(ok([{ coinType: usdc(), address: sponsor, amount: "-1000000" }, { coinType: usdc(), address: VAULT, amount: "1000000" }, { coinType: "0x2::sui::SUI", address: sponsor, amount: "-2000000" }])).toBe(true);
+  });
+
+  it("anything else is refused", () => {
+    expect(ok([{ coinType: usdc(), address: sponsor, amount: "-1000001" }, { coinType: usdc(), address: VAULT, amount: "1000001" }])).toBe(false);
+    expect(ok([{ coinType: usdc(), address: sponsor, amount: "-1000000" }])).toBe(false);
+    expect(ok([{ coinType: usdc(), address: VAULT, amount: "1000000" }])).toBe(false);
+    expect(ok([{ coinType: usdc(), address: sponsor, amount: "-2000000" }, { coinType: usdc(), address: VAULT, amount: "1000000" }, { coinType: usdc(), address: `0x${"99".repeat(32)}`, amount: "1000000" }])).toBe(false);
+    expect(ok([])).toBe(false);
+  });
+});
+
+describe("Bursr's own Sui addresses are never someone's payout", () => {
+  it("the stand-in for Linq and the sponsor are refused as a person's address", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    vi.stubEnv("SUI_SPONSOR_SECRET", sponsor.getSecretKey());
+    const person = (address: string) => ({ name: "Ada", category: "staff" as const, payout: { token: suiUsdcToken(), address, memo: null }, prices: [], recurring: null });
+    await expect(addPayee(t.db, owner(), person(`0x${"5e".repeat(32)}`))).rejects.toThrow(/belongs to Bursr/);
+    await expect(addPayee(t.db, owner(), person(sponsor.toSuiAddress()))).rejects.toThrow(/belongs to Bursr/);
+    await expect(addPayee(t.db, owner(), person(`0x${"42".repeat(32)}`))).resolves.toBeTruthy();
+  });
+});
+
+describe("admin totals", () => {
+  it("practice naira in is never counted as Bursr's fees", async () => {
+    const { net } = fakeNet();
+    const view = await placeSuiNairaIn(t.db, { ngnKobo: 5_000_000n }, { practice: net });
+    await finishPracticeSuiNairaIn(t.db, view.id, { now: NOW, practice: net });
+    expect((await order(view.id)).status).toBe("done");
+    const stats = await adminStats(t.db);
+    expect(stats.weeks.reduce((s, w) => s + w.feesMicros, 0n)).toBe(0n);
+  });
+});
+
+describe("a top-up prepared for an order another try took is set aside, never sent", () => {
+  it("its fee hold and shared allowance are freed (discard), and the order is sent once", async () => {
+    const { net, st } = fakeNet();
+    const view = await placeSuiNairaIn(t.db, { ngnKobo: 5_000_000n }, { practice: net });
+    let first = true;
+    const racing: PracticeNairaInNetwork = {
+      ...net,
+      prepare: async (vaultId, units, db, orderId) => {
+        const top = await net.prepare(vaultId, units, db, orderId);
+        if (first) {
+          first = false;
+          // Another try wrote the order's record meanwhile (the same content, written again).
+          const o = await order(orderId);
+          await t.db.rampOrder.update({ where: { id: orderId }, data: { swap: JSON.stringify(JSON.parse(o.swap!), null, 1) } });
+        }
+        return top;
+      },
+    };
+    const done = await finishPracticeSuiNairaIn(t.db, view.id, { now: NOW, practice: racing });
+    expect(done.status).toBe("done");
+    expect(st.discarded).toBe(1);
+    expect(st.sent).toBe(1);
   });
 });

@@ -159,9 +159,9 @@ function practiceBase(chain: RampChain): Omit<RampProvider, "startOffRamp"> {
 /** A Sui practice order's id: "practice-" and a hash of its key, so the same key brings back the same order, as Linq's does. */
 export const SUI_PRACTICE_ORDER_PREFIX = "practice-";
 
-/** True for a Sui practice order's id (never one of Linq's). */
+/** True for a Sui practice order's id, exactly as makeSuiPracticeRamp makes it ("practice-" and 24 hex). */
 export function isSuiPracticeOrderId(id: string | null | undefined): boolean {
-  return typeof id === "string" && id.startsWith(SUI_PRACTICE_ORDER_PREFIX);
+  return typeof id === "string" && /^practice-[0-9a-f]{24}$/.test(id);
 }
 
 /** Integer units as the decimal Linq writes ("31.25"), built as a string. */

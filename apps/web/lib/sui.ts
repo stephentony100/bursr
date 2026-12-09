@@ -3,12 +3,13 @@ import { ObjectError, SimulationError, TransactionError, type SuiClientTypes } f
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
-import { deriveDynamicFieldID, fromBase64, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
+import { deriveDynamicFieldID, fromBase58, fromBase64, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress, toHex } from "@mysten/sui/utils";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
 import { localDay } from "./schedule";
 import { getBusiness } from "./store";
-import { suiNetwork } from "./sui-network";
+import { SUI_NAIRA_IN } from "./sui-naira";
+import { suiNairaPractice, suiNetwork } from "./sui-network";
 import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./sui-vault";
 
 // The one module that talks to the Sui network (gRPC fullnode; the public
@@ -29,8 +30,10 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   vault, never recover_funds) and draws nothing from the sponsor's balance;
 // - on the Sui test network only, practice naira in (preparePracticeTopUp)
 //   has the sponsor send its own test USDC to a vault's address balance with
-//   balance::send_funds, checked before signing (checkPracticeTopUp: the
-//   framework's balance calls on USDC only, to that vault, never on mainnet);
+//   balance::send_funds, within daily and lifetime caps, checked before signing
+//   (checkPracticeTopUp: the framework's balance calls on USDC only, to that
+//   vault, bounded by the amount, testnet-bound; and a simulation moving
+//   exactly the amount: checkPracticeBalanceChanges), never on mainnet;
 // - the agent's own transactions go through one door, buildAgentSponsored,
 //   which always allows only vault::pay, pay_order and freeze_payments on USDC
 //   (SUI_AGENT_CALLS) and always charges the business's daily fee allowance
@@ -1090,18 +1093,246 @@ async function sweepTry(vaultId: string, options: SweepOption): Promise<SuiSweep
 }
 
 // --- practice naira in: the sponsor's test USDC into a vault (Sui testnet only) --------------
+//
+// Bursr's sponsor sends its own test USDC, so what anyone can take this way is capped, inside preparePracticeTopUp
+// where no caller can skip it: per business $100 and 3 top-ups a (local) day and $200 in all, counted from the
+// business's practice naira-in orders that are sending or done; and $300 a day across every business, reserved with a
+// compare-and-set on one shared setting. The transaction itself is checked twice before signing: what it does
+// (checkPracticeTopUp: the framework's balance calls on USDC only, to that vault, the sponsor's money bounded by the
+// amount, on testnet) and what a simulation says it moves (checkPracticeBalanceChanges: exactly the amount, from the
+// sponsor to the vault, nothing else).
 
 /** The most one practice top-up sends: $100 of test USDC (6 decimals), the practice limit for one order. */
 export const SUI_PRACTICE_TOP_UP_MAX = 100_000_000n;
+/** Per business: at most this much a day, in this many top-ups, and this much in all. Across every business: this much a day. */
+export const SUI_PRACTICE_DAILY_MAX = 100_000_000n;
+export const SUI_PRACTICE_DAILY_TOP_UPS = 3;
+export const SUI_PRACTICE_LIFETIME_MAX = 200_000_000n;
+export const SUI_PRACTICE_GLOBAL_DAILY_MAX = 300_000_000n;
+/** The shared setting holding today's practice top-ups across every business (lib/tenant.ts keeps it unscoped). */
+export const SUI_PRACTICE_GLOBAL_KEY = "sui_practice_topups_today";
+
+export const PRACTICE_DAILY_WORDS = "Practice top-ups are limited to $100 a day. Try again tomorrow.";
+export const PRACTICE_DAILY_COUNT_WORDS = "Practice top-ups are limited to 3 a day. Try again tomorrow.";
+export const PRACTICE_LIFETIME_WORDS = "Practice top-ups are limited to $200 for each business, and this one has had that.";
+export const PRACTICE_GLOBAL_WORDS = "Practice top-ups are used up for today across Bursr. Try again tomorrow.";
+export const PRACTICE_TESTNET_ONLY = "practice top-ups are for the Sui test network only.";
+/** The first 4 bytes of Sui testnet's chain identifier (its genesis checkpoint digest), as the Sui CLI shows them. */
+export const SUI_TESTNET_CHAIN_PREFIX = "4c78adac";
+
 /** The framework calls a practice top-up may make, on USDC only: take the sponsor's own USDC and send it on. */
 const PRACTICE_TOP_UP_CALLS: readonly string[] = ["balance::send_funds", "balance::redeem_funds", "coin::redeem_funds", "coin::into_balance", "coin::send_funds", "coin::destroy_zero"];
 const SUI_FRAMEWORK = normalizeSuiAddress("0x2");
+const PRACTICE_STATUSES = ["delivering", "done"];
 
 /** The sponsor holds less test USDC than a practice top-up needs. */
 export class SuiPracticeShort extends Error {
   constructor() {
     super("The practice exchange is short of test USDC right now. Try a smaller amount, or try again later.");
     this.name = "SuiPracticeShort";
+  }
+}
+
+/** A practice cap is reached (the words say which). Nothing was sent. */
+export class SuiPracticeLimit extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SuiPracticeLimit";
+  }
+}
+
+/** True when a ValidDuring `chain` (base58, or hex) is Sui testnet's. */
+export function isSuiTestnetChain(chain: string | null | undefined): boolean {
+  if (!chain) return false;
+  const hex = chain.toLowerCase().replace(/^0x/, "");
+  if (/^[0-9a-f]+$/.test(hex) && (hex.length === 8 || hex.length === 64)) return hex.slice(0, 8) === SUI_TESTNET_CHAIN_PREFIX;
+  try {
+    return toHex(fromBase58(chain)).slice(0, 8) === SUI_TESTNET_CHAIN_PREFIX;
+  } catch {
+    return false;
+  }
+}
+
+/** The test USDC a practice naira-in sends: its saved units once sending (a setup fee may ride on it), else its dollars. */
+function practiceUnitsOf(o: { swap: string | null; usdMicros: string }): bigint {
+  try {
+    const u = (JSON.parse(o.swap ?? "{}") as { practice?: { units?: unknown } }).practice?.units;
+    if (typeof u === "string" && /^\d{1,20}$/.test(u)) return BigInt(u);
+  } catch {
+    /* fall back to the order's dollars */
+  }
+  return /^\d{1,20}$/.test(o.usdMicros) ? BigInt(o.usdMicros) : 0n;
+}
+
+/** True once a practice naira-in's top-up was saved for sending (its practice record has a transaction). */
+function practiceSending(o: { swap: string | null }): boolean {
+  try {
+    return typeof (JSON.parse(o.swap ?? "{}") as { practice?: { tx?: unknown } }).practice?.tx === "string";
+  } catch {
+    return false;
+  }
+}
+
+/** Today's practice top-ups across every business (`value`: {"day":"YYYY-MM-DD" UTC,"micros":"…"}), 0 on another day. */
+function globalSpent(value: string | null | undefined, day: string): bigint {
+  try {
+    const v = JSON.parse(value ?? "{}") as { day?: unknown; micros?: unknown };
+    return v.day === day && typeof v.micros === "string" && /^\d{1,20}$/.test(v.micros) ? BigInt(v.micros) : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+const utcDay = (now: Date) => now.toISOString().slice(0, 10);
+
+/**
+ * The business's practice top-ups (a setting kept per business, lib/tenant.ts): order id -> the units and the business's
+ * local day it was reserved on. Changed only by compare-and-set, so reservations made at once can't pass a cap together.
+ */
+const PRACTICE_LEDGER_KEY = "sui_practice_topups";
+type PracticeLedger = Record<string, { units: string; day: string }>;
+
+function readPracticeLedger(value: string | null | undefined): PracticeLedger {
+  try {
+    const v = JSON.parse(value ?? "{}") as Record<string, { units?: unknown; day?: unknown }>;
+    const out: PracticeLedger = {};
+    for (const [id, e] of Object.entries(v)) if (typeof e?.units === "string" && /^\d{1,20}$/.test(e.units) && typeof e.day === "string") out[id] = { units: e.units, day: e.day };
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The words for the business's caps if a top-up of `units` for `orderId` would pass one, else null. Counted: the
+ * business's reserved top-ups (the ledger), and any practice naira-in done or saved for sending that the ledger
+ * doesn't hold (so nothing sent is ever left out), but never `orderId` itself, which counts as `units`.
+ */
+async function businessCapWords(db: PrismaClient, ledger: PracticeLedger, units: bigint, orderId: string | undefined, now: Date): Promise<string | null> {
+  const business = await getBusiness(db);
+  if (!business) return "Set up the business first.";
+  const tz = business.rules.timeZone;
+  const today = localDay(now, tz);
+  const used: { units: bigint; day: string }[] = Object.entries(ledger)
+    .filter(([id]) => id !== orderId)
+    .map(([, e]) => ({ units: BigInt(e.units), day: e.day }));
+  const rows = await db.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, provider: "practice", status: { in: PRACTICE_STATUSES } }, select: { id: true, swap: true, status: true, usdMicros: true, createdAt: true } });
+  for (const r of rows) {
+    if (r.id === orderId || ledger[r.id] || (r.status !== "done" && !practiceSending(r))) continue;
+    used.push({ units: practiceUnitsOf(r), day: localDay(r.createdAt, tz) });
+  }
+  const todays = used.filter((u) => u.day === today);
+  if (todays.length + 1 > SUI_PRACTICE_DAILY_TOP_UPS) return PRACTICE_DAILY_COUNT_WORDS;
+  if (todays.reduce((s, u) => s + u.units, 0n) + units > SUI_PRACTICE_DAILY_MAX) return PRACTICE_DAILY_WORDS;
+  if (used.reduce((s, u) => s + u.units, 0n) + units > SUI_PRACTICE_LIFETIME_MAX) return PRACTICE_LIFETIME_WORDS;
+  return null;
+}
+
+/**
+ * The practice caps for a top-up of `units` by this business (a client limited to it), or null when it fits: $100 and 3
+ * a day (in the business's time zone) and $200 in all for the business (`exceptOrderId`: the order this top-up is for,
+ * counted as `units`), and $300 a day across every business. Read only (the owner is told when placing an order):
+ * preparePracticeTopUp reserves both with compare-and-sets.
+ */
+export async function practiceTopUpLimit(db: PrismaClient, units: bigint, { exceptOrderId, now = new Date() }: { exceptOrderId?: string; now?: Date } = {}): Promise<string | null> {
+  const ledger = readPracticeLedger((await db.setting.findUnique({ where: { key: PRACTICE_LEDGER_KEY } }))?.value);
+  const words = await businessCapWords(db, ledger, units, exceptOrderId, now);
+  if (words) return words;
+  const shared = await db.setting.findUnique({ where: { key: SUI_PRACTICE_GLOBAL_KEY } });
+  if (globalSpent(shared?.value, utcDay(now)) + units > SUI_PRACTICE_GLOBAL_DAILY_MAX) return PRACTICE_GLOBAL_WORDS;
+  return null;
+}
+
+/** Applies `change` to the business's practice ledger with a compare-and-set, retried on a clash. */
+async function changePracticeLedger(db: PrismaClient, change: (l: PracticeLedger) => Promise<PracticeLedger | null>): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const row = await db.setting.findUnique({ where: { key: PRACTICE_LEDGER_KEY } });
+    const next = await change(readPracticeLedger(row?.value));
+    if (!next) return;
+    const value = JSON.stringify(next);
+    if (!row) {
+      try {
+        await db.setting.create({ data: { key: PRACTICE_LEDGER_KEY, value } });
+        return;
+      } catch {
+        continue; // made meanwhile: read it again
+      }
+    }
+    if ((await db.setting.updateMany({ where: { key: PRACTICE_LEDGER_KEY, value: row.value }, data: { value } })).count === 1) return;
+  }
+  throw new Error("Bursr's practice allowance is busy just now. Please try again.");
+}
+
+/**
+ * Reserves a top-up of `units` for `orderId` against the business's caps ($100 and 3 a day, $200 in all), with a
+ * compare-and-set, or throws SuiPracticeLimit. Asked again for the same order, it replaces that order's reservation.
+ */
+export async function reservePracticeTopUp(db: PrismaClient, orderId: string, units: bigint, now = new Date()): Promise<void> {
+  const business = await getBusiness(db);
+  if (!business) throw new SuiPracticeLimit("Set up the business first.");
+  const day = localDay(now, business.rules.timeZone);
+  await changePracticeLedger(db, async (l) => {
+    const words = await businessCapWords(db, l, units, orderId, now);
+    if (words) throw new SuiPracticeLimit(words);
+    return { ...l, [orderId]: { units: units.toString(), day } };
+  });
+}
+
+/** The order's top-up certainly added nothing (never sent, or the network refused it): its reservation is given back. */
+export async function releasePracticeTopUp(db: PrismaClient, orderId: string): Promise<void> {
+  await changePracticeLedger(db, async (l) => {
+    if (!l[orderId]) return null;
+    const next = { ...l };
+    delete next[orderId];
+    return next;
+  });
+}
+
+/**
+ * Reserves `units` of today's shared practice allowance ($300 a day across every business) with a compare-and-set, or
+ * throws SuiPracticeLimit. Returns the release, for a top-up that is never sent.
+ */
+export async function reservePracticeGlobal(db: PrismaClient, units: bigint, now = new Date()): Promise<() => Promise<void>> {
+  const day = utcDay(now);
+  const change = async (delta: bigint, cap: boolean): Promise<void> => {
+    for (let i = 0; i < 50; i++) {
+      const row = await db.setting.findUnique({ where: { key: SUI_PRACTICE_GLOBAL_KEY } });
+      const spent = globalSpent(row?.value, day);
+      const next = spent + delta < 0n ? 0n : spent + delta;
+      if (cap && next > SUI_PRACTICE_GLOBAL_DAILY_MAX) throw new SuiPracticeLimit(PRACTICE_GLOBAL_WORDS);
+      const value = JSON.stringify({ day, micros: next.toString() });
+      if (!row) {
+        try {
+          await db.setting.create({ data: { key: SUI_PRACTICE_GLOBAL_KEY, value } });
+          return;
+        } catch {
+          continue; // made meanwhile: read it again
+        }
+      }
+      if ((await db.setting.updateMany({ where: { key: SUI_PRACTICE_GLOBAL_KEY, value: row.value }, data: { value } })).count === 1) return;
+    }
+    throw new Error("Bursr's practice allowance is busy just now. Please try again.");
+  };
+  await change(units, true);
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    // Only today's: tomorrow the shared allowance starts again anyway.
+    if (utcDay(new Date()) === day) await change(-units, false);
+  };
+}
+
+/** A pure input's u64, or null. */
+function pureU64(data: BuiltData, arg: unknown): bigint | null {
+  const a = arg as { $kind?: string; Input?: number } | undefined;
+  if (a?.$kind !== "Input" || typeof a.Input !== "number") return null;
+  const input = data.inputs[a.Input] as { $kind?: string; Pure?: { bytes: string } } | undefined;
+  if (input?.$kind !== "Pure" || !input.Pure) return null;
+  try {
+    return BigInt(bcs.u64().parse(fromBase64(input.Pure.bytes)));
+  } catch {
+    return null;
   }
 }
 
@@ -1119,30 +1350,48 @@ function pureAddress(data: BuiltData, arg: unknown): string | null {
 }
 
 /**
- * What the sponsor checks before it signs a practice top-up it sends itself: Sui testnet only; sender and gas owner the
- * sponsor, gas from its address balance under the fee ceiling; only the framework's balance and coin calls on USDC
- * (taking its own USDC and sending it on: PRACTICE_TOP_UP_CALLS), with exactly one balance::send_funds, to the vault,
- * and change only ever sent back to the sponsor; no other command but splitting and merging coins. Exported for its
- * tests only.
+ * What the sponsor checks in a practice top-up it sends itself, before it signs (only preparePracticeTopUp calls it;
+ * separate from checkBeforeSigning, whose sponsor-as-sender rule stays "sweeps only"): Sui testnet only, and only valid
+ * on testnet (ValidDuring with testnet's chain id); sender and gas owner the sponsor, gas from its address balance under
+ * the fee ceiling; only the framework's balance and coin calls on USDC (PRACTICE_TOP_UP_CALLS), with exactly one
+ * balance::send_funds, to the vault, and change only ever back to the sponsor; no other command but splitting and
+ * merging coins; and the sponsor's money it can touch bounded: every USDC withdrawal reservation plus every split,
+ * together, at most `units` and at most SUI_PRACTICE_TOP_UP_MAX. Exported for its tests only.
  */
-export function checkPracticeTopUp(data: BuiltData, sponsorAddress: string, vaultId: string) {
+export function checkPracticeTopUp(data: BuiltData, sponsorAddress: string, vaultId: string, units: bigint) {
   const refuse = (why: string): never => {
     throw new Error("Bursr couldn't add the practice money.", { cause: new Error(`Bursr won't sign this practice top-up: ${why}`) });
   };
-  if (suiNetwork().network !== "testnet") refuse("practice top-ups are for the Sui test network only.");
+  if (suiNetwork().network !== "testnet") refuse(PRACTICE_TESTNET_ONLY);
+  const exp = data.expiration;
+  if (exp?.$kind !== "ValidDuring" || !isSuiTestnetChain(exp.ValidDuring.chain)) refuse("it isn't bound to the Sui test network.");
+  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) refuse("its amount is more than a practice top-up.");
   if (!data.sender || !sameAddress(data.sender, sponsorAddress)) refuse("it isn't sent by Bursr's sponsor.");
   if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
   if (data.gasData.payment?.length !== 0) refuse("it pays its fee with coins, not the sponsor's balance.");
   if (!/^\d+$/.test(String(data.gasData.budget ?? "")) || BigInt(data.gasData.budget!) > maxSponsoredGas()) refuse("its fee limit is too high.");
+  let touched = 0n;
   for (const input of data.inputs) {
     if (input.$kind !== "FundsWithdrawal") continue;
-    if (input.FundsWithdrawal.withdrawFrom.$kind !== "Sender") refuse("it would withdraw money from someone else's balance.");
+    const w = input.FundsWithdrawal;
+    if (w.withdrawFrom.$kind !== "Sender") refuse("it would withdraw money from someone else's balance.");
+    if (w.typeArg.$kind !== "Balance" || !onlyUsdc([w.typeArg.Balance])) refuse("it would withdraw a coin other than USDC.");
+    if (w.reservation.$kind !== "MaxAmountU64" || !/^\d{1,20}$/.test(String(w.reservation.MaxAmountU64))) refuse("it withdraws an amount it doesn't name.");
+    touched += BigInt(w.reservation.MaxAmountU64);
   }
   const vault = normalizeSuiAddress(vaultId);
   let sends = 0;
   for (const command of data.commands) {
     if (touchesGasCoin(command)) refuse("it uses the gas coin, which pays the fee.");
-    if (command.$kind === "SplitCoins" || command.$kind === "MergeCoins") continue;
+    if (command.$kind === "MergeCoins") continue;
+    if (command.$kind === "SplitCoins") {
+      for (const amount of command.SplitCoins!.amounts) {
+        const n = pureU64(data, amount);
+        if (n === null) refuse("it splits off an amount it doesn't name.");
+        touched += n!;
+      }
+      continue;
+    }
     if (command.$kind !== "MoveCall") refuse(`it has a ${command.$kind} command.`);
     const call = command.MoveCall!;
     const name = `${call.module}::${call.function}`;
@@ -1155,6 +1404,27 @@ export function checkPracticeTopUp(data: BuiltData, sponsorAddress: string, vaul
     if (name === "coin::send_funds" && pureAddress(data, call.arguments[1]) !== normalizeSuiAddress(sponsorAddress)) refuse("it sends change somewhere other than the sponsor.");
   }
   if (sends !== 1) refuse("it doesn't send the money to the wallet exactly once.");
+  if (touched > units) refuse("it could move more of the sponsor's USDC than the top-up.");
+}
+
+/**
+ * What a simulation of the practice top-up says it moves, checked before signing: in USDC, exactly `units` out of the
+ * sponsor and exactly `units` into the vault, and nothing else (network fees are SUI and aren't counted). Exported for
+ * its tests only.
+ */
+export function checkPracticeBalanceChanges(changes: readonly { coinType: string; address: string; amount: string }[], sponsorAddress: string, vaultId: string, units: bigint) {
+  const usdc = changes.filter((c) => {
+    try {
+      return normalizeStructTag(c.coinType) === normalizeStructTag(suiNetwork().usdcType);
+    } catch {
+      return false;
+    }
+  });
+  const of = (a: string) => usdc.filter((c) => sameAddress(c.address, a)).reduce((s, c) => s + BigInt(c.amount), 0n);
+  const others = usdc.filter((c) => !sameAddress(c.address, sponsorAddress) && !sameAddress(c.address, vaultId));
+  if (of(sponsorAddress) !== -units || of(vaultId) !== units || others.length > 0) {
+    throw new Error("Bursr couldn't add the practice money.", { cause: new Error("Bursr won't sign this practice top-up: a simulation shows it moving other amounts than the top-up.") });
+  }
 }
 
 export interface SuiPracticeTopUp {
@@ -1164,55 +1434,121 @@ export interface SuiPracticeTopUp {
   maxEpoch: string | null;
   /** Sends it; its network fee is counted in the sweep's own daily limit (never the agent's allowance). */
   send(): Promise<SuiExecuted>;
+  /** It will never be sent (another try took the order): its fee hold, its share of today's shared allowance and its reservation are freed. */
+  discard(): Promise<void>;
 }
 
-/**
- * Practice naira in, Sui testnet only: Bursr's sponsor sends `units` of its own test USDC into the vault's address
- * balance with balance::send_funds (the way NEAR Intents delivers), signed but not sent yet, so the caller can save its
- * digest first. The vault then pulls it in with vault::receive_funds (sweepIntoVault). Its network fee is held from,
- * and counted in, the business's sweep limit (SUI_DAILY_SWEEP_BUDGET), never the agent's allowance: past it,
- * SuiFeeBudgetUsedUp. Refuses mainnet, more than SUI_PRACTICE_TOP_UP_MAX, and a sponsor short of test USDC (SuiPracticeShort).
- */
-export async function preparePracticeTopUp(vaultId: string, units: bigint, options: SweepOption = {}): Promise<SuiPracticeTopUp> {
-  const net = suiNetwork();
-  if (net.network !== "testnet") throw new Error("Practice top-ups are for the Sui test network only.");
-  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
-  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) throw new Error("One practice top-up can be up to $100.");
-  const client = options.client ?? suiClient();
-  const sponsor = options.sponsor ?? sponsorKeypair();
-  const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
-  let held: bigint;
+/** The sponsor's USDC split by where it is: its address balance, and coins. */
+async function sponsorUsdc(client: SuiGrpcClient, owner: string, coinType: string): Promise<{ address: bigint; coins: bigint }> {
   try {
-    held = BigInt((await client.getBalance({ owner: sponsorAddress, coinType: net.usdcType, signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).balance.balance);
+    const { balance } = await client.getBalance({ owner, coinType, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    const n = (v: unknown) => (typeof v === "string" && /^\d{1,20}$/.test(v) ? BigInt(v) : 0n);
+    return { address: n(balance.addressBalance), coins: n(balance.coinBalance) };
   } catch (err) {
     throw new Error("Bursr couldn't reach the Sui test network just now. Try again in a moment.", { cause: err });
   }
-  if (held < units) throw new SuiPracticeShort();
+}
+
+/**
+ * Practice naira in, Sui testnet only, for one practice naira-in order (`orderId`) of the business `db` is limited to:
+ * Bursr's sponsor sends `units` of its own test USDC into the vault's address balance with balance::send_funds (the way
+ * NEAR Intents delivers), signed but not sent yet, so the caller can save its digest first; the vault then pulls it in
+ * with vault::receive_funds (sweepIntoVault). In order, none of which a caller can skip:
+ * - refused off testnet, outside Sui practice (suiNairaPractice), over SUI_PRACTICE_TOP_UP_MAX, or over a practice cap
+ *   (practiceTopUpLimit: SuiPracticeLimit);
+ * - built from the sponsor's address balance alone or its coins alone, so it never touches more than the amount;
+ *   SuiPracticeShort when neither holds enough;
+ * - checked (checkPracticeTopUp), simulated and checked again (checkPracticeBalanceChanges);
+ * - its network fee held from the business's sweep limit (SUI_DAILY_SWEEP_BUDGET, never the agent's allowance; past it,
+ *   SuiFeeBudgetUsedUp), and its amount reserved against the business's caps and today's shared allowance; all freed by
+ *   discard(). A send that certainly added nothing gives the business's reservation back with releasePracticeTopUp.
+ */
+export async function preparePracticeTopUp(db: PrismaClient, orderId: string, vaultId: string, units: bigint, options: SponsorOption & { now?: Date } = {}): Promise<SuiPracticeTopUp> {
+  const net = suiNetwork();
+  if (net.network !== "testnet") throw new Error(`Bursr won't sign this: ${PRACTICE_TESTNET_ONLY}`);
+  if (!suiNairaPractice()) throw new Error("Practice top-ups are only for Bursr on Sui's test network in practice mode.");
+  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
+  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) throw new Error("One practice top-up can be up to $100.");
+  const now = options.now ?? new Date();
+  const limit = await practiceTopUpLimit(db, units, { exceptOrderId: orderId, now });
+  if (limit) throw new SuiPracticeLimit(limit);
+
+  const client = options.client ?? suiClient();
+  const sponsor = options.sponsor ?? sponsorKeypair();
+  const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
+  const vault = normalizeSuiAddress(vaultId);
+  const held = await sponsorUsdc(client, sponsorAddress, net.usdcType);
 
   const tx = new Transaction();
   tx.setSender(sponsorAddress);
   tx.setGasOwner(sponsorAddress);
   tx.setGasPayment([]); // from the sponsor's SUI address balance
-  tx.moveCall({
-    target: "0x2::balance::send_funds",
-    typeArguments: [net.usdcType],
-    arguments: [tx.balance({ type: net.usdcType, balance: units, useGasCoin: false }), tx.pure.address(normalizeSuiAddress(vaultId))],
-  });
+  if (held.address >= units) {
+    // From its address balance alone: one withdrawal of exactly the amount.
+    tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [net.usdcType], arguments: [tx.balance({ type: net.usdcType, balance: units, useGasCoin: false }), tx.pure.address(vault)] });
+  } else if (held.coins >= units) {
+    // From its coins alone: merged, exactly the amount split off and sent on; the rest stays the sponsor's coin.
+    const coins: { objectId: string; version: string; digest: string }[] = [];
+    let total = 0n;
+    let cursor: string | null = null;
+    for (let pages = 0; pages < SUI_SWEEP_MAX_PAGES && total < units; pages++) {
+      const page = await client.listCoins({ owner: sponsorAddress, coinType: net.usdcType, limit: SUI_SWEEP_MAX_COINS, cursor, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+      for (const c of page.objects) {
+        if (total >= units) break;
+        if (typeof c.balance !== "string" || !/^\d+$/.test(c.balance)) continue;
+        coins.push({ objectId: c.objectId, version: c.version, digest: c.digest });
+        total += BigInt(c.balance);
+      }
+      if (!page.hasNextPage || !page.cursor) break;
+      cursor = page.cursor;
+    }
+    if (total < units) throw new SuiPracticeShort();
+    const [base, ...rest] = coins.map((c) => tx.objectRef(c));
+    if (rest.length) tx.mergeCoins(base, rest);
+    const [part] = tx.splitCoins(base, [units]);
+    const funds = tx.moveCall({ target: "0x2::coin::into_balance", typeArguments: [net.usdcType], arguments: [part] });
+    tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [net.usdcType], arguments: [funds, tx.pure.address(vault)] });
+  } else {
+    throw new SuiPracticeShort();
+  }
   const bytes = await buildReading(tx, client, "prepare the practice top-up", null);
   const data = Transaction.from(bytes).getData();
-  checkPracticeTopUp(data, sponsorAddress, vaultId);
-  const hold = options.db ? await budgetCheck(options.db, "sweep", BigInt(data.gasData.budget!), new Date()) : undefined;
+  checkPracticeTopUp(data, sponsorAddress, vault, units);
+  const simulated = await withTimeout(
+    client.core.simulateTransaction({ transaction: bytes, include: { balanceChanges: true } } as never),
+    BUILD_TIMEOUT_MS,
+    "check the practice top-up",
+  );
+  const result = simulated as { $kind: string; Transaction?: { balanceChanges?: { coinType: string; address: string; amount: string }[] } };
+  if (result.$kind !== "Transaction" || !result.Transaction?.balanceChanges) throw new Error("Bursr couldn't add the practice money.", { cause: new Error("its simulation failed or showed no balance changes.") });
+  checkPracticeBalanceChanges(result.Transaction.balanceChanges, sponsorAddress, vault, units);
+
+  // Reserved, each with a compare-and-set: the business's caps, today's shared allowance, and the network fee.
+  await reservePracticeTopUp(db, orderId, units, now);
+  let releaseGlobal: (() => Promise<void>) | null = null;
+  let hold: SuiFeeHold | null = null;
+  const giveBack = async () => {
+    hold?.release();
+    await releaseGlobal?.();
+    await releasePracticeTopUp(db, orderId);
+  };
   let signature: string;
   try {
+    releaseGlobal = await reservePracticeGlobal(db, units, now);
+    hold = await budgetCheck(db, "sweep", BigInt(data.gasData.budget!), now);
     signature = (await sponsor.signTransaction(bytes)).signature;
   } catch (err) {
-    hold?.release();
+    await giveBack();
     throw err;
   }
+  const feeHold = hold;
+  let state: "ready" | "sent" | "discarded" = "ready";
   return {
     digest: TransactionDataBuilder.getDigestFromBytes(bytes),
     maxEpoch: maxEpochOf(bytes),
     async send() {
+      if (state !== "ready") throw new Error("This practice top-up was already sent or set aside.");
+      state = "sent";
       let sent: unknown;
       try {
         sent = await executeSigned(bytes, [signature], { client });
@@ -1221,8 +1557,13 @@ export async function preparePracticeTopUp(vaultId: string, units: bigint, optio
         sent = err;
         throw err;
       } finally {
-        if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
+        await countSweepFee(db, sponsorChargeOf(sent, bytes), feeHold);
       }
+    },
+    async discard() {
+      if (state !== "ready") return;
+      state = "discarded";
+      await giveBack();
     },
   };
 }

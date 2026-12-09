@@ -59,6 +59,16 @@ export function suiUsdcToken(): PayoutToken {
   return { assetId: suiNetwork().usdcType, symbol: "USDC", chain: "sui", decimals: 6 };
 }
 
+/**
+ * True only where Sui naira practice runs (M5 Task 6, lib/sui-practice.ts): the live Sui edition (BURSAR_MODE=live,
+ * BURSR_CHAIN=sui) on Sui testnet, with LINQ_MODE not live. Read from env (isSuiEdition() refuses mainnet until the
+ * mainnet switch). Here, with no other imports, so lib/sui.ts can check it too.
+ */
+export function suiNairaPractice(): boolean {
+  const env = readEnv();
+  return env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui" && env.SUI_NETWORK === "testnet" && env.LINQ_MODE !== "live";
+}
+
 /** True in the live Sui edition. Throws there if SUI_NETWORK isn't testnet (see suiNetwork). */
 export function isSuiEdition(): boolean {
   const env = readEnv();

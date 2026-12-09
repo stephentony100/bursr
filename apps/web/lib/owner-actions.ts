@@ -21,6 +21,7 @@ import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
 import { keptNairaQuote, withSuiFeeDestination } from "./sui-naira";
+import { bursrOwnSuiAddressProblem } from "./sui-practice";
 
 // Everything that changes the owner's rules or payees. Each function needs an
 // OwnerSession (lib/owner.ts), and the session must belong to the business's
@@ -148,7 +149,7 @@ function cleanPayout(rules: Rules, payout: Payout): Payout {
   if (!rules.payoutTokens.some((t) => t.assetId === p.token.assetId) && !isNairaPayout(p)) {
     throw new Error(`${p.token.symbol} on ${p.token.chain} is not one of the tokens the rules allow.`);
   }
-  const problem = addressProblem(p.token.chain, p.address);
+  const problem = addressProblem(p.token.chain, p.address) ?? bursrOwnSuiAddressProblem(p.token.chain, p.address);
   if (problem) throw new Error(problem);
   if (p.memo?.trim() && !isNairaPayout(p) && !memoAllowed(rules.treasury)) throw new Error(NO_MEMO_ON_SUI);
   return { ...p, address: normaliseAddress(p.address), memo: p.memo?.trim() || null };

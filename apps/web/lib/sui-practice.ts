@@ -4,6 +4,7 @@ import { readEnv } from "./env";
 import { isSuiPracticeOrderId } from "./ramp";
 import { sponsorKeypair } from "./sui";
 import { linqOutcome } from "./sui-naira";
+import { suiNairaPractice } from "./sui-network";
 
 // Practice for naira on the Sui test network (M5 Task 6): every naira screen works without real money.
 // - The money side is real test USDC: the vault pays naira payouts and cash-outs to Bursr's testnet stand-in for
@@ -12,14 +13,7 @@ import { linqOutcome } from "./sui-naira";
 // Used only when the live Sui edition runs on testnet and Linq isn't live (suiNairaPractice). Mainnet never uses it;
 // the NEAR and Stellar editions and the dry-run practice mode (BURSAR_MODE=dry-run) never come here.
 
-/**
- * True only where Sui naira practice runs: the live Sui edition (BURSAR_MODE=live, BURSR_CHAIN=sui) on Sui testnet,
- * with LINQ_MODE not live. Read from env (isSuiEdition() refuses mainnet until the mainnet switch).
- */
-export function suiNairaPractice(): boolean {
-  const env = readEnv();
-  return env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui" && env.SUI_NETWORK === "testnet" && env.LINQ_MODE !== "live";
-}
+export { suiNairaPractice };
 
 /**
  * Where practice naira payouts and cash-outs are paid on testnet: SUI_PRACTICE_LINQ_ADDRESS when set (a public Sui
@@ -30,6 +24,24 @@ export function suiPracticeLinqAddress(): string {
   const set = readEnv().SUI_PRACTICE_LINQ_ADDRESS;
   if (set && isValidSuiAddress(set)) return normalizeSuiAddress(set);
   return normalizeSuiAddress(sponsorKeypair().toSuiAddress());
+}
+
+/**
+ * Words when `address` (on Sui) is one of Bursr's own: its sponsor, or the practice stand-in for Linq. Nobody is paid
+ * there (the stand-in is where practice payouts go; the sponsor funds practice and pays fees). Null otherwise.
+ */
+export function bursrOwnSuiAddressProblem(chain: string, address: string): string | null {
+  if (chain !== "sui" || !isValidSuiAddress(address)) return null;
+  const a = normalizeSuiAddress(address);
+  const own: string[] = [];
+  const standIn = readEnv().SUI_PRACTICE_LINQ_ADDRESS;
+  if (standIn && isValidSuiAddress(standIn)) own.push(normalizeSuiAddress(standIn));
+  try {
+    own.push(normalizeSuiAddress(sponsorKeypair().toSuiAddress()));
+  } catch {
+    /* no sponsor set here */
+  }
+  return own.includes(a) ? "That address belongs to Bursr, not to them. Use the person's own Sui address." : null;
 }
 
 /**

@@ -14,7 +14,7 @@ import type { PrismaClient } from "./generated/prisma/client";
 const SCOPED = new Set(["Payee", "Invoice", "Plan", "PlanItem", "AccountAction", "AuditEvent", "TelegramMessage", "PayeeInvite", "ChatMessage", "RampOrder", "RampCustomer"]);
 const BY_ID = new Set(["Business", "AgentAccount"]);
 /** Settings shared by every business (the Telegram bot's own name). */
-const GLOBAL_SETTINGS = new Set(["telegram_bot_username"]);
+const GLOBAL_SETTINGS = new Set(["telegram_bot_username", "sui_practice_topups_today"]);
 
 const READS = new Set(["findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "findMany", "count", "aggregate", "groupBy"]);
 const WRITES_WHERE = new Set(["update", "updateMany", "updateManyAndReturn", "delete", "deleteMany"]);
