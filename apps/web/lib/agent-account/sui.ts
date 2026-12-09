@@ -10,6 +10,7 @@ import { rescale, USD_DECIMALS } from "../money";
 import { addDays, localDay } from "../schedule";
 import { getBusiness } from "../store";
 import {
+  buildAgentFreezeSponsored,
   buildAgentSponsored,
   executeSigned,
   isRejection,
@@ -21,8 +22,10 @@ import {
   sponsorChargeOf,
   suiClient,
   SUI_FEE_BUDGET_USED_UP,
+  SUI_SPONSOR_BUSY_AGENT,
   SuiFeeBudgetUsedUp,
   SuiOutcomeUnknown,
+  SuiSponsorBusy,
   SuiVaultRefusal,
   sweepIntoVault,
   transactionStatus,
@@ -162,11 +165,14 @@ export function oneClickOutcome(s: StatusResponse): Outcome {
   const deliveredTo = req?.recipient && req.destinationAsset ? { deliveredTo: { recipient: req.recipient, asset: req.destinationAsset } } : {};
   switch (s.status) {
     case "SUCCESS": {
-      const hash = s.swapDetails?.destinationChainTxHashes?.[0]?.hash;
+      const dest = s.swapDetails?.destinationChainTxHashes?.[0];
+      const hash = dest?.hash;
+      const url = hash ? httpsUrl(dest?.explorerUrl) : null;
       const out = s.swapDetails?.amountOut;
       return {
         state: "done",
         ...(hash ? { txHash: hash } : {}),
+        ...(url ? { txUrl: url } : {}),
         ...(out !== undefined && /^\d+$/.test(out) ? { amountOut: BigInt(out) } : {}),
         ...deliveredTo,
       };
@@ -180,6 +186,17 @@ export function oneClickOutcome(s: StatusResponse): Outcome {
       return { state: "refunded", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...deliveredTo };
     default:
       return { state: "pending", reason: s.status, ...deliveredTo };
+  }
+}
+
+/** The link as given when it is a well-formed https URL (no other scheme, so never a `javascript:` link), else null. */
+export function httpsUrl(raw: string | undefined | null): string | null {
+  if (!raw || raw.length > 2048) return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname ? u.href : null;
+  } catch {
+    return null;
   }
 }
 
@@ -274,6 +291,13 @@ export class SuiVaultAccount implements AgentAccount {
     return refused("network_fee_allowance_used_up", "request", SUI_FEE_BUDGET_USED_UP, retryAt);
   }
 
+  /** Bursr's sponsor is past its daily ceiling across every business: nothing was sent; try again when the next UTC day starts. */
+  private sponsorBusy(): ActionOutcome {
+    const now = new Date();
+    const retryAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 1));
+    return refused("network_fee_allowance_used_up", "request", SUI_SPONSOR_BUSY_AGENT, retryAt);
+  }
+
   /** What sending cost the sponsor, counted against the business's allowance. Never throws: a lost count must not turn a payment into "not paid". */
   private async countFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold): Promise<void> {
     try {
@@ -286,6 +310,7 @@ export class SuiVaultAccount implements AgentAccount {
   /**
    * The agent's emergency stop: vault::freeze_payments<USDC>(vault), sent by the agent with Bursr's sponsor paying the
    * fee (the agent may freeze, never unfreeze: vault.move). Throws when it can't, or when the network didn't confirm it.
+   * A safety action: never refused for the business's fee allowance or the sponsor's ceiling, but its spend is counted.
    */
   async freezePayments(): Promise<void> {
     const db = this.cfg.db;
@@ -295,7 +320,7 @@ export class SuiVaultAccount implements AgentAccount {
     const { packageId, usdcType } = suiNetwork();
     const tx = new Transaction();
     tx.moveCall({ target: `${packageId}::vault::freeze_payments`, typeArguments: [usdcType], arguments: [tx.object(this.cfg.vaultId)] });
-    const built = await buildAgentSponsored(tx, agent.toSuiAddress(), db, { client: this.cfg.client, sponsor: this.cfg.sponsor });
+    const built = await buildAgentFreezeSponsored(tx, agent.toSuiAddress(), db, { client: this.cfg.client, sponsor: this.cfg.sponsor });
     let sending = false;
     let result: unknown = undefined;
     try {
@@ -332,6 +357,7 @@ export class SuiVaultAccount implements AgentAccount {
     } catch (e) {
       // Nothing was signed or held.
       if (e instanceof SuiVaultRefusal) return this.vaultRefused(e, key);
+      if (e instanceof SuiSponsorBusy) return this.sponsorBusy();
       if (e instanceof SuiFeeBudgetUsedUp) return this.feeUsedUp(db);
       return this.notSent(e);
     }

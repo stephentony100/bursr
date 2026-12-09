@@ -659,6 +659,9 @@ export async function payItem(
     if (!verdict.ok) {
       // A price that ran out paid nothing (the vault just said its key is unused): the next try gets a new key and price.
       if (verdict.kind === "expired") return stop({ kind: "transient", message: `${verdict.reason} I'll get a new price and try again.`, definite: true, soon: !reused });
+      // The exchange fee is more than their order's headroom (small payments to chains with a flat withdrawal fee, e.g.
+      // USDT on Tron): the owner can pay it at a fresh price (lib/sui-owner.ts pay_crosschain_owner).
+      if (verdict.kind === "over_max") return waitForOwner(db, item, "over_max", `${verdict.reason} Pay it yourself.`);
       return stop({ kind: "final", message: verdict.reason });
     }
     const costUsd = rescale(live.amountIn, usdc.decimals, USD_DECIMALS);
@@ -1108,8 +1111,9 @@ async function alreadyPaidForPeriod(
     : null;
   if (!paid) {
     // Through 1Click, this week's payment went out and came back (refunded, or this item's own earlier try): the vault
-    // counts that week as paid, so the agent can't pay it again. (Paying a refunded week through a fresh checked quote
-    // is a mainnet-milestone follow-up.)
+    // counts that week as paid, so the agent can't pay it again. The owner can: "Pay it yourself" gets a fresh, checked
+    // quote and pays it with owner_pay_order, which takes a marked period from the owner (lib/sui-owner.ts
+    // pay_crosschain_owner; for naira, pay_naira_owner).
     const cameBack = item.payPeriod
       ? await db.planItem.findFirst({
           where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id, references: { contains: ONECLICK_REF } }, { id: item.id, references: { contains: LINQ_REF } }] },
@@ -1121,7 +1125,7 @@ async function alreadyPaidForPeriod(
         db,
         item,
         "past",
-        `The money for this ${period} came back because the exchange service couldn't deliver it. The agent can't pay this ${period} again: pay them another way, then mark it paid.`,
+        `The money for this ${period} came back because the exchange service couldn't deliver it. The agent can't pay this ${period} again. Pay it yourself.`,
       );
     }
     // Which: the wallet's own record of their order says whether exactly this period, or a later one, was paid.
@@ -1190,7 +1194,7 @@ export async function refreshLivePayments(db: PrismaClient, account: AgentAccoun
 /** Where one sent payment stands now, recorded on it (refreshLivePayments). Throws when the account can't be read. */
 async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<ReturnType<PrismaClient["planItem"]["findMany"]>>[number]) {
   const refs = JSON.parse(i.references) as string[];
-  const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith("tx:"));
+  const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith(TX_REF) && !r.startsWith(TX_URL_REF));
   const last = ids.at(-1);
   if (!last) return;
   let o: Outcome;
@@ -1233,9 +1237,17 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
       payReason,
       networkFee,
       amountReceived: o.amountOut !== undefined ? o.amountOut.toString() : i.amountReceived,
-      references: JSON.stringify(o.txHash ? [...refs, `tx:${o.txHash}`] : refs),
+      references: JSON.stringify(withTxRefs(refs, o)),
     },
   });
+}
+
+/** The payee-side transaction as references: `tx:<hash>`, and its explorer link `txurl:<https url>` when 1Click gave one. */
+const TX_REF = "tx:";
+export const TX_URL_REF = "txurl:";
+function withTxRefs(refs: string[], o: Pick<Outcome, "txHash" | "txUrl">): string[] {
+  if (!o.txHash) return refs;
+  return [...refs, `${TX_REF}${o.txHash}`, ...(o.txUrl && o.txUrl.startsWith("https://") ? [`${TX_URL_REF}${o.txUrl}`] : [])];
 }
 
 /** PlanItem.payCode of a payment 1Click delivered somewhere other than the saved details (lib/agent/engine.ts says it its own way). */
@@ -1260,7 +1272,7 @@ async function stopForDeliveryMismatch(
       payCode: DELIVERY_MISMATCH,
       payReason: `The exchange service sent this to different details than the ones saved for ${item.payeeName}. I paused all payments.`,
       retryAt: null,
-      references: JSON.stringify(o.txHash ? [...refs, `tx:${o.txHash}`] : refs),
+      references: JSON.stringify(withTxRefs(refs, o)),
     },
   });
   let walletFrozen = false;

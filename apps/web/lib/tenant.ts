@@ -13,8 +13,11 @@ import type { PrismaClient } from "./generated/prisma/client";
 
 const SCOPED = new Set(["Payee", "Invoice", "Plan", "PlanItem", "AccountAction", "AuditEvent", "TelegramMessage", "PayeeInvite", "ChatMessage", "RampOrder", "RampCustomer"]);
 const BY_ID = new Set(["Business", "AgentAccount"]);
-/** Settings shared by every business (the Telegram bot's own name). */
-const GLOBAL_SETTINGS = new Set(["telegram_bot_username", "sui_practice_topups_today"]);
+/** Settings shared by every business (the Telegram bot's own name, Sui's shared daily allowances). */
+const GLOBAL_SETTINGS = new Set(["telegram_bot_username", "sui_practice_topups_today", "sui_sponsor_spent_today"]);
+/** Settings shared by every business, by prefix: one per sign-in (Sui: one new wallet a day per passkey address). */
+const GLOBAL_PREFIXES = ["sui_wallet_created:"];
+const isGlobalSetting = (k: string) => GLOBAL_SETTINGS.has(k) || GLOBAL_PREFIXES.some((p) => k.startsWith(p));
 
 const READS = new Set(["findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "findMany", "count", "aggregate", "groupBy"]);
 const WRITES_WHERE = new Set(["update", "updateMany", "updateManyAndReturn", "delete", "deleteMany"]);
@@ -37,7 +40,7 @@ function stampItems(data: Record<string, unknown>, businessId: string) {
 
 function settingKey(key: unknown, businessId: string): unknown {
   if (businessId === "main") return key;
-  const one = (k: string) => (GLOBAL_SETTINGS.has(k) || k.startsWith(`${businessId}:`) ? k : `${businessId}:${k}`);
+  const one = (k: string) => (isGlobalSetting(k) || k.startsWith(`${businessId}:`) ? k : `${businessId}:${k}`);
   if (typeof key === "string") return one(key);
   if (key && typeof key === "object" && Array.isArray((key as { in?: unknown }).in)) return { ...(key as object), in: (key as { in: string[] }).in.map(one) };
   return key;

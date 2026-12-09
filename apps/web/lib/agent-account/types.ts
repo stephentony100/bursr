@@ -27,6 +27,8 @@ export interface Outcome {
   amountOut?: bigint;
   /** Transaction on the payee's chain (or the NEAR tx), when known. */
   txHash?: string;
+  /** A link to that transaction on its chain's explorer, as the service reported it: https only (Sui, through 1Click). */
+  txUrl?: string;
   reason?: string;
   /**
    * Sui, through 1Click: where the swap delivers, as 1Click reports the original request (status quoteResponse). lib/pay.ts

@@ -15,8 +15,10 @@ import { passkeyConfig } from "./passkey";
 import { payeeDiff } from "./stellar-vault";
 import { getAccountRecord, getBusiness, getPayee, listPayees } from "./store";
 import {
+  buildOwnerFreezeSponsored,
   buildSponsored,
   checkOutcome,
+  claimWalletCreation,
   executeSigned,
   maxEpochOf,
   neverHappened,
@@ -25,11 +27,19 @@ import {
   readVaultOrders,
   recordSponsorSpend,
   sponsorChargeOf,
+  releaseWalletCreation,
+  SUI_ONE_WALLET_A_DAY,
+  SUI_OWNER_FEE_USED_UP,
+  SUI_SPONSOR_BUSY,
+  SuiFeeBudgetUsedUp,
   SuiFeeTooHigh,
   SuiOutcomeUnknown,
+  SuiSponsorBusy,
   SuiVaultRefusal,
   vaultKeyUsed,
+  walletCreatedToday,
   type SuiExecuted,
+  type SuiFeeHold,
   type SuiVaultState,
 } from "./sui";
 import { isRateLimited, LinqError } from "./linq";
@@ -76,8 +86,13 @@ import {
   type SuiChainState,
 } from "./sui-state";
 import {
+  crossCameBackMarked,
   claimOwnerPay,
   markOwnerPaySending,
+  savedOwnerLive,
+  withCrossCameBack,
+  withOwnerLive,
+  type OwnerLiveQuote,
   OWNER_CLAIM_GRACE_MS,
   ownerAlreadyPaidRef,
   ownerPayKey,
@@ -87,7 +102,10 @@ import {
   settleOwnerPays,
   type SuiOwnerPayKind,
 } from "./sui-owner-pay";
-import { isSuiOwnerCode, isSuiOwnerPayingCode, suiOwnerCode } from "./sui-route";
+import { checkSuiCrossQuote, isSuiOwnerCode, isSuiOwnerPayingCode, sameAddressOn, SUI_NEEDS_MEMO, SUI_QUOTE_MARGIN_MS, suiOwnerCode } from "./sui-route";
+import { liveQuoteFromSui, ONECLICK_MAINNET_ONLY, ONECLICK_REF, onSuiMainnet } from "./oneclick";
+import { amountOutFor } from "./quotes";
+import { chainName } from "./tokens";
 import { checkNairaRate, formatNaira, nairaCeilingUnits, nairaQuote, nairaToUsdMicros, paysInNaira, rateWords, suiNairaRate } from "./naira-pay";
 import { SUI_VAULT_ERRORS, suiPaymentKey, suiPeriodFor, suiPeriodIndex, suiPersonKey, suiVaultLimits } from "./sui-vault";
 import { SUI_SETUP_STILL_PENDING, SUI_UNRECORDED } from "./sui-words";
@@ -119,9 +137,16 @@ import { trustSignedPayees } from "./trust";
 //   a restart and is finished by the next owner action once the network
 //   confirms. If the setup's last valid epoch has passed without it landing,
 //   it is cleared and setup can start again.
-// - Bursr pays each approval's network fee. What it cost counts toward the
-//   business's daily fee allowance (lib/sui.ts), but the owner's own approvals
-//   are never refused by it.
+// - Bursr pays each approval's network fee, from the business's own daily
+//   allowance for owner approvals (0.5 SUI, SUI_DAILY_OWNER_FEE_BUDGET) and
+//   within the sponsor's ceiling across every business (lib/sui.ts): held when
+//   the approval is prepared, recorded when it is sent, released when it never
+//   is. Past the allowance the owner is told to try again tomorrow, past the
+//   ceiling that Bursr is busy. Pausing payments (agent_freeze) is never
+//   refused, but still counted.
+// - A sign-in (passkey address) creates at most one wallet a UTC day: checked
+//   when setup is prepared, claimed with a compare-and-set right before it is
+//   sent, and given back if it certainly created nothing.
 
 export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | SuiOwnerPayKind | "rate_update" | "cash_out";
 
@@ -157,6 +182,7 @@ const WORDS: Record<SuiOwnerKind, string> = {
   pay_order_owner: "You paid a week or month yourself",
   pay_owner: "You paid someone yourself",
   pay_naira_owner: "You paid someone in naira yourself",
+  pay_crosschain_owner: "You paid a week or month yourself, on another chain",
   rate_update: "You let the agent pay someone's naira pay at today's rate",
   cash_out: "You cashed out to your bank",
 };
@@ -199,6 +225,8 @@ interface OwnerPay {
   attempts: number;
   /** pay_naira_owner: the naira order it pays (`to` is its deposit address), checked again right before sending (Linq is asked too). */
   naira?: { requestedAt: string; bankCode: string; accountNumber: string; linqOrderId: string | null };
+  /** pay_crosschain_owner: 1Click's quote it pays (`to` is its deposit address): its deadline, and who and what it delivers to. */
+  cross?: { deadline: string; recipient: string; assetId: string };
 }
 
 interface Pending {
@@ -225,6 +253,8 @@ interface Pending {
   sent?: boolean;
   /** Claimed by a submit that hasn't finished: no other submit may use it. */
   inFlight?: boolean;
+  /** The owner's fee allowance (and the sponsor's ceiling) held for this approval until it is sent or dropped. */
+  hold?: SuiFeeHold;
 }
 
 // Prepared approvals, by correlation id, for the few minutes they are valid.
@@ -234,9 +264,15 @@ const preparingSetup = new Set<string>();
 // A settle running for an owner: a second caller joins it instead of settling again.
 const settling = new Map<string, Promise<"none" | "done" | "failed" | "unknown">>();
 
+/** Forgets an approval, freeing the fee allowance it held (a no-op once its spend was recorded). */
+function dropPending(id: string) {
+  pending.get(id)?.hold?.release();
+  pending.delete(id);
+}
+
 let sweeper: ReturnType<typeof setInterval> | null = null;
 function forgetExpired(now = Date.now()) {
-  for (const [id, e] of pending) if (e.expiresAt < now && !e.inFlight) pending.delete(id);
+  for (const [id, e] of pending) if (e.expiresAt < now && !e.inFlight) dropPending(id);
   if (!sweeper) {
     sweeper = setInterval(() => forgetExpired(), 60_000);
     sweeper.unref?.();
@@ -400,11 +436,17 @@ async function saveRulesState(db: PrismaClient, entry: Pending) {
   });
 }
 
-/** Builds and sponsors; a fee over the ceiling becomes plain words for this kind of approval. `keepPaid`: a key already used stays a SuiVaultRefusal. */
-async function sponsor(tx: Transaction, sender: string, tooBig: string, { keepPaid = false }: { keepPaid?: boolean } = {}) {
+/**
+ * Builds and sponsors from the business's own daily allowance for owner approvals (pausing payments from none: it is
+ * never refused); a fee over the ceiling, or an allowance used up, becomes plain words for this kind of approval.
+ * `keepPaid`: a key already used stays a SuiVaultRefusal.
+ */
+async function sponsor(db: PrismaClient, kind: SuiOwnerKind, tx: Transaction, sender: string, tooBig: string, { keepPaid = false }: { keepPaid?: boolean } = {}) {
   try {
-    return await buildSponsored(tx, sender);
+    return kind === "agent_freeze" ? await buildOwnerFreezeSponsored(tx, sender, db) : await buildSponsored(tx, sender, db);
   } catch (e) {
+    if (e instanceof SuiSponsorBusy) throw new Error(SUI_SPONSOR_BUSY);
+    if (e instanceof SuiFeeBudgetUsedUp) throw new Error(SUI_OWNER_FEE_USED_UP);
     if (e instanceof SuiFeeTooHigh) throw new Error(tooBig);
     if (e instanceof SuiVaultRefusal && keepPaid && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) throw e;
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
@@ -705,6 +747,126 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   };
 }
 
+// --- "Pay it yourself" on another chain, through NEAR Intents (mainnet only) ------------------
+
+/**
+ * The most the owner's approval pays 1Click on top of the person's pay: 10%. The owner isn't bound by the standing
+ * order's 3% headroom (owner_pay_order takes any amount), but a quote far above the pay is never signed.
+ */
+const OWNER_CROSS_MAX_PCT = 10n;
+
+/**
+ * Bursr's record that this period's earlier payment to them through 1Click came back (lib/pay.ts alreadyPaidForPeriod
+ * reads the same): a refunded payment for that person and period, this item's own 1Click reference, or the mark it
+ * was given the first time either was seen here (a claim clears the item's references, so the mark is what lasts).
+ */
+async function crossCameBack(db: PrismaClient, item: ItemRow): Promise<boolean> {
+  if (crossCameBackMarked(item.quote)) return true;
+  const own = (JSON.parse(item.references) as string[]).some((r) => r.startsWith(ONECLICK_REF));
+  const refunded =
+    own ||
+    (item.payPeriod
+      ? (await db.planItem.count({ where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: "refunded", references: { contains: ONECLICK_REF } } })) > 0
+      : false);
+  if (!refunded) return false;
+  await db.planItem.updateMany({ where: { id: item.id, quote: item.quote }, data: { quote: withCrossCameBack(item.quote) } });
+  return true;
+}
+
+/**
+ * "Pay it yourself" for regular pay to someone on another chain (lib/sui-owner-pay.ts pay_crosschain_owner): a fresh,
+ * live 1Click quote for exactly their pay in their token to their saved address, checked like the agent's (1Click's
+ * echo names their saved address and token, delivers the full amount, refunds to the vault on Sui, deposits on Sui to a
+ * valid address with no memo, over https, and still has time), then owner_pay_order of its price to the deposit
+ * address. That marks the week or month on their standing order, and the vault takes it even when the period is already
+ * marked: Bursr allows that only when its own record says the earlier payment came back. Mainnet only.
+ */
+async function crossPayCalls(db: PrismaClient, tx: Transaction, vault: TransactionArgument, vaultId: string, itemId: string | undefined) {
+  // 1Click has no testnet, and a live quote hands out a real deposit address.
+  if (!onSuiMainnet()) throw new Error(ONECLICK_MAINNET_ONLY);
+  const item = await parkedItem(db, "pay_crosschain_owner", itemId);
+  const payout = await payoutNow(db, item, new Date());
+  if (payout.token.chain === "sui" || isNairaPayout(payout)) throw new Error(WRONG_APPROVAL);
+  if (payout.memo?.trim()) throw new Error(SUI_NEEDS_MEMO);
+  const every: "week" | "month" = item.payPeriod && /^\d{4}-\d{2}$/.test(item.payPeriod) ? "month" : "week";
+  // A refunded twin isn't "on its way" (sent, delivered, paying or tried), so it never blocks this.
+  await assertNoTwin(db, item, true);
+
+  let period: number;
+  try {
+    period = suiPeriodIndex(every, item.payPeriod!);
+  } catch {
+    throw new Error("Bursr can't tell which week or month this pays for, so it can't be paid this way.");
+  }
+  const chain = await readVault(vaultId);
+  if (period > suiPeriodFor(every, Date.now(), chain.tzShifted)) throw new Error(`That ${every} hasn't started yet. You can pay it once it starts.`);
+  if (!chain.ordersTable) throw new Error("Bursr couldn't read your wallet's standing orders. Try again in a moment.");
+  const order = (await readVaultOrderRecords(chain.ordersTable, [item.payeeId]))[item.payeeId];
+  if (!order) throw new Error(`Your wallet doesn't have ${item.payeeName}'s regular pay yet. Confirm your changes first, then pay it.`);
+  if (order.kind !== (every === "week" ? 0 : 1)) throw new Error(`${item.payeeName}'s regular pay on your wallet isn't paid by the ${every} any more. Confirm your changes first.`);
+  // The vault shows exactly this period paid: only when that payment came back (refunded through 1Click) is it paid again.
+  if (order.paid && order.lastPeriod === period && !(await crossCameBack(db, item))) throw new Error(`Already paid for that ${every}.`);
+
+  const usdc = suiUsdcToken();
+  const amountOut = amountOutFor(BigInt(item.amountUsd), payout.token);
+  const pay = rescale(BigInt(item.amountUsd), USD_DECIMALS, usdc.decimals);
+  if (amountOut <= 0n || pay <= 0n) throw new Error("This payment has no amount, so there's nothing to pay.");
+  const now = new Date();
+  const q = await liveQuoteFromSui({ payout, amountOut, refundTo: vaultId }, now);
+  if (!q.ok) throw new Error(q.reason === ONECLICK_MAINNET_ONLY ? q.reason : "The exchange service couldn't give a price just now, so nothing was sent. Try again in a minute.");
+  const quote = q.quote;
+  const bound = (pay * (100n + OWNER_CROSS_MAX_PCT) + 99n) / 100n;
+  const verdict = checkSuiCrossQuote({ quote, payout, amountOut, max: bound, capUnits: bound, refundTo: vaultId, now });
+  if (!verdict.ok) {
+    if (verdict.kind === "over_max" || verdict.kind === "over_cap") {
+      throw new Error(`With the exchange fee this costs ${usdText(quote.amountIn)}, more than ${OWNER_CROSS_MAX_PCT}% over their pay, so nothing was sent. Try again later.`);
+    }
+    throw new Error(verdict.kind === "expired" ? "The exchange service's price ran out before it could be paid. Press Pay it yourself again." : verdict.reason);
+  }
+  if (quote.amountIn > chain.balance) throw new Error(`Your Bursr wallet holds ${usdText(chain.balance)}, less than this payment with the exchange fee (${usdText(quote.amountIn)}). Add money first.`);
+
+  const key = ownerPayKey(item.id, item.attempts);
+  const to = normalizeSuiAddress(quote.depositAddress);
+  // owner_pay_order<USDC>(vault, clock, key, person, period, to, amount): to 1Click's deposit address, its price.
+  vaultCall(tx, "owner_pay_order", [
+    vault,
+    tx.object.clock(),
+    tx.pure.vector("u8", Array.from(suiPaymentKey(key))),
+    person(tx, item.payeeId),
+    tx.pure.u64(period),
+    tx.pure.address(to),
+    tx.pure.u64(quote.amountIn),
+  ]);
+  const live: OwnerLiveQuote = {
+    key,
+    depositAddress: to,
+    amountIn: quote.amountIn.toString(),
+    amountOut: quote.amountOut.toString(),
+    deadline: quote.deadline,
+    recipient: quote.echo!.recipient!,
+    assetId: quote.echo!.destinationAsset!,
+    correlationId: quote.correlationId,
+    signature: quote.signature,
+    timestamp: quote.timestamp,
+    raw: quote.raw,
+  };
+  const fee = quote.amountIn > pay ? quote.amountIn - pay : 0n;
+  const where = `${payout.token.symbol} on ${chainName(payout.token.chain)}`;
+  return {
+    itemId: item.id,
+    parkedCode: item.payCode!,
+    parkedRetryAt: item.retryAt,
+    attempts: item.attempts,
+    to,
+    cross: { deadline: quote.deadline, recipient: live.recipient, assetId: live.assetId },
+    live,
+    summary:
+      `Pay ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))} in ${where} for ${periodWords(every, item.payPeriod!)}, through NEAR Intents: ` +
+      `${usdText(quote.amountIn)} from your Bursr wallet${fee > 0n ? `, including up to ${usdText(fee)} exchange fee so they get the full amount` : ""}. ` +
+      `Anything not needed comes back to your wallet. ${FEE_WORDS}`,
+  };
+}
+
 // --- "Pay it": naira pay at today's rate ----------------------------------------------------
 
 /** A "Pay it" approval: the new order, and everything that must still be as it was when it is sent (readyForRate). */
@@ -935,7 +1097,7 @@ export async function prepareSuiOwnerTx(
     }
     const prepared = await prepareOwnerTx(db, owner, address, kind, opts);
     // Only the newest setup approval stays usable, so two can never both be sent.
-    for (const [id, e] of pending) if (e.kind === "vault_create" && e.ownerId === owner.accountId && id !== prepared.correlationId) pending.delete(id);
+    for (const [id, e] of pending) if (e.kind === "vault_create" && e.ownerId === owner.accountId && id !== prepared.correlationId) dropPending(id);
     return prepared;
   } finally {
     preparingSetup.delete(owner.accountId);
@@ -958,11 +1120,15 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
-  let pay: (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; setup?: boolean; businessId?: string; credit?: bigint; fee?: SuiFeeRecord }) | null = null;
+  let pay:
+    | (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; cross?: OwnerPay["cross"]; live?: OwnerLiveQuote; setup?: boolean; businessId?: string; credit?: bigint; fee?: SuiFeeRecord })
+    | null = null;
   let cash: Awaited<ReturnType<typeof cashOutCalls>> | null = null;
 
   if (kind === "vault_create") {
     if (record) throw new Error("This business already has a Bursr wallet.");
+    // One new wallet a (UTC) day per sign-in: said before the owner signs anything (claimed right before sending).
+    if (await walletCreatedToday(db, address)) throw new Error(SUI_ONE_WALLET_A_DAY);
     dataKey(); // fail before the owner signs if the agent's key couldn't be stored
     const want = (await desiredSuiState(db))!;
     const limits = suiVaultLimits(want.policy);
@@ -1017,6 +1183,10 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       // Only the item's id comes from the browser: what is paid, to whom and for which week, is Bursr's record.
       pay = await payCalls(db, tx, vault, vaultId, kind, opts.itemId);
       summary = pay.summary;
+    } else if (kind === "pay_crosschain_owner") {
+      // Only the item's id comes from the browser: the quote, its checks and the week are Bursr's own.
+      pay = await crossPayCalls(db, tx, vault, vaultId, opts.itemId);
+      summary = pay.summary;
     } else if (kind === "pay_naira_owner") {
       // Only the item's id comes from the browser: the naira order, its amount and Bursr's fee are made here.
       pay = await nairaPayCalls(db, tx, vault, vaultId, opts.itemId, owner);
@@ -1039,7 +1209,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
 
   let built: Awaited<ReturnType<typeof sponsor>>;
   try {
-    built = await sponsor(tx, address, tooBig, { keepPaid: pay !== null || cash !== null });
+    built = await sponsor(db, kind, tx, address, tooBig, { keepPaid: pay !== null || cash !== null });
   } catch (e) {
     if (cash && e instanceof SuiVaultRefusal) {
       // The cash-out's key was used already: an earlier approval of it went through. Recorded once, never sent again.
@@ -1052,53 +1222,76 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     if (code) await recordOwnerPaid(db, pay.itemId, code, ownerAlreadyPaidRef(pay.itemId, pay.attempts), { actor: owner.accountId, digest: e.digest });
     throw new Error(ALREADY_PAID_NOW);
   }
-  // A cash-out's approval never outlives the time its naira order can still take the money.
-  const expiresAt = cash ? Math.min(Date.now() + APPROVAL_MS, cash.sendBy) : Date.now() + APPROVAL_MS;
-  if (cash) {
-    const maxEpoch = maxEpochOf(built.bytes);
-    if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
-    // Claimed only now, by this approval: of two approvals prepared at once one holds it.
-    const claimRef = await claimSuiCashOut(db, cash.orderId, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
-    if (!claimRef) throw new Error("This cash-out is already waiting for your approval. Finish or cancel that one first, or wait a moment.");
-    // The one-time setup fee in this approval is claimed with it: if another payment took it meanwhile, this approval
-    // would charge it twice, so it is given up and the owner presses again.
-    if (cash.setup && !(await claimSuiSetupFee(db, cashOutSetupClaim(cash.orderId)))) {
-      await releaseSuiCashOut(db, cash.orderId, claimRef);
-      throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Continue again.");
-    }
-    // The fee credit this approval was built with is taken with its claim (a compare-and-set): never used twice.
-    if (cash.credit > 0n) {
-      if ((await takeSuiFeeCredit(db, cash.businessId, cashOutSetupClaim(cash.orderId), cash.credit, { exact: true })) === null) {
+  // A cash-out's approval never outlives the time its naira order can still take the money, nor a cross-chain one its price.
+  const expiresAt = cash
+    ? Math.min(Date.now() + APPROVAL_MS, cash.sendBy)
+    : pay?.cross
+      ? Math.min(Date.now() + APPROVAL_MS, Date.parse(pay.cross.deadline) - SUI_QUOTE_MARGIN_MS)
+      : Date.now() + APPROVAL_MS;
+  // Until it is in `pending`, a refusal here frees the fee allowance this approval held.
+  try {
+    if (cash) {
+      const maxEpoch = maxEpochOf(built.bytes);
+      if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
+      // Claimed only now, by this approval: of two approvals prepared at once one holds it.
+      const claimRef = await claimSuiCashOut(db, cash.orderId, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
+      if (!claimRef) throw new Error("This cash-out is already waiting for your approval. Finish or cancel that one first, or wait a moment.");
+      // The one-time setup fee in this approval is claimed with it: if another payment took it meanwhile, this approval
+      // would charge it twice, so it is given up and the owner presses again.
+      if (cash.setup && !(await claimSuiSetupFee(db, cashOutSetupClaim(cash.orderId)))) {
         await releaseSuiCashOut(db, cash.orderId, claimRef);
+        throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Continue again.");
+      }
+      // The fee credit this approval was built with is taken with its claim (a compare-and-set): never used twice.
+      if (cash.credit > 0n) {
+        if ((await takeSuiFeeCredit(db, cash.businessId, cashOutSetupClaim(cash.orderId), cash.credit, { exact: true })) === null) {
+          await releaseSuiCashOut(db, cash.orderId, claimRef);
+          throw new Error(CREDIT_CHANGED);
+        }
+        await db.rampOrder.updateMany({ where: { id: cash.orderId, status: "approving", reference: claimRef }, data: { creditUsedMicros: cash.credit.toString() } });
+      }
+      entry.cashOut = { orderId: cash.orderId, claimRef, ref: `${built.digest}@${maxEpoch}` };
+    }
+    if (pay) {
+      // Its reference must carry an expiry, so an unclear send can always be settled (neverHappened needs it).
+      const maxEpoch = maxEpochOf(built.bytes);
+      if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
+      // Claimed only now, from parked, by this approval (its correlation id is in the claim, lib/sui-owner-pay.ts): of
+      // two approvals prepared at once one holds it, and the agent's loop skips it.
+      const payingCode = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
+      if (!payingCode) throw new Error(BEING_PAID);
+      // The one-time setup fee in this approval is claimed with it: if another payment took it meanwhile, this approval
+      // would charge it twice, so it is given up and the owner presses again.
+      if (pay.setup && !(await claimSuiSetupFee(db, pay.itemId))) {
+        await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
+        throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Pay it yourself again.");
+      }
+      if (pay.credit && pay.credit > 0n && (await takeSuiFeeCredit(db, pay.businessId!, pay.itemId, pay.credit, { exact: true })) === null) {
+        await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
         throw new Error(CREDIT_CHANGED);
       }
-      await db.rampOrder.updateMany({ where: { id: cash.orderId, status: "approving", reference: claimRef }, data: { creditUsedMicros: cash.credit.toString() } });
+      // Bursr's fee in this approval, kept with its naira order: recorded as paid (and credited back if it's refunded) once it goes out.
+      if (pay.fee) await saveOwnerFee(db, pay.itemId, payingCode, pay.attempts, pay.fee);
+      // The 1Click quote this approval pays, saved on the item under the owner's key before anything is sent.
+      if (pay.live && !(await saveOwnerLive(db, pay.itemId, payingCode, pay.live))) {
+        await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
+        throw new Error(NOT_WAITING);
+      }
+      entry.pay = {
+        itemId: pay.itemId,
+        payingCode,
+        ref: `${built.digest}@${maxEpoch}`,
+        to: pay.to,
+        attempts: pay.attempts,
+        ...(pay.naira ? { naira: pay.naira } : {}),
+        ...(pay.cross ? { cross: pay.cross } : {}),
+      };
     }
-    entry.cashOut = { orderId: cash.orderId, claimRef, ref: `${built.digest}@${maxEpoch}` };
+  } catch (e) {
+    built.hold.release();
+    throw e;
   }
-  if (pay) {
-    // Its reference must carry an expiry, so an unclear send can always be settled (neverHappened needs it).
-    const maxEpoch = maxEpochOf(built.bytes);
-    if (!maxEpoch) throw new Error("Couldn't prepare this. Try again.");
-    // Claimed only now, from parked, by this approval (its correlation id is in the claim, lib/sui-owner-pay.ts): of
-    // two approvals prepared at once one holds it, and the agent's loop skips it.
-    const payingCode = await claimOwnerPay(db, pay.itemId, { code: pay.parkedCode, retryAt: pay.parkedRetryAt }, correlationId, new Date(expiresAt + OWNER_CLAIM_GRACE_MS));
-    if (!payingCode) throw new Error(BEING_PAID);
-    // The one-time setup fee in this approval is claimed with it: if another payment took it meanwhile, this approval
-    // would charge it twice, so it is given up and the owner presses again.
-    if (pay.setup && !(await claimSuiSetupFee(db, pay.itemId))) {
-      await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
-      throw new Error("Bursr's one-time setup fee was just taken with another payment. Press Pay it yourself again.");
-    }
-    if (pay.credit && pay.credit > 0n && (await takeSuiFeeCredit(db, pay.businessId!, pay.itemId, pay.credit, { exact: true })) === null) {
-      await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
-      throw new Error(CREDIT_CHANGED);
-    }
-    // Bursr's fee in this approval, kept with its naira order: recorded as paid (and credited back if it's refunded) once it goes out.
-    if (pay.fee) await saveOwnerFee(db, pay.itemId, payingCode, pay.attempts, pay.fee);
-    entry.pay = { itemId: pay.itemId, payingCode, ref: `${built.digest}@${maxEpoch}`, to: pay.to, attempts: pay.attempts, ...(pay.naira ? { naira: pay.naira } : {}) };
-  }
-  pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt });
+  pending.set(correlationId, { ...entry, bytes: built.bytes, digest: built.digest, sponsorSignature: built.sponsorSignature, expiresAt, hold: built.hold });
   return {
     correlationId,
     kind,
@@ -1121,7 +1314,7 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
   // An approval belongs to the sign-in that prepared it.
   if (!entry || entry.ownerId !== owner.accountId) throw new Error(TIMED_OUT);
   if (entry.expiresAt < Date.now() && !entry.inFlight) {
-    pending.delete(p.correlationId);
+    dropPending(p.correlationId);
     throw new Error(TIMED_OUT);
   }
   if (entry.inFlight) throw new Error("This confirmation is already on its way.");
@@ -1134,7 +1327,7 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       if (entry.kind === "vault_create") {
         const settled = await settlePendingVault(db, owner);
         if (settled === "unknown") return { state: "unknown", digest: entry.digest };
-        pending.delete(p.correlationId);
+        dropPending(p.correlationId);
         release = false;
         if (settled === "failed") throw new Error(SETUP_FAILED);
         const record = await getAccountRecord(db);
@@ -1162,7 +1355,7 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       const ready = await readyForRate(db, entry.rate);
       if (ready !== true) {
         // Nothing was sent, and this approval is gone; the payment stays with the owner.
-        pending.delete(p.correlationId);
+        dropPending(p.correlationId);
         release = false;
         throw ready;
       }
@@ -1172,7 +1365,7 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       // Still held by this approval, and its naira order still young enough to take the money; its digest goes on first.
       const ready = await markSuiCashOutSending(db, entry.cashOut.orderId, entry.cashOut.claimRef, entry.cashOut.ref);
       if (ready !== true) {
-        pending.delete(p.correlationId);
+        dropPending(p.correlationId);
         release = false;
         throw ready;
       }
@@ -1182,13 +1375,24 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
       const ready = await readyToPay(db, entry.pay);
       if (ready !== true) {
         // Nothing was sent: the payment goes back to the owner, and this approval is gone.
-        pending.delete(p.correlationId);
+        dropPending(p.correlationId);
         release = false;
         throw ready;
       }
     }
 
-    const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]), { charge: true });
+    // One new wallet a (UTC) day per sign-in: claimed right before sending, given back if it certainly made nothing.
+    let walletClaimed = false;
+    if (entry.kind === "vault_create") {
+      if (!(await claimWalletCreation(db, address, p.correlationId))) {
+        dropPending(p.correlationId);
+        release = false;
+        throw new Error(SUI_ONE_WALLET_A_DAY);
+      }
+      walletClaimed = true;
+    }
+    const notSent = walletClaimed ? () => releaseWalletCreation(db, address, p.correlationId) : undefined;
+    const r = await finish(db, owner, p.correlationId, entry, () => executeSigned(entry.bytes, [p.signature, entry.sponsorSignature]), { charge: true, notSent });
     release = r.state === "unknown";
     return r;
   } finally {
@@ -1199,8 +1403,9 @@ export async function submitSuiOwnerTx(db: PrismaClient, owner: OwnerSession, p:
 
 /**
  * Sends (or checks), then applies the database side. The entry is removed once
- * the outcome is known. With `charge`, what sending cost Bursr counts toward
- * the business's daily fee allowance (never refusing the owner).
+ * the outcome is known. With `charge`, what sending cost Bursr is recorded with
+ * the approval's hold (the owner's daily allowance and the sponsor's ceiling).
+ * `notSent` runs when the send certainly made nothing (anything but an unknown outcome).
  */
 async function finish(
   db: PrismaClient,
@@ -1208,19 +1413,20 @@ async function finish(
   correlationId: string,
   entry: Pending,
   send: () => Promise<SuiExecuted>,
-  { charge }: { charge: boolean },
+  { charge, notSent }: { charge: boolean; notSent?: () => Promise<void> },
 ): Promise<SuiSubmitResult> {
   let executed: SuiExecuted;
   try {
     executed = await send();
   } catch (e) {
-    if (charge) await countFee(db, e, entry.bytes);
+    if (charge) await countFee(db, e, entry.bytes, entry.hold);
+    if (!(e instanceof SuiOutcomeUnknown) && notSent) await notSent().catch(() => undefined);
     if (e instanceof SuiOutcomeUnknown) {
       // The digest of the bytes held here, the same one the network reports.
       await outcomeUnknown(db, owner, entry);
       return { state: "unknown", digest: entry.digest };
     }
-    pending.delete(correlationId);
+    dropPending(correlationId);
     if (entry.cashOut) {
       // The cash-out's key was already used: an earlier send of it went through.
       if (e instanceof SuiVaultRefusal && e.code === SUI_VAULT_ERRORS.EAlreadyPaid) {
@@ -1242,8 +1448,8 @@ async function finish(
     if (e instanceof SuiVaultRefusal) throw new Error(e.message);
     throw e;
   }
-  if (charge) await countFee(db, executed, entry.bytes);
-  pending.delete(correlationId);
+  if (charge) await countFee(db, executed, entry.bytes, entry.hold);
+  dropPending(correlationId);
   try {
     const vaultId = await applyEffects(db, owner, entry, executed);
     return vaultId ? { state: "done", digest: executed.digest, vaultId } : { state: "done", digest: executed.digest };
@@ -1273,6 +1479,14 @@ async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error
       if (bank?.bankCode !== pay.naira.bankCode || bank.accountNumber !== pay.naira.accountNumber) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
       else if (!linqOrderFresh(pay.naira, new Date(), OWNER_LINQ_SEND_BY_MS)) problem = new Error(NAIRA_EXPIRED);
       else problem = await linqStillOpen(db, item, pay);
+    } else if (pay.cross) {
+      // Another chain: still their saved address and token (1Click's echo of the quote), and the price still has time.
+      const payout = await payoutNow(db, item, new Date());
+      const saved = savedOwnerLive(item.quote, ownerPayKey(item.id, pay.attempts));
+      if (!sameAddressOn(payout.token.chain, pay.cross.recipient, payout.address) || payout.token.assetId !== pay.cross.assetId) {
+        problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
+      } else if (!saved || normalizeSuiAddress(saved.depositAddress) !== pay.to) problem = new Error(TIMED_OUT);
+      else if (Date.parse(pay.cross.deadline) - Date.now() < SUI_QUOTE_MARGIN_MS) problem = new Error("The exchange service's price ran out before it could be paid, so nothing was sent. Press Pay it yourself again.");
     } else if ((await payeeNow(db, item)) !== pay.to) problem = new Error("Their payment details changed after this payment was set up, so it can't be paid as it is.");
   } catch (e) {
     problem = e instanceof Error ? e : new Error(String(e));
@@ -1307,6 +1521,17 @@ async function linqStillOpen(db: PrismaClient, item: ItemRow, pay: OwnerPay): Pr
   return new Error(NAIRA_CLOSED);
 }
 
+/** The owner's 1Click quote on the item, only while this approval holds it (compare-and-set). False when it couldn't be saved. */
+async function saveOwnerLive(db: PrismaClient, itemId: string, payingCode: string, live: OwnerLiveQuote): Promise<boolean> {
+  for (let i = 0; i < 5; i++) {
+    const row = await db.planItem.findUnique({ where: { id: itemId } });
+    if (!row || row.payStatus !== "paying" || row.payCode !== payingCode) return false;
+    const { count } = await db.planItem.updateMany({ where: { id: itemId, payStatus: "paying", payCode: payingCode, quote: row.quote }, data: { quote: withOwnerLive(row.quote, live) } });
+    if (count === 1) return true;
+  }
+  return false;
+}
+
 /** The owner's approval's Bursr fee, on its saved naira order (by key), for when it is recorded as paid. */
 async function saveOwnerFee(db: PrismaClient, itemId: string, payingCode: string, attempts: number, fee: SuiFeeRecord) {
   const row = await db.planItem.findUnique({ where: { id: itemId } });
@@ -1315,10 +1540,10 @@ async function saveOwnerFee(db: PrismaClient, itemId: string, payingCode: string
   await db.planItem.updateMany({ where: { id: itemId, payStatus: "paying", payCode: payingCode, quote: row.quote }, data: { quote: withLinqSlot(row.quote, "ownerLinq", { ...saved, fee }) } });
 }
 
-/** Counts what sending cost Bursr toward the day's fee allowance. Never fails the owner's action: a lost count is only logged. */
-async function countFee(db: PrismaClient, result: unknown, bytes: Uint8Array) {
+/** Counts what sending cost Bursr toward the day's fee allowances, with the approval's hold. Never fails the owner's action: a lost count is only logged. */
+async function countFee(db: PrismaClient, result: unknown, bytes: Uint8Array, hold: SuiFeeHold | undefined) {
   try {
-    await recordSponsorSpend(db, sponsorChargeOf(result, bytes));
+    await recordSponsorSpend(db, sponsorChargeOf(result, bytes), hold ? { hold } : { pot: "owner" });
   } catch (e) {
     console.error("Bursr couldn't count a network fee it paid:", e instanceof Error ? e.message : String(e));
   }
@@ -1453,7 +1678,7 @@ export async function cancelSuiOwnerTx(db: PrismaClient, owner: OwnerSession, co
   const entry = pending.get(correlationId);
   if (!entry || entry.ownerId !== owner.accountId) return;
   if (entry.inFlight || entry.sent) throw new Error("This confirmation is already on its way.");
-  pending.delete(correlationId);
+  dropPending(correlationId);
   if (entry.pay) await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode, { unsentOnly: true });
   if (entry.cashOut) await releaseSuiCashOut(db, entry.cashOut.orderId, entry.cashOut.claimRef);
 }
@@ -1500,6 +1725,8 @@ async function settleOnce(db: PrismaClient, owner: OwnerSession): Promise<"none"
     const { count } = await db.agentAccount.deleteMany({ where: { id: "main", backend: SUI_PENDING_BACKEND, agentId: digest } });
     if (count > 0) {
       await clearSuiSetup(db, { signed: true });
+      // It made no wallet: this sign-in's one wallet a day is free again.
+      await releaseWalletCreation(db, ownerAddress(owner.accountId)).catch(() => undefined);
       await db.auditEvent.create({
         data: { kind: "owner_vault_create_failed", actor: owner.accountId, message: "Setting up your Bursr wallet didn't go through", data: JSON.stringify({ digest }) },
       });

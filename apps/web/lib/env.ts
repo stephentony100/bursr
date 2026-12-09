@@ -137,8 +137,15 @@ const EnvSchema = z.object({
   // The most network fee Bursr pays for one sponsored transaction, in MIST. Empty means 0.5 SUI (500000000).
   SUI_MAX_SPONSORED_GAS: optional,
   // The network fees Bursr pays for one business's agent transactions in a day, in MIST. Empty means 0.2 SUI (200000000).
-  // Owner approvals count toward it but are never refused by it; past it, the agent waits until the next day.
+  // Past it, the agent waits until the next day. The agent's emergency pause is never refused by it (still counted).
   SUI_DAILY_FEE_BUDGET: optional,
+  // The network fees Bursr pays for one business's own approvals (passkey) in a day, in MIST, apart from the agent's.
+  // Empty means 0.5 SUI (500000000). Past it, the owner is told to try again tomorrow; pausing payments is never refused.
+  SUI_DAILY_OWNER_FEE_BUDGET: optional,
+  // The most network fee Bursr's sponsor pays in a UTC day across every business (owner, agent, sweeps and practice),
+  // in MIST. Empty means 5 SUI (5000000000). Past it the agent waits until tomorrow, owners are told Bursr is busy,
+  // sweeps wait; pausing payments is never refused.
+  SUI_DAILY_SPONSOR_CEILING: optional,
   // The network fees Bursr pays in a day, per business, to pull in coins sent to its vault's address, in MIST.
   // Kept apart from the agent's allowance so nobody can use that up by sending dust. Empty means 0.05 SUI (50000000).
   SUI_DAILY_SWEEP_BUDGET: optional,

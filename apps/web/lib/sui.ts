@@ -38,7 +38,9 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   which always allows only vault::pay, pay_order and freeze_payments on USDC
 //   (SUI_AGENT_CALLS) and always charges the business's daily fee allowance
 //   (SUI_DAILY_FEE_BUDGET). Neither can be switched off by a caller. Owner
-//   actions and sweeps count toward that allowance but are never refused by it.
+//   approvals have their own daily allowance (SUI_DAILY_OWNER_FEE_BUDGET), sweeps
+//   theirs, and all of it together a ceiling across businesses
+//   (SUI_DAILY_SPONSOR_CEILING). Only pausing payments is never refused.
 // Never log keys, signatures or transaction bytes.
 //
 // What the sweep pulls in: USDC sent to the vault's id as a Coin (vault::receive_refund),
@@ -134,8 +136,12 @@ interface SponsorOption extends ClientOption {
 interface SponsorRules extends SponsorOption {
   /** Narrows the MoveCalls to these `module::function` names in Bursr's current package, on USDC only, and allows no other command. */
   onlyCalls?: readonly string[];
-  /** The business (a client limited to it) and pot whose daily limit must cover the fee limit; held until recordSponsorSpend. */
-  feeBudget?: { db: PrismaClient; pot: FeePot };
+  /**
+   * The business (a client limited to it) and pot whose daily limit, and the sponsor's ceiling, must cover the fee
+   * limit; held until recordSponsorSpend. `exempt` (pausing payments only: callers force onlyCalls to freeze_payments)
+   * checks and holds nothing, but its spend is still recorded through the returned hold.
+   */
+  feeBudget?: { db: PrismaClient; pot: FeePot; exempt?: true };
 }
 
 async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
@@ -508,7 +514,7 @@ export interface SuiSponsored {
   digest: string;
   /** The fee limit signed (MIST): the most this transaction can cost the sponsor. */
   gasBudget: bigint;
-  /** The agent's transactions: the business's allowance held for this one, until recordSponsorSpend (or release, if it is never sent). */
+  /** The business's allowance (and the sponsor's ceiling) held for this one, until recordSponsorSpend (or release, if it is never sent). */
   hold?: SuiFeeHold;
 }
 
@@ -615,8 +621,10 @@ async function buildAndSponsor(
   // Check what is about to be signed, after the network filled in the rest.
   checkBeforeSigning(Transaction.from(bytes).getData(), sender, sponsorAddress, onlyCalls);
 
-  // The agent's fee comes out of its business's daily allowance: held now, so two payments can't both take the last of it.
-  const hold = feeBudget ? await budgetCheck(feeBudget.db, feeBudget.pot, estimate, new Date()) : undefined;
+  // The fee comes out of the business's daily allowance for this pot and the sponsor's ceiling: held now, so two
+  // transactions can't both take the last of it. Pausing payments is exempt (nothing held, its spend still recorded).
+  if (feeBudget?.exempt && !(onlyCalls?.length === 1 && onlyCalls[0] === FREEZE_CALL)) throw new Error("Only pausing payments is exempt from the fee allowance.");
+  const hold = feeBudget ? await (feeBudget.exempt ? exemptHold(feeBudget.db, feeBudget.pot, new Date()) : budgetCheck(feeBudget.db, feeBudget.pot, estimate, new Date())) : undefined;
   try {
     const { signature } = await sponsor.signTransaction(bytes);
     const digest = await Transaction.from(bytes).getDigest();
@@ -637,19 +645,41 @@ function sponsorFor(sender: string, options: SponsorOption): Ed25519Keypair {
   return sponsor;
 }
 
+/** The one call a fee-exempt transaction may make: pausing payments. */
+const FREEZE_CALL = "vault::freeze_payments";
+
 /**
  * Owner senders only. Agent senders must use buildAgentSponsored.
  *
  * Build an owner transaction sponsored by Bursr: sender = owner, gas owner =
  * sponsor, gas from the sponsor's address balance. Returns the bytes for the
- * passkey to sign and the sponsor's signature over exactly those bytes.
- * Refuses a transaction whose sender is the sponsor, or that does anything but
- * call Bursr's vault package (see checkBeforeSigning). Never refused for the
- * daily fee allowance. Only `client` and `sponsor` are read from `options`.
+ * passkey to sign and the sponsor's signature over exactly those bytes, and
+ * the hold on `db`'s business's own daily allowance for owner approvals
+ * (SUI_DAILY_OWNER_FEE_BUDGET) and on the sponsor's ceiling: the caller
+ * records what sending cost with recordSponsorSpend(db, sponsorChargeOf(...),
+ * { hold }), or releases it if it never sends. Refuses (SuiFeeBudgetUsedUp,
+ * SuiSponsorBusy) past either. Refuses a transaction whose sender is the
+ * sponsor, or that does anything but call Bursr's vault package (see
+ * checkBeforeSigning). Only `client` and `sponsor` are read from `options`.
  */
-export async function buildSponsored(tx: Transaction, sender: string, options: SponsorOption = {}): Promise<SuiSponsored> {
+export async function buildSponsored(tx: Transaction, sender: string, db: PrismaClient, options: SponsorOption = {}): Promise<SuiSponsored & { hold: SuiFeeHold }> {
   const sponsor = sponsorFor(sender, options);
-  return buildAndSponsor(tx, sender, { client: options.client, sponsor });
+  return withHold(await buildAndSponsor(tx, sender, { client: options.client, sponsor, feeBudget: { db, pot: "owner" } }));
+}
+
+/**
+ * The owner pausing payments: only vault::freeze_payments on USDC, never refused for an allowance or the sponsor's
+ * ceiling (a safety action); what it cost still counts in the owner's pot when recorded with its hold.
+ */
+export async function buildOwnerFreezeSponsored(tx: Transaction, sender: string, db: PrismaClient, options: SponsorOption = {}): Promise<SuiSponsored & { hold: SuiFeeHold }> {
+  const sponsor = sponsorFor(sender, options);
+  return withHold(await buildAndSponsor(tx, sender, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "owner", exempt: true } }));
+}
+
+function withHold(built: SuiSponsored): SuiSponsored & { hold: SuiFeeHold } {
+  const { hold } = built;
+  if (!hold) throw new Error("Bursr can't approve this change.", { cause: new Error("The fee allowance wasn't held.") });
+  return { ...built, hold };
 }
 
 /**
@@ -668,10 +698,21 @@ export async function buildAgentSponsored(
   options: SponsorOption = {},
 ): Promise<SuiSponsored & { hold: SuiFeeHold }> {
   const sponsor = sponsorFor(agentAddress, options);
-  const built = await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: { db, pot: "fees" } });
-  const { hold } = built;
-  if (!hold) throw new Error("Bursr can't approve this change.", { cause: new Error("The fee allowance wasn't held.") });
-  return { ...built, hold };
+  return withHold(await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: SUI_AGENT_CALLS, feeBudget: { db, pot: "fees" } }));
+}
+
+/**
+ * The agent's emergency stop: only vault::freeze_payments on USDC, never refused for its allowance or the sponsor's
+ * ceiling (a safety action); what it cost still counts in the agent's pot when recorded with its hold.
+ */
+export async function buildAgentFreezeSponsored(
+  tx: Transaction,
+  agentAddress: string,
+  db: PrismaClient,
+  options: SponsorOption = {},
+): Promise<SuiSponsored & { hold: SuiFeeHold }> {
+  const sponsor = sponsorFor(agentAddress, options);
+  return withHold(await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "fees", exempt: true } }));
 }
 
 /**
@@ -1614,24 +1655,40 @@ async function countSweepFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold | 
   }
 }
 
-// --- the daily network-fee allowances per business ---------------------------------
+// --- the daily network-fee allowances --------------------------------------------------
 //
-// Two separate pots, each per business per local day:
-// - "fees": the agent's payments (refused past SUI_DAILY_FEE_BUDGET) and the
-//   owner's approvals (counted, never refused);
-// - "sweep": pulling in coins sent to the vault's address (skipped past
-//   SUI_DAILY_SWEEP_BUDGET). Anyone can send coins there, so the sweep's
-//   spend never touches the agent's allowance: nobody can use up payday
-//   by sending dust.
+// Three pots per business per local day, and one ceiling for Bursr's sponsor across every business per UTC day:
+// - "fees": the agent's payments (refused past SUI_DAILY_FEE_BUDGET; the agent waits until tomorrow);
+// - "owner": the owner's own approvals (refused past SUI_DAILY_OWNER_FEE_BUDGET: "try again tomorrow");
+// - "sweep": pulling in coins sent to the vault's address, and practice top-ups (skipped past
+//   SUI_DAILY_SWEEP_BUDGET). Anyone can send coins there, so the sweep's spend never touches the
+//   agent's allowance: nobody can use up payday by sending dust;
+// - the ceiling (SUI_DAILY_SPONSOR_CEILING): everything the sponsor pays, all pots and all businesses together,
+//   counted in one shared setting with a compare-and-set. Past it the agent waits until tomorrow, the owner is
+//   told Bursr is busy, and sweeps and practice top-ups wait.
+// Pausing payments (the owner's agent_freeze, the agent's emergency freeze) is a safety action: it is never
+// refused by any of them, and what it cost is still counted. Its exemption is bound to a transaction that only
+// calls vault::freeze_payments (buildOwnerFreezeSponsored, buildAgentFreezeSponsored).
 
-/** What Bursr's sponsor pays in network fees for one business in a day by default: 0.2 SUI. */
+/** What Bursr's sponsor pays in network fees for one business's agent in a day by default: 0.2 SUI. */
 export const SUI_DAILY_FEE_BUDGET = 200_000_000n;
+/** What Bursr pays in a day, per business, for the owner's own approvals, by default: 0.5 SUI. */
+export const SUI_DAILY_OWNER_FEE_BUDGET = 500_000_000n;
 /** What Bursr pays in a day, per business, to pull in coins sent to the vault's address, by default: 0.05 SUI. */
 export const SUI_DAILY_SWEEP_BUDGET = 50_000_000n;
+/** The most Bursr's sponsor pays in a UTC day across every business, by default: 5 SUI. */
+export const SUI_DAILY_SPONSOR_CEILING = 5_000_000_000n;
 export const SUI_FEE_BUDGET_USED_UP = "Bursr's daily network-fee allowance for your wallet is used up. Payments continue tomorrow.";
-type FeePot = "fees" | "sweep";
+export const SUI_OWNER_FEE_USED_UP = "Bursr's network-fee allowance for your wallet is used up for today. Try again tomorrow.";
+/** The owner's words past the sponsor's daily ceiling. */
+export const SUI_SPONSOR_BUSY = "Bursr is busy. Try again later.";
+/** The agent's words past the sponsor's daily ceiling (it waits until the next UTC day). */
+export const SUI_SPONSOR_BUSY_AGENT = "Bursr is busy today. Payments continue tomorrow.";
+/** The shared setting (lib/tenant.ts GLOBAL_SETTINGS) counting the sponsor's spend today: JSON { day (UTC), mist }. */
+export const SUI_SPONSOR_SPENT_KEY = "sui_sponsor_spent_today";
+export type FeePot = "fees" | "sweep" | "owner";
 /** Setting keys (kept per business: lib/tenant.ts), one per local day and pot: `<prefix>YYYY-MM-DD`, MIST as a decimal string. */
-const SPENT_KEY: Record<FeePot, string> = { fees: "sui_fee_spent:", sweep: "sui_sweep_fee_spent:" };
+const SPENT_KEY: Record<FeePot, string> = { fees: "sui_fee_spent:", sweep: "sui_sweep_fee_spent:", owner: "sui_owner_fee_spent:" };
 /** A hold never recorded (a payment that stopped before it was sent) frees itself after this long. */
 const FEE_HOLD_MS = 10 * 60 * 1000;
 
@@ -1644,53 +1701,83 @@ export function dailyFeeBudget(): bigint {
   return mistFromEnv(readEnv().SUI_DAILY_FEE_BUDGET, SUI_DAILY_FEE_BUDGET);
 }
 
+/** The owner's own daily allowance: SUI_DAILY_OWNER_FEE_BUDGET from .env when it is a whole number of MIST above 0, else 0.5 SUI. */
+export function dailyOwnerFeeBudget(): bigint {
+  return mistFromEnv(readEnv().SUI_DAILY_OWNER_FEE_BUDGET, SUI_DAILY_OWNER_FEE_BUDGET);
+}
+
 /** The sweep's own daily limit: SUI_DAILY_SWEEP_BUDGET from .env when it is a whole number of MIST above 0, else 0.05 SUI. */
 export function dailySweepBudget(): bigint {
   return mistFromEnv(readEnv().SUI_DAILY_SWEEP_BUDGET, SUI_DAILY_SWEEP_BUDGET);
 }
 
-const budgetOf = (pot: FeePot) => (pot === "fees" ? dailyFeeBudget() : dailySweepBudget());
+/** The sponsor's daily ceiling across every business: SUI_DAILY_SPONSOR_CEILING from .env when it is a whole number of MIST above 0, else 5 SUI. */
+export function dailySponsorCeiling(): bigint {
+  return mistFromEnv(readEnv().SUI_DAILY_SPONSOR_CEILING, SUI_DAILY_SPONSOR_CEILING);
+}
+
+const budgetOf = (pot: FeePot) => (pot === "fees" ? dailyFeeBudget() : pot === "owner" ? dailyOwnerFeeBudget() : dailySweepBudget());
 
 /** The transaction would take the business past today's limit for its pot. Transient: tomorrow it goes through. */
 export class SuiFeeBudgetUsedUp extends Error {
   constructor(
     readonly spent: bigint,
     readonly budget: bigint,
+    readonly pot: FeePot = "fees",
   ) {
-    super(SUI_FEE_BUDGET_USED_UP);
+    super(pot === "owner" ? SUI_OWNER_FEE_USED_UP : SUI_FEE_BUDGET_USED_UP);
     this.name = "SuiFeeBudgetUsedUp";
   }
 }
 
-/** Part of a business's allowance kept for one transaction between the check and recording what it cost. */
+/**
+ * The transaction would take Bursr's sponsor past today's ceiling across every business (UTC day). A kind of
+ * SuiFeeBudgetUsedUp, so anything that waits for an allowance (sweeps, practice) waits for this too.
+ */
+export class SuiSponsorBusy extends SuiFeeBudgetUsedUp {
+  constructor(spent: bigint, ceiling: bigint, pot: FeePot) {
+    super(spent, ceiling, pot);
+    this.message = SUI_SPONSOR_BUSY;
+    this.name = "SuiSponsorBusy";
+  }
+}
+
+/** Part of a business's allowance (and of the sponsor's ceiling) kept for one transaction between the check and recording what it cost. */
 export interface SuiFeeHold {
   readonly businessId: string;
   /** The business's local day the hold (and its spend) counts on. */
   readonly day: string;
+  /** The UTC day it counts on in the sponsor's ceiling. */
+  readonly globalDay: string;
   readonly mist: bigint;
-  /** Which pot it is held from: the agent's ("fees") or the sweep's. */
+  /** Which pot it is held from: the agent's ("fees"), the owner's, or the sweep's. */
   readonly pot: FeePot;
+  /** A safety action (pausing payments): nothing held or checked, but what it costs is still recorded. */
+  readonly exempt?: true;
   /** Frees the hold; safe to call more than once. */
   release(): void;
 }
 
-// Holds by `${businessId}|${pot}|${day}`, and one lock per business, in this process (Bursr runs as one instance).
+// Holds by `${businessId}|${pot}|${day}` and by the ceiling's `${GLOBAL}|${utcDay}`, and one lock per business plus one
+// for the ceiling, in this process (Bursr runs as one instance; the ceiling's count is also a compare-and-set).
 const feeHolds = new Map<string, Set<SuiFeeHold>>();
 const feeLocks = new Map<string, Promise<void>>();
+const GLOBAL = "\u0000sponsor";
 const holdKey = (businessId: string, pot: FeePot, day: string) => `${businessId}|${pot}|${day}`;
+const globalHoldKey = (day: string) => `${GLOBAL}|${day}`;
 
-/** Runs `work` alone for this business: checks and records never interleave. */
-async function withFeeLock<T>(businessId: string, work: () => Promise<T>): Promise<T> {
-  const before = feeLocks.get(businessId) ?? Promise.resolve();
+/** Runs `work` alone for this key (a business, or the ceiling): checks and records never interleave. */
+async function withFeeLock<T>(lockKey: string, work: () => Promise<T>): Promise<T> {
+  const before = feeLocks.get(lockKey) ?? Promise.resolve();
   let done!: () => void;
   const tail = before.then(() => new Promise<void>((resolve) => (done = resolve)));
-  feeLocks.set(businessId, tail);
+  feeLocks.set(lockKey, tail);
   await before;
   try {
     return await work();
   } finally {
     done();
-    if (feeLocks.get(businessId) === tail) feeLocks.delete(businessId);
+    if (feeLocks.get(lockKey) === tail) feeLocks.delete(lockKey);
   }
 }
 
@@ -1706,51 +1793,121 @@ async function readSpent(db: PrismaClient, pot: FeePot, day: string): Promise<bi
   return row && /^\d+$/.test(row.value) ? BigInt(row.value) : 0n;
 }
 
+/** The ceiling's count as stored: { day, mist }, or nothing readable. */
+function readGlobal(value: string | undefined): { day: string; mist: bigint } | null {
+  if (!value) return null;
+  try {
+    const v = JSON.parse(value) as { day?: unknown; mist?: unknown };
+    return typeof v.day === "string" && typeof v.mist === "string" && /^\d+$/.test(v.mist) ? { day: v.day, mist: BigInt(v.mist) } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readGlobalSpent(db: PrismaClient, day: string): Promise<bigint> {
+  const g = readGlobal((await db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } }))?.value);
+  return g && g.day === day ? g.mist : 0n;
+}
+
+/** Adds `mist` to the ceiling's count for `day` (UTC) with a compare-and-set. A day already past is left as it is. */
+async function addGlobalSpent(db: PrismaClient, day: string, mist: bigint): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    const row = await db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } });
+    const g = readGlobal(row?.value);
+    if (g && g.day > day) return; // a later day is counted now: an earlier day's spend no longer matters
+    const value = JSON.stringify({ day, mist: ((g && g.day === day ? g.mist : 0n) + mist).toString() });
+    if (!row) {
+      try {
+        await db.setting.create({ data: { key: SUI_SPONSOR_SPENT_KEY, value } });
+        return;
+      } catch {
+        continue; // made meanwhile: read it again
+      }
+    }
+    if ((await db.setting.updateMany({ where: { key: SUI_SPONSOR_SPENT_KEY, value: row.value }, data: { value } })).count === 1) return;
+  }
+  throw new Error("Bursr's fee count is busy just now.");
+}
+
+/** Tests only: frees every hold in this process (a test that builds without sending leaves its hold for 10 minutes). */
+export function releaseFeeHoldsForTests(): void {
+  for (const set of [...feeHolds.values()]) for (const h of [...set]) h.release();
+  feeHolds.clear();
+}
+
 function heldFor(key: string): bigint {
   let sum = 0n;
   for (const h of feeHolds.get(key) ?? []) sum += h.mist;
   return sum;
 }
 
-function addHold(businessId: string, pot: FeePot, day: string, mist: bigint): SuiFeeHold {
-  const key = holdKey(businessId, pot, day);
+function addHold(businessId: string, pot: FeePot, day: string, globalDay: string, mist: bigint): SuiFeeHold {
+  const keys = [holdKey(businessId, pot, day), globalHoldKey(globalDay)];
   const hold: SuiFeeHold = {
     businessId,
     day,
+    globalDay,
     mist,
     pot,
     release() {
       clearTimeout(timer);
-      const set = feeHolds.get(key);
-      if (!set?.delete(hold)) return;
-      if (set.size === 0) feeHolds.delete(key);
+      for (const key of keys) {
+        const set = feeHolds.get(key);
+        if (!set?.delete(hold)) continue;
+        if (set.size === 0) feeHolds.delete(key);
+      }
     },
   };
-  const set = feeHolds.get(key) ?? new Set<SuiFeeHold>();
-  set.add(hold);
-  feeHolds.set(key, set);
+  for (const key of keys) {
+    const set = feeHolds.get(key) ?? new Set<SuiFeeHold>();
+    set.add(hold);
+    feeHolds.set(key, set);
+  }
   // release() only runs once this is set (here, or by the caller after it returns).
   const timer = setTimeout(() => hold.release(), FEE_HOLD_MS);
   timer.unref?.();
   return hold;
 }
 
-/** Refuses with SuiFeeBudgetUsedUp when the pot's spend today, plus what is held from it, plus this estimate would pass its limit; else holds the estimate. */
+/**
+ * Refuses with SuiFeeBudgetUsedUp when the pot's spend today, plus what is held from it, plus this estimate would pass
+ * its limit, or with SuiSponsorBusy when the same across every business would pass the sponsor's ceiling; else holds
+ * the estimate in both.
+ */
 async function budgetCheck(db: PrismaClient, pot: FeePot, estimateMist: bigint, now: Date): Promise<SuiFeeHold> {
   if (estimateMist < 0n) throw new Error("A network fee can't be negative.");
   const { businessId, day } = await feeDay(db, now);
+  const globalDay = utcDay(now);
   return withFeeLock(businessId, async () => {
     const spent = (await readSpent(db, pot, day)) + heldFor(holdKey(businessId, pot, day));
     const budget = budgetOf(pot);
-    if (spent + estimateMist > budget) throw new SuiFeeBudgetUsedUp(spent, budget);
-    return addHold(businessId, pot, day, estimateMist);
+    if (spent + estimateMist > budget) throw new SuiFeeBudgetUsedUp(spent, budget, pot);
+    // The ceiling's lock is only ever taken inside a business's, never the other way round.
+    return withFeeLock(GLOBAL, async () => {
+      const all = (await readGlobalSpent(db, globalDay)) + heldFor(globalHoldKey(globalDay));
+      const ceiling = dailySponsorCeiling();
+      if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
+      return addHold(businessId, pot, day, globalDay, estimateMist);
+    });
   });
 }
 
-/** What the sponsor has paid today for this business's agent payments and owner approvals (a client limited to it), in MIST. Sweeps aren't in it. */
+/** A safety action's "hold": nothing is checked or held, but recordSponsorSpend still counts what it cost, in `pot`. */
+async function exemptHold(db: PrismaClient, pot: FeePot, now: Date): Promise<SuiFeeHold> {
+  const { businessId, day } = await feeDay(db, now);
+  return { businessId, day, globalDay: utcDay(now), mist: 0n, pot, exempt: true, release() {} };
+}
+
+/** What the sponsor has paid today for this business's agent payments (a client limited to it), in MIST. Sweeps and owner approvals aren't in it. */
 export async function sponsorSpentToday(db: PrismaClient, { now = new Date() }: { now?: Date } = {}): Promise<bigint> {
   const { day } = await feeDay(db, now);
   return readSpent(db, "fees", day);
+}
+
+/** What the sponsor has paid today for this business's own approvals, in MIST. */
+export async function ownerSpentToday(db: PrismaClient, { now = new Date() }: { now?: Date } = {}): Promise<bigint> {
+  const { day } = await feeDay(db, now);
+  return readSpent(db, "owner", day);
 }
 
 /** What the sponsor has paid today to pull in coins sent to this business's vault, in MIST. */
@@ -1759,38 +1916,95 @@ export async function sweepSpentToday(db: PrismaClient, { now = new Date() }: { 
   return readSpent(db, "sweep", day);
 }
 
+/** What the sponsor has paid today (UTC) across every business, in MIST: what the ceiling counts. */
+export async function sponsorSpentEverywhereToday(db: PrismaClient, { now = new Date() }: { now?: Date } = {}): Promise<bigint> {
+  return readGlobalSpent(db, utcDay(now));
+}
+
 /**
  * For the agent's transactions only, before the sponsor signs: refuses with
  * SuiFeeBudgetUsedUp when today's spend, plus what other agent transactions
- * hold, plus this estimate (the fee limit) would pass the daily allowance.
- * Otherwise holds the estimate until recordSponsorSpend (or release), so two
- * payments at once can't both take the last of it. Owner actions never call
- * this, and what sweeps spend is never counted here.
+ * hold, plus this estimate (the fee limit) would pass the daily allowance
+ * (SuiSponsorBusy past the sponsor's ceiling). Otherwise holds the estimate
+ * until recordSponsorSpend (or release), so two payments at once can't both
+ * take the last of it.
  */
 export function sponsorBudgetCheck(db: PrismaClient, estimateMist: bigint, { now = new Date() }: { now?: Date } = {}): Promise<SuiFeeHold> {
   return budgetCheck(db, "fees", estimateMist, now);
 }
 
+/** The same check for the owner's own approvals, in their own pot (SUI_DAILY_OWNER_FEE_BUDGET). */
+export function ownerBudgetCheck(db: PrismaClient, estimateMist: bigint, { now = new Date() }: { now?: Date } = {}): Promise<SuiFeeHold> {
+  return budgetCheck(db, "owner", estimateMist, now);
+}
+
 /**
  * Adds what a sent transaction cost the sponsor (sponsorChargeOf) to the
- * business's spend for the day: owner actions and the agent's alike. Never
- * refuses, even past the allowance. With a `hold`, counts on the hold's day
- * and in the hold's pot (a sweep's goes to the sweep's own), and frees it once recorded.
+ * business's spend for the day, and to the sponsor's count across every
+ * business. Never refuses, even past a limit. With a `hold`, counts on the
+ * hold's days and in the hold's pot, and frees it once recorded; without one,
+ * in `pot` (the agent's "fees" unless said) on today's days.
  */
 export async function recordSponsorSpend(
   db: PrismaClient,
   mist: bigint,
-  { hold, now = new Date() }: { hold?: SuiFeeHold; now?: Date } = {},
+  { hold, pot, now = new Date() }: { hold?: SuiFeeHold; pot?: FeePot; now?: Date } = {},
 ): Promise<void> {
   const { businessId, day } = hold ?? (await feeDay(db, now));
-  const pot: FeePot = hold?.pot ?? "fees";
+  const into: FeePot = hold?.pot ?? pot ?? "fees";
+  const globalDay = hold?.globalDay ?? utcDay(now);
   await withFeeLock(businessId, async () => {
     if (mist > 0n) {
-      const key = `${SPENT_KEY[pot]}${day}`;
-      const value = ((await readSpent(db, pot, day)) + mist).toString();
+      const key = `${SPENT_KEY[into]}${day}`;
+      const value = ((await readSpent(db, into, day)) + mist).toString();
       await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+      await withFeeLock(GLOBAL, () => addGlobalSpent(db, globalDay, mist));
     }
-    // Only once recorded: if the write failed, the hold keeps counting until it frees itself.
+    // Only once recorded: if a write failed, the hold keeps counting until it frees itself.
     hold?.release();
   });
+}
+
+// --- one new wallet a day per sign-in ------------------------------------------------------
+
+export const SUI_ONE_WALLET_A_DAY = "You can create one wallet a day. Try again tomorrow.";
+/** The shared setting (lib/tenant.ts GLOBAL_PREFIXES) per passkey address: `<UTC day>|<approval id>` of its last wallet creation. */
+const walletKey = (address: string) => `sui_wallet_created:${normalizeSuiAddress(address)}`;
+
+/** True when this sign-in (the owner's passkey address) already created a wallet today (UTC day), or one is being sent. */
+export async function walletCreatedToday(db: PrismaClient, address: string, now = new Date()): Promise<boolean> {
+  const row = await db.setting.findUnique({ where: { key: walletKey(address) } });
+  return !!row && row.value.startsWith(`${utcDay(now)}|`);
+}
+
+/**
+ * Claims today's one wallet creation for this sign-in (UTC day) for the approval `claim`, with a compare-and-set:
+ * true when claimed (or already claimed by this same approval), false when another was made or claimed today.
+ * Two at once: one wins.
+ */
+export async function claimWalletCreation(db: PrismaClient, address: string, claim: string, now = new Date()): Promise<boolean> {
+  const key = walletKey(address);
+  const value = `${utcDay(now)}|${claim}`;
+  for (let i = 0; i < 50; i++) {
+    const row = await db.setting.findUnique({ where: { key } });
+    if (row && row.value.startsWith(`${utcDay(now)}|`)) return row.value === value;
+    if (!row) {
+      try {
+        await db.setting.create({ data: { key, value } });
+        return true;
+      } catch {
+        continue; // made meanwhile: read it again
+      }
+    }
+    if ((await db.setting.updateMany({ where: { key, value: row.value }, data: { value } })).count === 1) return true;
+  }
+  throw new Error("Bursr is busy just now. Please try again.");
+}
+
+/**
+ * The approval `claim` certainly created nothing (refused, failed, never sent): its claim is given back. Without a
+ * claim (a setup whose outcome was unknown, later found to have failed): whatever this sign-in claimed.
+ */
+export async function releaseWalletCreation(db: PrismaClient, address: string, claim?: string): Promise<void> {
+  await db.setting.deleteMany({ where: { key: walletKey(address), ...(claim ? { value: { endsWith: `|${claim}` } } : {}) } });
 }

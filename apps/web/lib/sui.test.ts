@@ -43,6 +43,24 @@ import {
   SuiVaultRefusal,
   SuiFundsShort,
   SUI_SWEEP_CALLS,
+  buildOwnerFreezeSponsored,
+  buildAgentFreezeSponsored,
+  claimWalletCreation,
+  dailyOwnerFeeBudget,
+  dailySponsorCeiling,
+  ownerBudgetCheck,
+  ownerSpentToday,
+  releaseWalletCreation,
+  sponsorSpentEverywhereToday,
+  SUI_DAILY_OWNER_FEE_BUDGET,
+  SUI_DAILY_SPONSOR_CEILING,
+  SUI_ONE_WALLET_A_DAY,
+  SUI_OWNER_FEE_USED_UP,
+  SUI_SPONSOR_BUSY,
+  SUI_SPONSOR_SPENT_KEY,
+  SuiSponsorBusy,
+  walletCreatedToday,
+  releaseFeeHoldsForTests,
   sweepIntoVault,
   checkBeforeSigning,
 } from "./sui";
@@ -54,7 +72,12 @@ import { createTestDb } from "./test-db";
 
 // Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
 beforeEach(() => setMainnetDeployForTests({ packageId: `0x${"ab".repeat(32)}`, originalPackageId: `0x${"ab".repeat(32)}` }));
-afterEach(() => resetSuiNetworkCache());
+afterEach(() => {
+  resetSuiNetworkCache();
+  releaseFeeHoldsForTests();
+});
+// Owner approvals are held from their business's own allowance (lib/sui.ts): every test has the two businesses.
+beforeEach(() => seedBusinesses());
 
 // No network here: every test injects a fake client that records its calls.
 // Keys are throwaway Ed25519Keypair.generate() keys, never a real one.
@@ -249,7 +272,7 @@ async function refusedWithoutSigning(tx: Transaction, opts: Parameters<typeof fa
   const sponsor = Ed25519Keypair.generate();
   const sign = vi.spyOn(sponsor, "signTransaction");
   const { client } = fakeClient(opts);
-  const err = await buildSponsored(tx, OWNER, { client, sponsor }).catch((e) => e);
+  const err = await buildSponsored(tx, OWNER, A(), { client, sponsor }).catch((e) => e);
   expect(err).toBeInstanceOf(Error);
   // Plain words for the owner; why, for the logs, in `cause`.
   expect(err.message).toBe("Bursr can't approve this change.");
@@ -262,7 +285,7 @@ describe("buildSponsored", () => {
   it("sets the owner as sender, the sponsor as gas owner, and pays gas from the sponsor's balance (no gas coins)", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient();
-    const { bytes, digest } = await buildSponsored(ownerTx(), OWNER, { client, sponsor });
+    const { bytes, digest } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor });
     const data = Transaction.from(bytes).getData();
     expect(data.sender).toBe(OWNER);
     expect(data.gasData.owner).toBe(sponsor.toSuiAddress());
@@ -275,7 +298,7 @@ describe("buildSponsored", () => {
   it("sets the fee limit from a simulation: what it used (computation and storage) plus 30%, rounded up", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ gasUsed: { computationCost: "1000001", storageCost: "2000000", storageRebate: "500000" } });
-    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor });
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor });
     expect(Transaction.from(bytes).getData().gasData.budget).toBe("3900002"); // ceil(3_000_001 * 1.3)
     const sim = calls.find((c) => c.method === "simulateTransaction")!.args as any;
     expect(sim.include).toMatchObject({ effects: true });
@@ -286,13 +309,13 @@ describe("buildSponsored", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const big = { computationCost: "300000000", storageCost: "100000000", storageRebate: "0" }; // 0.52 SUI with the margin
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ gasUsed: big }).client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ gasUsed: big }).client, sponsor }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiFeeTooHigh);
     expect(err.message).not.toMatch(/gas|MIST/i);
     expect(sign).not.toHaveBeenCalled();
     // The ceiling can be raised in .env.
-    await withEnvAsync({ SUI_MAX_SPONSORED_GAS: "1000000000" }, async () => {
-      const { bytes } = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ gasUsed: big }).client, sponsor });
+    await withEnvAsync({ SUI_MAX_SPONSORED_GAS: "1000000000", SUI_DAILY_OWNER_FEE_BUDGET: "1000000000" }, async () => {
+      const { bytes } = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ gasUsed: big }).client, sponsor });
       expect(Transaction.from(bytes).getData().gasData.budget).toBe("520000000");
     });
   });
@@ -305,7 +328,7 @@ describe("buildSponsored", () => {
       $kind: "FailedTransaction",
       FailedTransaction: { digest: "SIM", status: { success: false, error: { $kind: "MoveAbort", message: "abort", MoveAbort: { abortCode: "9", location: { package: pkg, module: "vault", functionName: "withdraw" } } } } },
     };
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated }).client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ simulated }).client, sponsor }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiVaultRefusal);
     expect(err.message).toBe("Not enough money in your Bursr wallet.");
     expect(sign).not.toHaveBeenCalled();
@@ -323,7 +346,7 @@ describe("buildSponsored", () => {
   it("refuses, without signing, what the vault turns down while the network builds it (SimulationError)", async () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: abortAtBuild("9") }).client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: abortAtBuild("9") }).client, sponsor }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiVaultRefusal);
     expect(err.code).toBe(9);
     expect(err.message).toBe("Not enough money in your Bursr wallet.");
@@ -332,19 +355,19 @@ describe("buildSponsored", () => {
 
   it("at build, too little gas is SuiFeeTooHigh and any other failure is the plain 'wouldn't accept'; other build errors pass through", async () => {
     const sponsor = Ed25519Keypair.generate();
-    const gas = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InsufficientGas", Unknown: null }) }).client, sponsor }).catch((e) => e);
+    const gas = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InsufficientGas", Unknown: null }) }).client, sponsor }).catch((e) => e);
     expect(gas).toBeInstanceOf(SuiFeeTooHigh);
-    const other = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InputObjectDeleted", Unknown: null }) }).client, sponsor }).catch((e) => e);
+    const other = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: atBuild({ $kind: "Unknown", message: "InputObjectDeleted", Unknown: null }) }).client, sponsor }).catch((e) => e);
     expect(other.message).toBe("The network wouldn't accept this change. Nothing was sent.");
     expect(other).not.toBeInstanceOf(SuiVaultRefusal);
     // Not a simulation (the network couldn't be reached): thrown as it was, so callers still treat it as "not sent, try again".
     const down = new Error("connect ECONNREFUSED");
-    expect(await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: down }).client, sponsor }).catch((e) => e)).toBe(down);
+    expect(await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: down }).client, sponsor }).catch((e) => e)).toBe(down);
   });
 
   it("at build, a failed simulation with no error detail is 'wouldn't accept'; a transport failure (with a cause) passes through", async () => {
     const sponsor = Ed25519Keypair.generate();
-    const build = (resolveThrows: Error) => buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows }).client, sponsor }).catch((e) => e);
+    const build = (resolveThrows: Error) => buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows }).client, sponsor }).catch((e) => e);
     // gRPC core: a failed status whose error it couldn't parse (no executionError, no cause).
     const noDetail = await build(new SimulationError("Transaction resolution failed: Transaction failed"));
     expect(noDetail.message).toBe("The network wouldn't accept this change. Nothing was sent.");
@@ -359,7 +382,7 @@ describe("buildSponsored", () => {
 
   it("at build, an abort in another package is never read as one of the vault's codes", async () => {
     const executionError = { $kind: "MoveAbort", message: "abort", command: 0, MoveAbort: { abortCode: "14", location: { package: "0x" + "ba".repeat(32), module: "vault", functionName: "agent_spend" } } };
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild(executionError) }).client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: atBuild(executionError) }).client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err).not.toBeInstanceOf(SuiVaultRefusal);
     expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
   });
@@ -377,7 +400,7 @@ describe("buildSponsored", () => {
       return builds === 2 ? Promise.reject(outOfGas) : realBuild.apply(this, args);
     });
     try {
-      const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient().client, sponsor }).catch((e) => e);
+      const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor }).catch((e) => e);
       expect(builds).toBe(2);
       expect(err).not.toBeInstanceOf(SuiFeeTooHigh);
       expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
@@ -400,7 +423,7 @@ describe("buildSponsored", () => {
       { $kind: "Unknown", message: "InsufficientGas", Unknown: null },
       { $kind: "Unknown", message: "Insufficient gas: the budget is too low", Unknown: null },
     ]) {
-      const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
+      const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
       expect(err).toBeInstanceOf(SuiFeeTooHigh);
     }
     expect(sign).not.toHaveBeenCalled();
@@ -409,7 +432,7 @@ describe("buildSponsored", () => {
   it("any other simulated failure says the network wouldn't accept it, and nothing was sent", async () => {
     const sponsor = Ed25519Keypair.generate();
     const error = { $kind: "Unknown", message: "InputObjectDeleted", Unknown: null };
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ simulated: failedSim(error) }).client, sponsor }).catch((e) => e);
     expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
     expect(err).not.toBeInstanceOf(SuiFeeTooHigh);
   });
@@ -417,7 +440,7 @@ describe("buildSponsored", () => {
   it("has the sponsor sign exactly the returned bytes", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient();
-    const { bytes, sponsorSignature } = await buildSponsored(ownerTx(), OWNER, { client, sponsor });
+    const { bytes, sponsorSignature } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor });
     expect(await sponsor.getPublicKey().verifyTransaction(bytes, sponsorSignature)).toBe(true);
     const other = new Uint8Array(bytes);
     other[other.length - 1] ^= 1;
@@ -427,13 +450,13 @@ describe("buildSponsored", () => {
   it("refuses to sponsor a transaction whose sender is the sponsor itself", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient();
-    const err = await buildSponsored(ownerTx(), sponsor.toSuiAddress(), { client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), sponsor.toSuiAddress(), A(), { client, sponsor }).catch((e) => e);
     // Plain words for the owner; why, for the logs, in `cause`.
     expect(err.message).toBe("Bursr can't approve this change.");
     expect(String(err.cause?.message)).toMatch(/sponsor/i);
     // Same address written differently (no 0x, upper case) is still refused.
     const shouty = sponsor.toSuiAddress().slice(2).toUpperCase();
-    const again = await buildSponsored(ownerTx(), shouty, { client, sponsor }).catch((e) => e);
+    const again = await buildSponsored(ownerTx(), shouty, A(), { client, sponsor }).catch((e) => e);
     expect(String(again.cause?.message)).toMatch(/sponsor/i);
   });
 
@@ -441,7 +464,7 @@ describe("buildSponsored", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client, calls } = fakeClient();
-    await expect(buildSponsored(ownerTx(), "not-an-address", { client, sponsor })).rejects.toThrow(/address/i);
+    await expect(buildSponsored(ownerTx(), "not-an-address", A(), { client, sponsor })).rejects.toThrow(/address/i);
     expect(sign).not.toHaveBeenCalled();
     expect(calls).toHaveLength(0);
   });
@@ -458,7 +481,7 @@ describe("buildSponsored", () => {
     });
     tx.moveCall({ target: `${packageId}::vault::add_payee`, typeArguments: [usdcType], arguments: [vault, tx.pure.address(OWNER)] });
     tx.moveCall({ target: `${packageId}::vault::share`, typeArguments: [usdcType], arguments: [vault] });
-    const { bytes } = await buildSponsored(tx, OWNER, { client, sponsor });
+    const { bytes } = await buildSponsored(tx, OWNER, A(), { client, sponsor });
     expect(Transaction.from(bytes).getData().commands).toHaveLength(3);
   });
 
@@ -528,7 +551,7 @@ describe("buildSponsored", () => {
 
     it("never signs a fee limit the node raised: Bursr's own estimate replaces it (and the check stays as a backstop)", async () => {
       const { client } = fakeClient({ mutate: (d) => (d.gasData.budget = "50000000000") });
-      const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+      const { bytes } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() });
       expect(Transaction.from(bytes).getData().gasData.budget).toBe("3900000");
     });
   });
@@ -607,7 +630,7 @@ describe("executeSigned", () => {
   /** Real transaction bytes, so the digest can be worked out from them. */
   async function realBytes() {
     const { client } = fakeClient();
-    return (await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() })).bytes;
+    return (await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() })).bytes;
   }
 
   it.each([
@@ -1105,16 +1128,18 @@ describe("buildAgentSponsored: the agent's one door", () => {
     expect(sign).not.toHaveBeenCalled();
   });
 
-  it("buildSponsored (owner actions) takes no allowlist or allowance: they can't be narrowed, widened or refused there", async () => {
-    await recordSponsorSpend(A(), 300_000_000n); // far past the allowance
+  it("buildSponsored (owner actions) takes no allowlist and can't be told to skip its allowance", async () => {
     const { client } = fakeClient();
     const sponsor = Ed25519Keypair.generate();
     // @ts-expect-error onlyCalls isn't an option of buildSponsored
-    const a = await buildSponsored(ownerTx(), OWNER, { client, sponsor, onlyCalls: [] });
+    const a = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor, onlyCalls: [] });
     // @ts-expect-error feeBudget isn't an option of buildSponsored
-    const b = await buildSponsored(ownerTx(), OWNER, { client, sponsor, feeBudget: A() });
-    expect(a.bytes.length).toBeGreaterThan(0);
-    expect(b).not.toHaveProperty("hold");
+    const b = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor, feeBudget: { db: A(), pot: "owner", exempt: true } });
+    expect(a.hold.pot).toBe("owner");
+    expect(b.hold.exempt).toBeUndefined();
+    expect(b.hold.mist).toBe(3_900_000n);
+    a.hold.release();
+    b.hold.release();
   });
 });
 
@@ -1174,7 +1199,7 @@ describe("what a transaction cost the sponsor", () => {
 
   it("sponsorChargeOf: what was used; the fee limit when it isn't known; nothing for a sure rejection", async () => {
     const { client } = fakeClient();
-    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() });
     expect(sponsorChargeOf({ digest: "D", created: [], events: [], gasUsed: 123n }, bytes)).toBe(123n);
     expect(sponsorChargeOf({ digest: "D", created: [], events: [], gasUsed: null }, bytes)).toBe(3_900_000n);
     expect(sponsorChargeOf(new SuiOutcomeUnknown("D"), bytes)).toBe(3_900_000n);
@@ -1189,7 +1214,7 @@ describe("transactions that can never happen", () => {
 
   it("maxEpochOf reads the last epoch the bytes can run in", async () => {
     const { client } = fakeClient();
-    const { bytes } = await buildSponsored(ownerTx(), OWNER, { client, sponsor: Ed25519Keypair.generate() });
+    const { bytes } = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor: Ed25519Keypair.generate() });
     expect(maxEpochOf(bytes)).toBe("11");
   });
 
@@ -1506,7 +1531,7 @@ describe("sweep: money in the vault's address balance", () => {
 
   it("outside the sweep (an owner's approval), the same shortfall reads in neutral words", async () => {
     const sponsor = Ed25519Keypair.generate();
-    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild(abort()) }).client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient({ resolveThrows: atBuild(abort()) }).client, sponsor }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiFundsShort);
     expect(err.message).toBe("The network couldn't take that money yet. Try again shortly.");
   });
@@ -1705,7 +1730,7 @@ describe("the chain check before every send (lib/sui-network.ts verifySuiChain)"
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client, calls } = fakeClient({ chain: MAINNET_NODE });
-    const err = await buildSponsored(ownerTx(), OWNER, { client, sponsor }).catch((e) => e);
+    const err = await buildSponsored(ownerTx(), OWNER, A(), { client, sponsor }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiWrongChain);
     expect(sent(calls)).toEqual([]);
     expect(sign).not.toHaveBeenCalled();
@@ -1773,5 +1798,198 @@ describe("reads that decide a payment's fate check the chain too", () => {
 
   it("currentEpoch refuses a node of another network", async () => {
     await expect(currentEpoch({ client: fakeClient({ chain: MAINNET_NODE, epoch: "42" }).client })).rejects.toBeInstanceOf(SuiWrongChain);
+  });
+});
+
+// --- Milestone 5: Bursr's sponsor protected (decision 3) -------------------------------
+
+describe("the owner's own daily allowance", () => {
+  // 23:30 UTC on Sun 15 Nov 2026 is already Mon 16 Nov in Lagos.
+  const NOW = new Date(1794785400000);
+
+  it("is 0.5 SUI a day unless SUI_DAILY_OWNER_FEE_BUDGET (MIST) says otherwise", () => {
+    expect(SUI_DAILY_OWNER_FEE_BUDGET).toBe(500_000_000n);
+    withEnv({ SUI_DAILY_OWNER_FEE_BUDGET: undefined }, () => expect(dailyOwnerFeeBudget()).toBe(500_000_000n));
+    withEnv({ SUI_DAILY_OWNER_FEE_BUDGET: "7000000" }, () => expect(dailyOwnerFeeBudget()).toBe(7_000_000n));
+    withEnv({ SUI_DAILY_OWNER_FEE_BUDGET: "-1" }, () => expect(dailyOwnerFeeBudget()).toBe(500_000_000n));
+  });
+
+  it("holds each approval's fee from the owner's pot, never the agent's, and records it there", async () => {
+    const built = await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() });
+    expect(built.hold).toMatchObject({ pot: "owner", mist: 3_900_000n });
+    await recordSponsorSpend(A(), 2_000_000n, { hold: built.hold });
+    expect(await ownerSpentToday(A())).toBe(2_000_000n);
+    expect(await sponsorSpentToday(A())).toBe(0n);
+    expect(await ownerSpentToday(B())).toBe(0n);
+  });
+
+  it("refuses, without signing, past the allowance in plain words; the agent's allowance is untouched", async () => {
+    await recordSponsorSpend(A(), 497_000_000n, { pot: "owner" });
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const err = await buildSponsored(agentTx("set_limits"), OWNER, A(), { client: fakeClient().client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFeeBudgetUsedUp);
+    expect(err).not.toBeInstanceOf(SuiSponsorBusy);
+    expect(err.message).toBe(SUI_OWNER_FEE_USED_UP);
+    expect(SUI_OWNER_FEE_USED_UP).toBe("Bursr's network-fee allowance for your wallet is used up for today. Try again tomorrow.");
+    expect(sign).not.toHaveBeenCalled();
+    (await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client: fakeClient().client, sponsor })).hold.release();
+    // Another business has its own.
+    (await buildSponsored(agentTx("set_limits"), OWNER, B(), { client: fakeClient().client, sponsor })).hold.release();
+  });
+
+  it("two approvals at once can't both take the last of it", async () => {
+    await recordSponsorSpend(A(), 492_000_000n, { pot: "owner", now: NOW });
+    const results = await Promise.allSettled([ownerBudgetCheck(A(), 5_000_000n, { now: NOW }), ownerBudgetCheck(A(), 5_000_000n, { now: NOW })]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    for (const r of results) if (r.status === "fulfilled") r.value.release();
+  });
+
+  it("a hold is freed when the sponsor can't sign: nothing is kept for a transaction never signed", async () => {
+    await recordSponsorSpend(A(), 496_000_000n, { pot: "owner" });
+    const sponsor = Ed25519Keypair.generate();
+    vi.spyOn(sponsor, "signTransaction").mockRejectedValueOnce(new Error("signer down"));
+    await expect(buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor })).rejects.toThrow("signer down");
+    // The 3.9M it held is free again: one more just fits (496 + 3.9 <= 500).
+    (await buildSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor })).hold.release();
+  });
+});
+
+describe("pausing payments is never refused for a fee allowance", () => {
+  it("the owner's pause goes through past the owner's allowance and the sponsor's ceiling, and is still counted", async () => {
+    await recordSponsorSpend(A(), 600_000_000n, { pot: "owner" });
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "1000" }, async () => {
+      const before = await sponsorSpentEverywhereToday(A());
+      const built = await buildOwnerFreezeSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() });
+      expect(built.hold).toMatchObject({ pot: "owner", mist: 0n, exempt: true });
+      await recordSponsorSpend(A(), 3_000_000n, { hold: built.hold });
+      expect(await ownerSpentToday(A())).toBe(603_000_000n);
+      expect(await sponsorSpentEverywhereToday(A())).toBe(before + 3_000_000n);
+    });
+  });
+
+  it("the agent's emergency pause goes through past its allowance and the ceiling, and is still counted", async () => {
+    await recordSponsorSpend(A(), 250_000_000n);
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "1000" }, async () => {
+      const built = await buildAgentFreezeSponsored(agentTx("freeze_payments"), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() });
+      expect(built.hold).toMatchObject({ pot: "fees", exempt: true });
+      await recordSponsorSpend(A(), 1_000_000n, { hold: built.hold });
+      expect(await sponsorSpentToday(A())).toBe(251_000_000n);
+    });
+  });
+
+  it("the exemption is only ever for a transaction that pauses payments and nothing else", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    for (const fn of ["pay", "set_limits", "unfreeze_payments", "withdraw"]) {
+      await expect(buildOwnerFreezeSponsored(agentTx(fn), OWNER, A(), { client: fakeClient().client, sponsor })).rejects.toThrow("Bursr can't approve this change.");
+      await expect(buildAgentFreezeSponsored(agentTx(fn), OWNER, A(), { client: fakeClient().client, sponsor })).rejects.toThrow("Bursr can't approve this change.");
+    }
+    const mixed = ownerTx();
+    mixed.moveCall({ target: `${suiNetwork().packageId}::vault::withdraw`, typeArguments: [suiNetwork().usdcType], arguments: [vaultRef(mixed)] });
+    await expect(buildOwnerFreezeSponsored(mixed, OWNER, A(), { client: fakeClient().client, sponsor })).rejects.toThrow("Bursr can't approve this change.");
+    expect(sign).not.toHaveBeenCalled();
+  });
+});
+
+describe("Bursr's sponsor: one daily ceiling across every business", () => {
+  // 23:30 UTC on Sun 15 Nov 2026: the ceiling counts by the UTC day (15 Nov), whatever the business's own day.
+  const NOW = new Date(1794785400000);
+  const NEXT_UTC_DAY = new Date(NOW.getTime() + 3_600_000);
+
+  it("is 5 SUI a day unless SUI_DAILY_SPONSOR_CEILING (MIST) says otherwise", () => {
+    expect(SUI_DAILY_SPONSOR_CEILING).toBe(5_000_000_000n);
+    withEnv({ SUI_DAILY_SPONSOR_CEILING: undefined }, () => expect(dailySponsorCeiling()).toBe(5_000_000_000n));
+    withEnv({ SUI_DAILY_SPONSOR_CEILING: "123" }, () => expect(dailySponsorCeiling()).toBe(123n));
+    withEnv({ SUI_DAILY_SPONSOR_CEILING: "x" }, () => expect(dailySponsorCeiling()).toBe(5_000_000_000n));
+  });
+
+  it("counts every business's spend, every pot, in one shared setting per UTC day", async () => {
+    await recordSponsorSpend(A(), 1_000_000n, { now: NOW });
+    await recordSponsorSpend(B(), 2_000_000n, { pot: "owner", now: NOW });
+    await recordSponsorSpend(A(), 4_000_000n, { pot: "sweep", now: NOW });
+    expect(await sponsorSpentEverywhereToday(A(), { now: NOW })).toBe(7_000_000n);
+    expect(await sponsorSpentEverywhereToday(B(), { now: NOW })).toBe(7_000_000n);
+    // Not kept per business (lib/tenant.ts): one row for all.
+    expect((await feeDb.db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } }))?.value).toBe(JSON.stringify({ day: "2026-11-15", mist: "7000000" }));
+    // A new UTC day starts again, and a late record for the day before never moves it back.
+    expect(await sponsorSpentEverywhereToday(A(), { now: NEXT_UTC_DAY })).toBe(0n);
+    await recordSponsorSpend(A(), 1_000_000n, { now: NEXT_UTC_DAY });
+    await recordSponsorSpend(A(), 9_000_000n, { now: NOW });
+    expect(await sponsorSpentEverywhereToday(A(), { now: NEXT_UTC_DAY })).toBe(1_000_000n);
+  });
+
+  it("past it, the agent of any business is refused (SuiSponsorBusy) and the owner hears Bursr is busy", async () => {
+    await recordSponsorSpend(A(), 150_000_000n, { now: NOW });
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "152000000" }, async () => {
+      // B's own allowances are empty, but the sponsor's day across businesses is nearly used up.
+      const agent = await sponsorBudgetCheck(B(), 3_900_000n, { now: NOW }).catch((e) => e);
+      expect(agent).toBeInstanceOf(SuiSponsorBusy);
+      expect(agent).toBeInstanceOf(SuiFeeBudgetUsedUp);
+      const ownerErr = await ownerBudgetCheck(B(), 3_900_000n, { now: NOW }).catch((e) => e);
+      expect(ownerErr).toBeInstanceOf(SuiSponsorBusy);
+      expect(ownerErr.message).toBe(SUI_SPONSOR_BUSY);
+      expect(SUI_SPONSOR_BUSY).toBe("Bursr is busy. Try again later.");
+      // The next UTC day it pays again.
+      (await sponsorBudgetCheck(B(), 3_900_000n, { now: NEXT_UTC_DAY })).release();
+    });
+  });
+
+  it("holds count across businesses: two at once can't both take the last of it", async () => {
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "6000000" }, async () => {
+      const results = await Promise.allSettled([sponsorBudgetCheck(A(), 4_000_000n, { now: NOW }), ownerBudgetCheck(B(), 4_000_000n, { now: NOW })]);
+      const passed = results.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof sponsorBudgetCheck>>> => r.status === "fulfilled");
+      expect(passed).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected" && r.reason instanceof SuiSponsorBusy)).toHaveLength(1);
+      // Released (a payment that never went out), the room is back.
+      passed[0].value.release();
+      (await ownerBudgetCheck(B(), 4_000_000n, { now: NOW })).release();
+    });
+  });
+
+  it("the agent's build is refused without signing past the ceiling; a sweep is skipped, without signing", async () => {
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "1000" }, async () => {
+      const sponsor = Ed25519Keypair.generate();
+      const sign = vi.spyOn(sponsor, "signTransaction");
+      const err = await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client: fakeClient().client, sponsor }).catch((e) => e);
+      expect(err).toBeInstanceOf(SuiSponsorBusy);
+      const { client } = fakeClient({ coins: [{ objectId: "0x" + "a1".padStart(64, "0"), version: "5", digest: DIGEST, balance: "1500000" }], vaultObject: usdcVault() });
+      expect(await sweepIntoVault(VAULT_ID, { client, sponsor, db: A() })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedBudget: true });
+      expect(sign).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("one new wallet a day per sign-in", () => {
+  const NOW = new Date(1794785400000);
+  const TOMORROW = new Date(NOW.getTime() + 86_400_000);
+  const PASSKEY = "0x" + "5e".repeat(32);
+
+  it("one claim per passkey address per UTC day, shared across businesses; tomorrow another", async () => {
+    expect(await walletCreatedToday(A(), PASSKEY, NOW)).toBe(false);
+    expect(await claimWalletCreation(A(), PASSKEY, "approval-1", NOW)).toBe(true);
+    // The same approval asking again keeps it; any other is refused, from any business's client.
+    expect(await claimWalletCreation(A(), PASSKEY, "approval-1", NOW)).toBe(true);
+    expect(await claimWalletCreation(B(), PASSKEY, "approval-2", NOW)).toBe(false);
+    expect(await walletCreatedToday(B(), PASSKEY, NOW)).toBe(true);
+    expect(SUI_ONE_WALLET_A_DAY).toBe("You can create one wallet a day. Try again tomorrow.");
+    // Another sign-in isn't limited by it.
+    expect(await claimWalletCreation(A(), "0x" + "6f".repeat(32), "approval-3", NOW)).toBe(true);
+    expect(await walletCreatedToday(A(), PASSKEY, TOMORROW)).toBe(false);
+    expect(await claimWalletCreation(A(), PASSKEY, "approval-4", TOMORROW)).toBe(true);
+  });
+
+  it("two creations at once: exactly one claims the day", async () => {
+    const results = await Promise.all(Array.from({ length: 6 }, (_, i) => claimWalletCreation(i % 2 ? A() : B(), PASSKEY, `approval-${i}`, NOW)));
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  it("given back only by the approval that claimed it (a send that certainly created nothing)", async () => {
+    expect(await claimWalletCreation(A(), PASSKEY, "approval-1", NOW)).toBe(true);
+    await releaseWalletCreation(A(), PASSKEY, "approval-2");
+    expect(await walletCreatedToday(A(), PASSKEY, NOW)).toBe(true);
+    await releaseWalletCreation(A(), PASSKEY, "approval-1");
+    expect(await walletCreatedToday(A(), PASSKEY, NOW)).toBe(false);
+    expect(await claimWalletCreation(A(), PASSKEY, "approval-2", NOW)).toBe(true);
   });
 });

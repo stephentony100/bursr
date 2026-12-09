@@ -5,6 +5,7 @@ import { isSuiPracticeOrderId } from "./ramp";
 import { LINQ_REF, releaseSuiSetupFee, returnSuiFeeCredit, savedLinqOrder, settleSuiFeeCredit, suiFeeWords } from "./sui-naira";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
+import { ONECLICK_REF } from "./oneclick";
 import { getBusiness } from "./store";
 import { transactionStatus, type SuiTxStatus } from "./sui";
 import { SUI_OWNER_CODE, SUI_OWNER_PAYING } from "./sui-route";
@@ -26,16 +27,69 @@ import { SUI_VAULT_ERRORS, suiPaymentKey } from "./sui-vault";
 // approvals can't both claim a payment, and the agent (which only takes
 // "planned" and "waiting" items) never pays one the owner is paying.
 
-export type SuiOwnerPayKind = "pay_order_owner" | "pay_owner" | "pay_naira_owner";
+export type SuiOwnerPayKind = "pay_order_owner" | "pay_owner" | "pay_naira_owner" | "pay_crosschain_owner";
 
 /**
  * Regular pay for a week or month marks that period on the person's standing order (owner_pay_order); anything else is
  * a one-off (owner_pay). Someone paid in naira to a bank is paid through the naira provider (pay_naira_owner): owner_pay
- * to its deposit address, with Bursr's fee in the same approval.
+ * to its deposit address, with Bursr's fee in the same approval. Regular pay to someone on another chain is paid through
+ * NEAR Intents (pay_crosschain_owner, mainnet only): owner_pay_order to a fresh, checked 1Click deposit address.
  */
 export function ownerPayKindFor(item: { kind: string; payPeriod: string | null; payout?: string | { token: { chain: string } } | null }): SuiOwnerPayKind {
-  if (item.payout && isNairaPayout(typeof item.payout === "string" ? (safeJson(item.payout) as never) : (item.payout as never))) return "pay_naira_owner";
-  return item.kind === "wages" && item.payPeriod ? "pay_order_owner" : "pay_owner";
+  const payout = (typeof item.payout === "string" ? safeJson(item.payout) : item.payout) as { token?: { chain?: string } } | null | undefined;
+  if (payout && isNairaPayout(payout as never)) return "pay_naira_owner";
+  const regular = item.kind === "wages" && !!item.payPeriod;
+  if (regular && typeof payout?.token?.chain === "string" && payout.token.chain !== "sui") return "pay_crosschain_owner";
+  return regular ? "pay_order_owner" : "pay_owner";
+}
+
+/**
+ * pay_crosschain_owner: the live 1Click quote the owner's approval pays, saved on the item (PlanItem.quote, `ownerLive`)
+ * once the approval holds the payment and before anything is sent, under the owner's key. recordOwnerPaid reads it to
+ * follow the delivery at 1Click (`1click:<deposit address>`) and to keep 1Click's signed quote in the payment's record.
+ */
+export interface OwnerLiveQuote {
+  key: string;
+  depositAddress: string;
+  /** Sui USDC units the vault pays, and what the person receives in their token (smallest units). */
+  amountIn: string;
+  amountOut: string;
+  deadline: string;
+  /** Who and what 1Click's echo said it delivers to (checked against the saved payout before signing and sending). */
+  recipient: string;
+  assetId: string;
+  correlationId: string | null;
+  /** 1Click's signature over the quote, kept with the whole answer ("Must be saved on the client side"). */
+  signature: string | null;
+  timestamp: string | null;
+  raw: unknown;
+}
+
+/** The owner's saved cross-chain quote for `key`, or null. */
+export function savedOwnerLive(quoteJson: string | null | undefined, key: string): OwnerLiveQuote | null {
+  const saved = (quoteJson ? (safeJson(quoteJson) as { ownerLive?: OwnerLiveQuote } | null) : null)?.ownerLive;
+  return saved && saved.key === key && /^\d+$/.test(saved.amountIn) && /^\d+$/.test(saved.amountOut) && saved.depositAddress ? saved : null;
+}
+
+/** The item's quote JSON with the owner's cross-chain quote set (anything else in it kept). */
+export function withOwnerLive(quoteJson: string | null | undefined, live: OwnerLiveQuote): string {
+  const shown = (quoteJson ? safeJson(quoteJson) : null) as Record<string, unknown> | null;
+  return JSON.stringify({ ...(shown && typeof shown === "object" ? shown : {}), ownerLive: live });
+}
+
+/**
+ * Bursr's own record that this week's (or month's) earlier payment to someone on another chain went out through 1Click
+ * and came back (lib/pay.ts alreadyPaidForPeriod reads the same): a refunded payment for that person and period, this
+ * item's own 1Click reference, or the mark left on it the first time either was seen (a claim clears its references).
+ */
+export const CROSS_CAME_BACK = "crossCameBack";
+export function crossCameBackMarked(quoteJson: string | null | undefined): boolean {
+  const q = (quoteJson ? safeJson(quoteJson) : null) as Record<string, unknown> | null;
+  return !!q && q[CROSS_CAME_BACK] === true;
+}
+export function withCrossCameBack(quoteJson: string | null | undefined): string {
+  const shown = (quoteJson ? safeJson(quoteJson) : null) as Record<string, unknown> | null;
+  return JSON.stringify({ ...(shown && typeof shown === "object" ? shown : {}), [CROSS_CAME_BACK]: true });
 }
 
 function safeJson(s: string): unknown {
@@ -119,8 +173,16 @@ export async function recordOwnerPaid(
   // Paid in naira (pay_naira_owner): the naira order it paid, followed at Linq for the bank side; the vault sent its USDC.
   const slot = savedLinqOrder(row.quote, "ownerLinq", ownerPayKey(row.id, row.attempts));
   const naira = slot?.order;
-  const references = naira?.id ? [ref, `${LINQ_REF}${naira.id}`] : [ref];
-  const amounts = naira ? { amountSent: naira.usdcUnits, amountReceived: naira.ngnKobo } : { amountSent: amountOut, amountReceived: amountOut };
+  // Paid through NEAR Intents (pay_crosschain_owner): the vault paid 1Click's deposit address; 1Click delivers.
+  const live = naira ? null : savedOwnerLive(row.quote, ownerPayKey(row.id, row.attempts));
+  const references = naira?.id ? [ref, `${LINQ_REF}${naira.id}`] : live ? [ref, `${ONECLICK_REF}${live.depositAddress}`] : [ref];
+  // The exchange fee on top, in the person's token (as lib/pay.ts crossChainAmounts): USDC on Sui has 6 decimals.
+  const crossFee = live && token ? rescale(BigInt(live.amountIn), 6, token.decimals) - BigInt(amountOut) : 0n;
+  const amounts = naira
+    ? { amountSent: naira.usdcUnits, amountReceived: naira.ngnKobo, networkFee: "0" }
+    : live
+      ? { amountSent: live.amountIn, amountReceived: amountOut, networkFee: (crossFee > 0n ? crossFee : 0n).toString() }
+      : { amountSent: amountOut, amountReceived: amountOut, networkFee: "0" };
   const { count } = await db.planItem.updateMany({
     where: { id: itemId, payStatus: "paying", payCode: payingCode },
     data: {
@@ -131,7 +193,6 @@ export async function recordOwnerPaid(
       neededUsd: null,
       sentAt: now,
       ...amounts,
-      networkFee: "0",
       references: JSON.stringify(references),
     },
   });
@@ -156,7 +217,8 @@ export async function recordOwnerPaid(
       kind: `owner_${ownerPayKindFor(row)}`,
       actor,
       message: `You paid ${row.payeeName} ${formatUsd(BigInt(row.amountUsd))} (${row.forWhat}) from your Bursr wallet${isSuiPracticeOrderId(naira?.id) ? `: ${formatNaira(BigInt(naira!.ngnKobo))} to their bank (practice)` : ""}.`,
-      data: JSON.stringify({ itemId, digest, references }),
+      // 1Click's signed quote, whole, in the payment's record (pay_crosschain_owner).
+      data: JSON.stringify({ itemId, digest, references, ...(live ? { quote: live.raw } : {}) }),
     },
   });
   return true;

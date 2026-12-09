@@ -415,10 +415,21 @@ export async function prepareIntent(kind: OwnerIntentKind): Promise<PreparedInte
 
 // --- Sui edition: the owner's passkey signs; Bursr pays the network fee (lib/sui-owner.ts) ---
 
-export type SuiOwnerKind = "vault_create" | "rules_update" | "agent_freeze" | "agent_unfreeze" | "withdraw" | "pay_order_owner" | "pay_owner" | "pay_naira_owner" | "rate_update" | "cash_out";
+export type SuiOwnerKind =
+  | "vault_create"
+  | "rules_update"
+  | "agent_freeze"
+  | "agent_unfreeze"
+  | "withdraw"
+  | "pay_order_owner"
+  | "pay_owner"
+  | "pay_naira_owner"
+  | "pay_crosschain_owner"
+  | "rate_update"
+  | "cash_out";
 
 /** "Pay it yourself" (lib/sui-owner-pay.ts): the owner pays a payment the agent may not make. */
-export const isSuiPayKind = (kind: SuiOwnerKind) => kind === "pay_order_owner" || kind === "pay_owner" || kind === "pay_naira_owner";
+export const isSuiPayKind = (kind: SuiOwnerKind) => kind === "pay_order_owner" || kind === "pay_owner" || kind === "pay_naira_owner" || kind === "pay_crosschain_owner";
 /** An approval that holds something on the server while its card is open (a payment, or a cash-out): closing the card gives it back. */
 export const suiApprovalHolds = (kind: SuiOwnerKind) => isSuiPayKind(kind) || kind === "cash_out";
 

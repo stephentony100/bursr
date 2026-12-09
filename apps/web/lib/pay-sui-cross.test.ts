@@ -183,7 +183,7 @@ describe("payItem, Sui edition: someone on another chain (mainnet)", () => {
   });
 
   describe("a week whose money came back can't be paid again by the agent (one payment per week on the vault)", () => {
-    const REFUNDED_WEEK = "The money for this week came back because the exchange service couldn't deliver it. The agent can't pay this week again: pay them another way, then mark it paid.";
+    const REFUNDED_WEEK = "The money for this week came back because the exchange service couldn't deliver it. The agent can't pay this week again. Pay it yourself.";
     const periodPaid = () => fakeAccount(() => ({ status: "refused", refusal: { code: "period_already_paid", layer: "policy", message: "Already paid for that week or month." } }));
 
     it("this payment's own earlier try went through 1Click and came back: the owner is told why, plainly", async () => {
@@ -217,7 +217,6 @@ describe("payItem, Sui edition: someone on another chain (mainnet)", () => {
     ["a different recipient", liveQuote({}, { recipient: "TSomeoneElse00000000000000000000" })],
     ["another token", liveQuote({}, { destinationAsset: "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.omft.near" })],
     ["less than they're owed", liveQuote({ amountOut: 49_000_000n })],
-    ["more than their order allows", liveQuote({ amountIn: 51_500_001n })],
     ["a deposit address that isn't Sui's", liveQuote({ depositAddress: "TDepositOnTron0000000000000000000" })],
     ["refunds that wouldn't come back to the vault", liveQuote({}, { refundTo: `0x${"99".repeat(32)}` })],
   ])("never pays a quote with %s: refused plainly, nothing sent", async (_, q) => {
@@ -229,6 +228,18 @@ describe("payItem, Sui edition: someone on another chain (mainnet)", () => {
     const r = await row(item.id);
     expect(r.payReason).toMatch(/nothing was sent/);
     expect(r.references).toBe("[]");
+    expect(await savedLive(item.id)).toBeUndefined();
+  });
+
+  it("a price more than their order allows (the exchange fee past the 3% headroom): nothing sent, handed to the owner to pay at a fresh price", async () => {
+    h.liveQuote.mockResolvedValue(liveQuote({ amountIn: 51_500_001n }));
+    const item = await tundeItem();
+    const { account, execute } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED)).toBe("waiting");
+    expect(execute).not.toHaveBeenCalled();
+    const r = await row(item.id);
+    expect(r).toMatchObject({ payCode: "owner:over_max", references: "[]" });
+    expect(r.payReason).toMatch(/nothing was sent\. Pay it yourself\.$/);
     expect(await savedLive(item.id)).toBeUndefined();
   });
 
@@ -394,6 +405,28 @@ describe("following a payment through 1Click (refreshLivePayments)", () => {
     await refreshLivePayments(t.db, account);
     expect(outcome.mock.calls.map((c) => c[0])).toEqual([`${DIGEST}@812`, `1click:${DEPOSIT}`]);
     expect(await row(item.id)).toMatchObject({ payStatus: "delivered", amountReceived: "50000000", references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "tx:tronhash"]) });
+  });
+
+  it("keeps 1Click's https link to the destination transaction (txurl:), and a later check never reads it as a payment", async () => {
+    const item = await sentItem();
+    const { account, outcome } = fakeAccount();
+    outcome.mockImplementation(answers({ state: "done", txHash: DIGEST }, { state: "done", txHash: "tronhash", txUrl: "https://tronscan.org/#/transaction/tronhash", amountOut: 50_000_000n, deliveredTo: there }));
+    await refreshLivePayments(t.db, account);
+    const refs = [`${DIGEST}@812`, `1click:${DEPOSIT}`, "tx:tronhash", "txurl:https://tronscan.org/#/transaction/tronhash"];
+    expect(await row(item.id)).toMatchObject({ payStatus: "delivered", references: JSON.stringify(refs) });
+    // Back to "sent" (as if a refresh ran again): the payment refs asked are still the vault's and 1Click's only.
+    await t.db.planItem.update({ where: { id: item.id }, data: { payStatus: "sent" } });
+    outcome.mockClear();
+    await refreshLivePayments(t.db, account);
+    expect(outcome.mock.calls.map((c) => c[0])).toEqual([`${DIGEST}@812`, `1click:${DEPOSIT}`]);
+  });
+
+  it("a destination link that isn't https is never kept", async () => {
+    const item = await sentItem();
+    const { account, outcome } = fakeAccount();
+    outcome.mockImplementation(answers({ state: "done", txHash: DIGEST }, { state: "done", txHash: "tronhash", txUrl: "javascript:alert(1)", amountOut: 50_000_000n, deliveredTo: there }));
+    await refreshLivePayments(t.db, account);
+    expect(await row(item.id)).toMatchObject({ references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "tx:tronhash"]) });
   });
 
   it("the vault's payment failed: failed (nothing was sent), 1Click isn't asked", async () => {

@@ -9,14 +9,17 @@ import type { Rules } from "./domain";
 import { dataKey, openGrant } from "./grant-store";
 import { NAIRA_BANK } from "./naira-payee";
 import { telegramOwnerSession } from "./owner";
-import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
+import { claimWalletCreation, releaseFeeHoldsForTests, SuiOutcomeUnknown, SuiVaultRefusal, walletCreatedToday } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
 import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts, suiCashOutView } from "./sui-cash-out";
 import { suiCashOutWords } from "../components/sui-outcome";
 import { makeSuiPracticeRamp } from "./ramp";
 import { applySuiLinqUpdate, creditSuiFee, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
-import { ownerAlreadyPaidRef, settleOwnerPays } from "./sui-owner-pay";
+import { ownerAlreadyPaidRef, ownerPayKindFor, settleOwnerPays } from "./sui-owner-pay";
+import { SUI_USDC_ONECLICK } from "./oneclick";
+import { suiParkedChoices } from "./agent/view";
+import { USDT_TRON } from "./test-fixtures";
 import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
 import { onboardingState } from "./onboarding";
 import { policyNeedsSigning } from "./owner-actions";
@@ -99,7 +102,8 @@ vi.mock("./sui", async (importOriginal) => {
   };
   return {
     ...real,
-    buildSponsored: (tx: Transaction, sender: string) => real.buildSponsored(tx, sender, { client: client as never, sponsor }),
+    buildSponsored: (tx: Transaction, sender: string, db: any) => real.buildSponsored(tx, sender, db, { client: client as never, sponsor }),
+    buildOwnerFreezeSponsored: (tx: Transaction, sender: string, db: any) => real.buildOwnerFreezeSponsored(tx, sender, db, { client: client as never, sponsor }),
     executeSigned: h.executeSigned,
     checkOutcome: h.checkOutcome,
     readVault: h.readVault,
@@ -143,6 +147,13 @@ vi.mock("./naira-pay", async (importOriginal) => {
 // The naira provider (Linq, faked: no network): every order it is asked for, and its answer.
 const ramp = vi.hoisted(() => ({ provider: null as unknown, orders: [] as { orderId: string; ngnKobo: bigint; usdMicros: bigint; exactNgn?: boolean; refundAddress: string }[] }));
 vi.mock("./ramp-orders", async (importOriginal) => ({ ...(await importOriginal<typeof import("./ramp-orders")>()), rampProvider: () => ramp.provider }));
+
+// 1Click, faked: whether this build runs on Sui mainnet (only there is a live quote asked for), and the live quote.
+const oc = vi.hoisted(() => ({ mainnet: false, liveQuote: vi.fn() }));
+vi.mock("./oneclick", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./oneclick")>();
+  return { ...real, onSuiMainnet: () => oc.mainnet, liveQuoteFromSui: (...a: unknown[]) => oc.liveQuote(...a) };
+});
 
 vi.mock("./tokens", async (importOriginal) => {
   const real = await importOriginal<typeof import("./tokens")>();
@@ -247,7 +258,10 @@ beforeEach(async () => {
   await t.reset();
   await seed();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  releaseFeeHoldsForTests();
+});
 afterAll(() => t.close());
 
 // --- decoding what was built ---------------------------------------------------
@@ -819,23 +833,75 @@ describe("when the network can't confirm", () => {
   });
 });
 
-describe("Bursr's daily network-fee allowance", () => {
+describe("Bursr's daily network-fee allowance for the owner's approvals", () => {
   const spent = async () => {
+    const row = await t.db.setting.findUnique({ where: { key: `sui_owner_fee_spent:${localDay(new Date(), "Africa/Lagos")}` } });
+    return BigInt(row?.value ?? "0");
+  };
+  const agentSpent = async () => {
     const row = await t.db.setting.findUnique({ where: { key: `sui_fee_spent:${localDay(new Date(), "Africa/Lagos")}` } });
     return BigInt(row?.value ?? "0");
   };
   afterEach(() => {
     delete process.env.SUI_DAILY_FEE_BUDGET;
+    delete process.env.SUI_DAILY_OWNER_FEE_BUDGET;
+    delete process.env.SUI_DAILY_SPONSOR_CEILING;
   });
 
-  it("an owner approval counts what it burned, and is never refused by the allowance, even when it's used up", async () => {
+  it("pausing payments counts what it burned, and is never refused, past the owner's allowance or Bursr's ceiling", async () => {
     await withVault();
-    process.env.SUI_DAILY_FEE_BUDGET = "1000"; // far below one approval's fee
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = "1000"; // far below one approval's fee
+    process.env.SUI_DAILY_SPONSOR_CEILING = "1000";
     const before = await spent();
     const p = await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
     h.executeSigned.mockResolvedValueOnce({ ...done(digestOf(p)), gasUsed: 2_500_000n });
     await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toMatchObject({ state: "done" });
     expect((await spent()) - before).toBe(2_500_000n);
+    // In the owner's own pot, never the agent's.
+    expect(await agentSpent()).toBe(0n);
+  });
+
+  it("any other approval past the owner's allowance is refused before anything is signed, in plain words", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = "1000";
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n })).rejects.toThrow(
+      "Bursr's network-fee allowance for your wallet is used up for today. Try again tomorrow.",
+    );
+    await expect(prepareSuiOwnerTx(t.db, owner, "agent_unfreeze")).rejects.toThrow("Try again tomorrow.");
+  });
+
+  it("past Bursr's ceiling across every business, the owner hears Bursr is busy", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    process.env.SUI_DAILY_SPONSOR_CEILING = "1000";
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n })).rejects.toThrow("Bursr is busy. Try again later.");
+  });
+
+  it("an approval holds its fee until it is sent; cancelling it frees the allowance", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = String((await spent()) + 5_000_000n); // room for one 3.9M approval, not two
+    const first = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n })).rejects.toThrow("Try again tomorrow.");
+    await cancelSuiOwnerTx(t.db, owner, first.correlationId);
+    const second = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    // Sent: what it burned is recorded and the rest of its hold is free.
+    h.executeSigned.mockResolvedValueOnce({ ...done(digestOf(second)), gasUsed: 1_000_000n });
+    const before = await spent();
+    await submitSuiOwnerTx(t.db, owner, { correlationId: second.correlationId, signature: await sign(second) });
+    expect((await spent()) - before).toBe(1_000_000n);
+  });
+
+  it("a refusal on the network records what it burned and frees the rest of its hold", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = String((await spent()) + 5_000_000n);
+    const p = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    h.executeSigned.mockRejectedValueOnce(new SuiVaultRefusal(4, "vault", false, digestOf(p), "Your Bursr wallet doesn't hold that much.", 0n));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow();
+    // Nothing burned and nothing held any more: the next approval fits.
+    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n })).resolves.toMatchObject({ kind: "withdraw" });
   });
 
   it("setting up the wallet counts too (the fee limit when the network left the fee out)", async () => {
@@ -865,6 +931,37 @@ describe("Bursr's daily network-fee allowance", () => {
     h.checkOutcome.mockResolvedValueOnce({ ...done(digestOf(p)), gasUsed: 2_000_000n });
     await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
     expect((await spent()) - before).toBe(3_900_000n);
+  });
+});
+
+describe("one new wallet a day per sign-in", () => {
+  it("a sign-in that already created a wallet today is told so before signing anything", async () => {
+    await claimWalletCreation(t.db, OWNER, "an-earlier-setup");
+    await expect(prepareSuiOwnerTx(t.db, owner, "vault_create")).rejects.toThrow("You can create one wallet a day. Try again tomorrow.");
+  });
+
+  it("a wallet made today uses the day's one creation", async () => {
+    await withVault();
+    expect(await walletCreatedToday(t.db, OWNER)).toBe(true);
+  });
+
+  it("claimed right before sending: a second setup approval prepared meanwhile can't also be sent", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    await claimWalletCreation(t.db, OWNER, "another-setup");
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow("You can create one wallet a day.");
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("a setup that certainly made nothing gives the day's creation back; one the network can't confirm keeps it", async () => {
+    const p = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    h.executeSigned.mockRejectedValueOnce(new Error("Your passkey's signature was refused.", { cause: new Error("invalid") }));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow();
+    expect(await walletCreatedToday(t.db, OWNER)).toBe(false);
+
+    const again = await prepareSuiOwnerTx(t.db, owner, "vault_create");
+    h.executeSigned.mockRejectedValueOnce(new SuiOutcomeUnknown(digestOf(again)));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: again.correlationId, signature: await sign(again) })).resolves.toMatchObject({ state: "unknown" });
+    expect(await walletCreatedToday(t.db, OWNER)).toBe(true);
   });
 });
 
@@ -2284,5 +2381,231 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
       expect(p.summary).toMatch(/Bursr's fee of \$0\.15\./);
       expect(await order(view.id)).toMatchObject({ setupFeeMicros: "0" });
     });
+  });
+});
+
+// --- "Pay it yourself" on another chain, through NEAR Intents (pay_crosschain_owner) ----------------------------
+
+describe("pay it yourself on another chain (a week that came back through 1Click)", () => {
+  // Wednesday 9 Dec 2026, Lagos: the week of 7 Dec is this week.
+  const WED = new Date("2026-12-09T10:00:00Z");
+  const THIS_WEEK = "2026-12-07";
+  const TRON = "TXYZ1234567890abcdefghijklmnopqrst";
+  const DEPOSIT = "0x" + "de".repeat(32);
+  const onTron = () => ({ token: USDT_TRON, address: TRON, memo: null });
+  const CAME_BACK = "The money for this week came back because the exchange service couldn't deliver it. The agent can't pay this week again. Pay it yourself.";
+  let tunde = "";
+
+  function quote(over: Record<string, unknown> = {}, echo: Record<string, string> = {}) {
+    const quoteRequest = { recipient: TRON, destinationAsset: USDT_TRON.assetId, originAsset: SUI_USDC_ONECLICK, refundTo: VAULT_ID, ...echo };
+    return {
+      ok: true,
+      quote: {
+        depositAddress: DEPOSIT,
+        depositMemo: null,
+        amountIn: 51_000_000n,
+        minAmountIn: 50_500_000n,
+        amountOut: 50_000_000n,
+        deadline: new Date(WED.getTime() + 20 * 60_000).toISOString(),
+        echo: quoteRequest,
+        correlationId: "c0ffee",
+        signature: "ed25519:signed-by-1click",
+        timestamp: WED.toISOString(),
+        timeEstimateSec: 40,
+        raw: { correlationId: "c0ffee", signature: "ed25519:signed-by-1click", quoteRequest, quote: { depositAddress: DEPOSIT, amountIn: "51000000", amountOut: "50000000" } },
+        ...over,
+      },
+    };
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(WED);
+    await withVault();
+    tunde = (await t.db.payee.create({ data: { name: "Tunde", category: "staff", payout: JSON.stringify(onTron()), recurring: JSON.stringify({ amountUsd: usd(50), every: "week" }) } })).id;
+    h.chain.balance = 1_000_000_000n;
+    // The vault paid this week to 1Click already (that payment came back): the order shows it paid.
+    h.chain.orders[tunde] = { kind: 0, max: 51_500_000n, paid: true, lastPeriod: suiPeriodIndex("week", THIS_WEEK) };
+    oc.mainnet = true;
+    oc.liveQuote.mockReset();
+    oc.liveQuote.mockResolvedValue(quote());
+  });
+  afterEach(() => {
+    oc.mainnet = false;
+  });
+
+  async function cameBack(over: Record<string, unknown> = {}) {
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "approved" } });
+    return t.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "wages",
+        payeeId: tunde,
+        payeeName: "Tunde",
+        forWhat: "Weekly pay",
+        amountUsd: usd(50),
+        payout: JSON.stringify(onTron()),
+        placement: "in",
+        dueKey: `${tunde}@2026-12-11`,
+        payPeriod: THIS_WEEK,
+        payStatus: "waiting",
+        payCode: "owner:past",
+        payReason: CAME_BACK,
+        attempts: 1,
+        // Its own earlier try through 1Click (refunded, then tried again: lib/pay.ts alreadyPaidForPeriod parked it).
+        references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`, "tx:refund"]),
+        ...over,
+      },
+    });
+  }
+  const row = (id: string) => t.db.planItem.findUniqueOrThrow({ where: { id } });
+
+  it("is offered on mainnet as Pay it yourself, never off mainnet or for a payout that needs a memo", async () => {
+    const item = await cameBack();
+    const r = { kind: "wages", payPeriod: THIS_WEEK, payout: onTron(), payCode: "owner:past" };
+    expect(ownerPayKindFor(item)).toBe("pay_crosschain_owner");
+    expect(suiParkedChoices(r)).toEqual({ payKind: "pay_crosschain_owner", canRelease: false });
+    expect(suiParkedChoices({ ...r, payout: { ...onTron(), memo: "123" } }).payKind).toBeNull();
+    oc.mainnet = false;
+    expect(suiParkedChoices(r).payKind).toBeNull();
+  });
+
+  it("refuses off mainnet, before asking 1Click for anything", async () => {
+    oc.mainnet = false;
+    const item = await cameBack();
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow("Paying people on other chains starts when Bursr on Sui goes live.");
+    expect(oc.liveQuote).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+  });
+
+  it("gets a fresh quote for exactly their pay, then owner_pay_order of its price to 1Click's deposit address", async () => {
+    const item = await cameBack();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    expect(oc.liveQuote).toHaveBeenCalledTimes(1);
+    const [asked] = oc.liveQuote.mock.calls[0];
+    expect(asked).toMatchObject({ amountOut: 50_000_000n, refundTo: VAULT_ID, payout: { address: TRON, token: { assetId: USDT_TRON.assetId } } });
+    expect(p.summary).toBe(
+      "Pay Tunde $50.00 in USDT on Tron for the week of 7 Dec, through NEAR Intents: $51.00 from your Bursr wallet, including up to $1.00 exchange fee so they get the full amount. Anything not needed comes back to your wallet. Bursr pays the network fee.",
+    );
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["owner_pay_order"]);
+    const [, , key, person, period, to, amount] = calls[0].args;
+    expect(vecU8(pure(key))).toEqual(suiPaymentKey(`${item.id}:owner:1`));
+    expect(text(pure(person))).toBe(tunde);
+    expect(u64(pure(period))).toBe(BigInt(suiPeriodIndex("week", THIS_WEEK)));
+    expect(addr(pure(to))).toBe(normalizeSuiAddress(DEPOSIT));
+    expect(u64(pure(amount))).toBe(51_000_000n);
+    // Held by this approval, with 1Click's signed quote saved under the owner's key before anything is sent.
+    const held = await row(item.id);
+    expect(held).toMatchObject({ payStatus: "paying", payCode: expect.stringMatching(/^owner_paying:past\|/), references: "[]" });
+    const saved = JSON.parse(held.quote!);
+    expect(saved.ownerLive).toMatchObject({ key: `${item.id}:owner:1`, depositAddress: normalizeSuiAddress(DEPOSIT), amountIn: "51000000", signature: "ed25519:signed-by-1click" });
+    expect(saved.crossCameBack).toBe(true);
+  });
+
+  it("sent: recorded with the vault's transaction and 1Click's deposit address, so the delivery is followed; the signed quote is in the record", async () => {
+    const item = await cameBack();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).resolves.toMatchObject({ state: "done" });
+    expect(await row(item.id)).toMatchObject({
+      payStatus: "sent",
+      payCode: null,
+      amountSent: "51000000",
+      amountReceived: "50000000",
+      networkFee: "1000000",
+      references: JSON.stringify([digestOf(p), `1click:${normalizeSuiAddress(DEPOSIT)}`]),
+    });
+    const audit = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "owner_pay_crosschain_owner" } });
+    expect(JSON.parse(audit.data ?? "{}").quote).toMatchObject({ signature: "ed25519:signed-by-1click" });
+  });
+
+  it("every check before anything is signed: their saved address and token, refunds to the vault, the full amount, a payable deposit address, time left", async () => {
+    const item = await cameBack();
+    const cases: [unknown, RegExp][] = [
+      [quote({}, { recipient: "TSomeoneElse000000000000000000000" }), /wasn't for their saved payment details/],
+      [quote({}, { destinationAsset: "nep141:someother.near" }), /wasn't for their saved payment details/],
+      [quote({}, { refundTo: "0x" + "99".repeat(32) }), /refund back to your Bursr wallet/],
+      [quote({}, { recipientType: "INTENTS" }), /wasn't for their saved payment details/],
+      [quote({ amountOut: 49_000_000n }), /wouldn't deliver the full amount/],
+      [quote({ depositMemo: "42" }), /can't pay/],
+      [quote({ depositAddress: "not-a-sui-address" }), /can't pay/],
+      [quote({ deadline: new Date(WED.getTime() + 60_000).toISOString() }), /ran out/],
+      [quote({ amountIn: 56_000_000n }), /more than 10% over their pay/],
+      [{ ok: false, reason: "No price quote: 503" }, /couldn't give a price just now/],
+    ];
+    for (const [answer, words] of cases) {
+      oc.liveQuote.mockResolvedValueOnce(answer);
+      await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow(words);
+      // Nothing claimed: it stays with the owner.
+      expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+    }
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("a week the wallet shows paid is paid again only when Bursr's record says that payment came back", async () => {
+    // No 1Click try on this item and nothing refunded for the week: refused.
+    const plain = await cameBack({ references: "[]", payReason: "This week has passed, so the agent can't pay it. Pay it yourself." });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: plain.id })).rejects.toThrow("Already paid for that week.");
+    // A refunded payment for that week (another item, a twin that came back) is the record: it never blocks.
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
+    await t.db.planItem.create({
+      data: {
+        planId: plan.id,
+        kind: "wages",
+        payeeId: tunde,
+        payeeName: "Tunde",
+        forWhat: "Weekly pay",
+        amountUsd: usd(50),
+        payout: JSON.stringify(onTron()),
+        placement: "in",
+        payPeriod: THIS_WEEK,
+        payStatus: "refunded",
+        references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`]),
+      },
+    });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: plain.id })).resolves.toMatchObject({ kind: "pay_crosschain_owner" });
+  });
+
+  it("the record that it came back outlives a cancelled approval (a claim clears the item's references)", async () => {
+    const item = await cameBack();
+    const first = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    await cancelSuiOwnerTx(t.db, owner, first.correlationId);
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past", references: "[]" });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).resolves.toMatchObject({ kind: "pay_crosschain_owner" });
+  });
+
+  it("a sent or delivered twin for that week blocks it; a second approval while one is open is refused", async () => {
+    const item = await cameBack();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow(/already being paid/);
+    await cancelSuiOwnerTx(t.db, owner, p.correlationId);
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
+    await t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: tunde, payeeName: "Tunde", forWhat: "Weekly pay", amountUsd: usd(50), payout: JSON.stringify(onTron()), placement: "in", payPeriod: THIS_WEEK, payStatus: "delivered", references: "[]" },
+    });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow("Already paid for that week.");
+  });
+
+  it("right before sending: changed payment details, or a price about to run out, send nothing and give it back", async () => {
+    const item = await cameBack();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    await t.db.payee.update({ where: { id: tunde }, data: { payout: JSON.stringify({ ...onTron(), address: "TNewAddress00000000000000000000000" }) } });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow(/details changed/);
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+
+    await t.db.payee.update({ where: { id: tunde }, data: { payout: JSON.stringify(onTron()) } });
+    const again = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    // The approval never outlives the price (deadline less 2 minutes), and the price is checked again at sending.
+    expect(Date.parse(again.expiresAt)).toBeLessThanOrEqual(WED.getTime() + 4 * 60_000);
+    vi.setSystemTime(new Date(WED.getTime() + 19 * 60_000));
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: again.correlationId, signature: await sign(again) })).rejects.toThrow();
+    expect(h.executeSigned).not.toHaveBeenCalled();
+  });
+
+  it("only regular pay to someone on another chain: the kind must fit the payment", async () => {
+    const item = await cameBack();
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id })).rejects.toThrow(/Refresh the page/);
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", {})).rejects.toThrow(/Refresh the page/);
   });
 });

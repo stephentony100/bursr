@@ -46,6 +46,28 @@ describe("suiReceipt", () => {
     });
   });
 
+  it("cross-chain, with 1Click's explorer link (txurl:): the destination hash links to it", () => {
+    expect(suiReceipt([`${DIGEST}@11`, "1click:0xdeposit", `tx:${DEST_HASH}`, "txurl:https://tronscan.org/#/transaction/abc"], net)).toEqual({
+      kind: "paid",
+      wallet: { digest: DIGEST, url: `https://suiscan.xyz/testnet/tx/${DIGEST}` },
+      destination: { hash: DEST_HASH, url: "https://tronscan.org/#/transaction/abc" },
+    });
+  });
+
+  it("never links anything but https: a javascript:, data: or http link is dropped, the hash still shown", () => {
+    for (const bad of ["javascript:alert(document.cookie)", "JAVASCRIPT:alert(1)", "data:text/html,x", "http://tronscan.org/x", "not a url"]) {
+      expect(suiReceipt([`${DIGEST}@11`, "1click:0xdeposit", `tx:${DEST_HASH}`, `txurl:${bad}`], net)).toEqual({
+        kind: "paid",
+        wallet: { digest: DIGEST, url: `https://suiscan.xyz/testnet/tx/${DIGEST}` },
+        destination: { hash: DEST_HASH },
+      });
+    }
+  });
+
+  it("a txurl: ref is never read as a Sui digest", () => {
+    expect(suiReceipt([`txurl:https://suiscan.xyz/${DIGEST}`], net)).toEqual({ kind: "none" });
+  });
+
   it("paid outside Bursr: no refs at all", () => {
     expect(suiReceipt([], net)).toEqual({ kind: "outside" });
   });

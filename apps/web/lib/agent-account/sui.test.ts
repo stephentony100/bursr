@@ -37,13 +37,13 @@ vi.mock("../oneclick", async (importOriginal) => {
 });
 
 import { resetSuiNetworkCache, suiNetwork, suiUsdcToken, SuiWrongChain } from "../sui-network";
-import { recordSponsorSpend, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP } from "../sui";
+import { recordSponsorSpend, releaseFeeHoldsForTests, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP, SUI_SPONSOR_BUSY_AGENT } from "../sui";
 import { refusalForSuiVaultError, suiPaymentKey, suiPersonKey } from "../sui-vault";
 import { scoped } from "../tenant";
 import { localDay, localHour } from "../schedule";
 import type { PrismaClient } from "../generated/prisma/client";
 import type { ActionRequest } from "./evaluate";
-import { SuiVaultAccount } from "./sui";
+import { httpsUrl, SuiVaultAccount } from "./sui";
 import { agentAccount } from "../agent-account";
 import { sealGrant } from "../grant-store";
 import { createTestDb } from "../test-db";
@@ -102,6 +102,9 @@ beforeEach(() => {
   h.vaultKeyUsed.mockReset();
   h.getStatus.mockReset();
 });
+
+
+afterEach(() => releaseFeeHoldsForTests());
 
 describe("SuiVaultAccount.status", () => {
   it("maps the vault's fields and the current window", async () => {
@@ -477,6 +480,30 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     }
   });
 
+  it("past Bursr's ceiling across every business: waits until the next UTC day, its key kept; nothing signed or sent", async () => {
+    const keep = process.env.SUI_DAILY_SPONSOR_CEILING;
+    process.env.SUI_DAILY_SPONSOR_CEILING = "1000";
+    const { client, calls } = fakeClient();
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
+      expect(out.status).toBe("refused");
+      if (out.status !== "refused") return;
+      expect(out.refusal).toMatchObject({ code: "network_fee_allowance_used_up", layer: "request", message: SUI_SPONSOR_BUSY_AGENT });
+      expect(out.refusal.keepKey).toBeUndefined();
+      // retryAt makes it an uncounted try (lib/pay.ts): the same key is replayed tomorrow.
+      const at = out.refusal.retryAt!;
+      expect(at.toISOString().slice(0, 10)).toBe(new Date(Date.now() + 86_400_000).toISOString().slice(0, 10));
+      expect(at.getUTCHours()).toBe(0);
+      expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+      expect(sign).not.toHaveBeenCalled();
+    } finally {
+      sign.mockRestore();
+      if (keep === undefined) delete process.env.SUI_DAILY_SPONSOR_CEILING;
+      else process.env.SUI_DAILY_SPONSOR_CEILING = keep;
+    }
+  });
+
   it("refuses, transient until tomorrow, once Bursr's daily fee allowance is used up; nothing signed or sent", async () => {
     await recordSponsorSpend(BIZ(), 197_000_000n);
     const { client, calls } = fakeClient();
@@ -686,7 +713,18 @@ describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit 
 
   it("SUCCESS is delivered, with the destination chain's transaction and the amount that arrived", async () => {
     h.getStatus.mockResolvedValue(status("SUCCESS", { amountOut: "50000000", destinationChainTxHashes: [{ hash: "tronhash", explorerUrl: "https://tronscan.org" }] }));
-    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "done", txHash: "tronhash", amountOut: 50_000_000n, deliveredTo });
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "done", txHash: "tronhash", txUrl: "https://tronscan.org/", amountOut: 50_000_000n, deliveredTo });
+  });
+
+  it("keeps 1Click's destination link only when it is https: never a javascript: or plain http link", async () => {
+    for (const bad of ["javascript:alert(1)", "http://tronscan.org/#/transaction/tronhash", "data:text/html,hi", "not a url", ""]) {
+      h.getStatus.mockResolvedValue(status("SUCCESS", { amountOut: "50000000", destinationChainTxHashes: [{ hash: "tronhash", explorerUrl: bad }] }));
+      expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "done", txHash: "tronhash", amountOut: 50_000_000n, deliveredTo });
+    }
+    h.getStatus.mockResolvedValue(status("SUCCESS", { destinationChainTxHashes: [{ hash: "tronhash", explorerUrl: "https://tronscan.org/#/transaction/tronhash" }] }));
+    expect((await account().outcome(`1click:${DEPOSIT}`)).txUrl).toBe("https://tronscan.org/#/transaction/tronhash");
+    expect(httpsUrl("https://basescan.org/tx/0xabc")).toBe("https://basescan.org/tx/0xabc");
+    expect(httpsUrl("JaVaScRiPt:alert(1)")).toBeNull();
   });
 
   it("REFUNDED is refunded: the money comes back to the vault (the sweep pulls it in)", async () => {
@@ -746,6 +784,24 @@ describe("SuiVaultAccount.freezePayments: the agent pauses the wallet (it can ne
     expect(await sponsorKey.getPublicKey().verifyTransaction(bytes, signatures[1])).toBe(true);
     // The fee counts against the business's allowance like any agent transaction.
     expect(await sponsorSpentToday(BIZ())).toBe(2_500_000n);
+  });
+
+  it("is never refused for the business's fee allowance or Bursr's ceiling (a safety action), and still counts its fee", async () => {
+    await recordSponsorSpend(BIZ(), 260_000_000n); // past the agent's 0.2 SUI
+    const keep = process.env.SUI_DAILY_SPONSOR_CEILING;
+    process.env.SUI_DAILY_SPONSOR_CEILING = "1000"; // and past the ceiling across businesses
+    try {
+      const { client, calls } = fakeClient();
+      await payingAccount({ client }).freezePayments();
+      expect(`${sentCall(calls).call.module}::${sentCall(calls).call.function}`).toBe("vault::freeze_payments");
+      expect(await sponsorSpentToday(BIZ())).toBe(262_500_000n);
+      // A payment, meanwhile, waits.
+      const out = await payingAccount({ client: fakeClient().client }).execute(withdraw(), "item-1:withdraw");
+      expect(out.status).toBe("refused");
+    } finally {
+      if (keep === undefined) delete process.env.SUI_DAILY_SPONSOR_CEILING;
+      else process.env.SUI_DAILY_SPONSOR_CEILING = keep;
+    }
   });
 
   it("throws when it can't, so the caller says so (and still stops paying on its own side)", async () => {

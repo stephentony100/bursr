@@ -9,6 +9,7 @@ import { isSuiBackend } from "../sui-state";
 import { isSuiOwnerCode, SUI_OWNER_CODE, suiOwnerCode } from "../sui-route";
 import { handledItemWhere } from "../plans";
 import { suiUsdcToken } from "../sui-network";
+import { onSuiMainnet } from "../oneclick";
 import { ownerPayKindFor, type SuiOwnerPayKind } from "../sui-owner-pay";
 
 // What the owner sees of the agent: what it's doing, what it needs from them,
@@ -156,7 +157,7 @@ export interface SuiParkedChoices {
   canRelease: boolean;
 }
 
-/** Sui: the agent may be let try again unless the week or month has passed, the person is paid on another chain, or the naira rate needs a new ceiling. */
+/** Sui: the agent may be let try again unless the week or month has passed, the person is paid on another chain off mainnet, or the naira rate needs a new ceiling. */
 export function suiParkedChoices(r: { kind: string; payPeriod: string | null; payout: Payout | null; payCode: string | null }): SuiParkedChoices {
   const token = r.payout?.token;
   if (r.payCode === suiOwnerCode("rate")) return { payKind: "rate_update", canRelease: false };
@@ -165,7 +166,10 @@ export function suiParkedChoices(r: { kind: string; payPeriod: string | null; pa
   if (isNairaPayout(r.payout)) return { payKind: "pay_naira_owner", canRelease: r.payCode !== suiOwnerCode("naira") && r.payCode !== suiOwnerCode("past") };
   const usdcOnSui = token?.chain === "sui" && token.assetId === suiUsdcToken().assetId;
   const stuck = r.payCode === suiOwnerCode("past") || r.payCode === suiOwnerCode("cross_chain_testnet") || r.payCode === suiOwnerCode("memo");
-  return { payKind: usdcOnSui ? ownerPayKindFor(r) : null, canRelease: !stuck };
+  // Regular pay to someone on another chain (a week that came back through 1Click, a week that passed): the owner pays it
+  // through NEAR Intents at a fresh, checked price. Mainnet only; never a payout that needs a memo.
+  const crossChain = !!token && token.chain !== "sui" && !r.payout?.memo?.trim() && r.payCode !== suiOwnerCode("memo") && onSuiMainnet() && ownerPayKindFor(r) === "pay_crosschain_owner";
+  return { payKind: usdcOnSui ? ownerPayKindFor(r) : crossChain ? "pay_crosschain_owner" : null, canRelease: !stuck };
 }
 
 function ownerPayFor(r: { kind: string; payPeriod: string | null; payout: string; payCode: string | null }): SuiParkedChoices {

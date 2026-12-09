@@ -14,6 +14,9 @@ import type { SuiNetwork } from "./sui-network";
 //                                         nothing to link to
 //   `1click:<depositAddress>`            paid through NEAR Intents 1Click; the
 //                                         deposit address itself isn't shown
+//   `txurl:<https url>`                  1Click's explorer link for the
+//                                         destination chain's transaction; shown
+//                                         as its link, and only if it is https
 //   (no refs at all)                     the owner paid it outside Bursr
 
 export interface SuiWalletReceipt {
@@ -35,6 +38,17 @@ export interface SuiReceipt {
 const ALREADY_PAID = "already-paid:";
 const ONECLICK_REF = "1click:";
 const TX_PREFIX = "tx:";
+const TX_URL_PREFIX = "txurl:";
+
+/** An https link, as given, or null: never any other scheme (no `javascript:` or `data:` link can reach the page). */
+function httpsLink(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname ? u.href : null;
+  } catch {
+    return null;
+  }
+}
 
 // A Sui transaction digest: 32 bytes, base58-encoded (the base58 alphabet
 // drops 0, O, I and l), which comes out to 43 or 44 characters.
@@ -53,9 +67,14 @@ export function suiReceipt(references: string[], network: Pick<SuiNetwork, "expl
   const crossChain = references.some((r) => r.startsWith(ONECLICK_REF));
   let wallet: SuiWalletReceipt | undefined;
   let destination: SuiDestinationReceipt | undefined;
+  let destinationUrl: string | null = null;
 
   for (const ref of references) {
     if (ref.startsWith(ONECLICK_REF)) continue; // the deposit address itself: nothing to link to
+    if (ref.startsWith(TX_URL_PREFIX)) {
+      if (!destinationUrl) destinationUrl = httpsLink(ref.slice(TX_URL_PREFIX.length));
+      continue;
+    }
 
     if (ref.startsWith(TX_PREFIX)) {
       const hash = ref.slice(TX_PREFIX.length);
@@ -72,6 +91,7 @@ export function suiReceipt(references: string[], network: Pick<SuiNetwork, "expl
     if (!wallet && SUI_DIGEST.test(digest)) wallet = { digest, url: network.explorer("tx", digest) };
   }
 
+  if (destination && destinationUrl) destination = { ...destination, url: destinationUrl };
   if (!wallet && !destination) return { kind: "none" };
   return { kind: "paid", ...(wallet ? { wallet } : {}), ...(destination ? { destination } : {}) };
 }
