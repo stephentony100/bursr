@@ -3,7 +3,7 @@ import { ObjectError, SimulationError, TransactionError, type SuiClientTypes } f
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { bcs } from "@mysten/sui/bcs";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
-import { deriveDynamicFieldID, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
+import { deriveDynamicFieldID, fromBase64, isValidSuiAddress, isValidSuiObjectId, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
 import { localDay } from "./schedule";
@@ -27,6 +27,10 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   sweepIntoVault, which only calls vault::receive_refund and
 //   vault::receive_funds on USDC (SUI_SWEEP_CALLS: both only add money to the
 //   vault, never recover_funds) and draws nothing from the sponsor's balance;
+// - on the Sui test network only, practice naira in (preparePracticeTopUp)
+//   has the sponsor send its own test USDC to a vault's address balance with
+//   balance::send_funds, checked before signing (checkPracticeTopUp: the
+//   framework's balance calls on USDC only, to that vault, never on mainnet);
 // - the agent's own transactions go through one door, buildAgentSponsored,
 //   which always allows only vault::pay, pay_order and freeze_payments on USDC
 //   (SUI_AGENT_CALLS) and always charges the business's daily fee allowance
@@ -1083,6 +1087,151 @@ async function sweepTry(vaultId: string, options: SweepOption): Promise<SuiSweep
     if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
   }
   return { swept: coins.length, amount, more, fromBalance };
+}
+
+// --- practice naira in: the sponsor's test USDC into a vault (Sui testnet only) --------------
+
+/** The most one practice top-up sends: $100 of test USDC (6 decimals), the practice limit for one order. */
+export const SUI_PRACTICE_TOP_UP_MAX = 100_000_000n;
+/** The framework calls a practice top-up may make, on USDC only: take the sponsor's own USDC and send it on. */
+const PRACTICE_TOP_UP_CALLS: readonly string[] = ["balance::send_funds", "balance::redeem_funds", "coin::redeem_funds", "coin::into_balance", "coin::send_funds", "coin::destroy_zero"];
+const SUI_FRAMEWORK = normalizeSuiAddress("0x2");
+
+/** The sponsor holds less test USDC than a practice top-up needs. */
+export class SuiPracticeShort extends Error {
+  constructor() {
+    super("The practice exchange is short of test USDC right now. Try a smaller amount, or try again later.");
+    this.name = "SuiPracticeShort";
+  }
+}
+
+/** The Sui address a pure input holds, or null. */
+function pureAddress(data: BuiltData, arg: unknown): string | null {
+  const a = arg as { $kind?: string; Input?: number } | undefined;
+  if (a?.$kind !== "Input" || typeof a.Input !== "number") return null;
+  const input = data.inputs[a.Input] as { $kind?: string; Pure?: { bytes: string } } | undefined;
+  if (input?.$kind !== "Pure" || !input.Pure) return null;
+  try {
+    return normalizeSuiAddress(bcs.Address.parse(fromBase64(input.Pure.bytes)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What the sponsor checks before it signs a practice top-up it sends itself: Sui testnet only; sender and gas owner the
+ * sponsor, gas from its address balance under the fee ceiling; only the framework's balance and coin calls on USDC
+ * (taking its own USDC and sending it on: PRACTICE_TOP_UP_CALLS), with exactly one balance::send_funds, to the vault,
+ * and change only ever sent back to the sponsor; no other command but splitting and merging coins. Exported for its
+ * tests only.
+ */
+export function checkPracticeTopUp(data: BuiltData, sponsorAddress: string, vaultId: string) {
+  const refuse = (why: string): never => {
+    throw new Error("Bursr couldn't add the practice money.", { cause: new Error(`Bursr won't sign this practice top-up: ${why}`) });
+  };
+  if (suiNetwork().network !== "testnet") refuse("practice top-ups are for the Sui test network only.");
+  if (!data.sender || !sameAddress(data.sender, sponsorAddress)) refuse("it isn't sent by Bursr's sponsor.");
+  if (!data.gasData.owner || !sameAddress(data.gasData.owner, sponsorAddress)) refuse("it isn't paid by Bursr's sponsor.");
+  if (data.gasData.payment?.length !== 0) refuse("it pays its fee with coins, not the sponsor's balance.");
+  if (!/^\d+$/.test(String(data.gasData.budget ?? "")) || BigInt(data.gasData.budget!) > maxSponsoredGas()) refuse("its fee limit is too high.");
+  for (const input of data.inputs) {
+    if (input.$kind !== "FundsWithdrawal") continue;
+    if (input.FundsWithdrawal.withdrawFrom.$kind !== "Sender") refuse("it would withdraw money from someone else's balance.");
+  }
+  const vault = normalizeSuiAddress(vaultId);
+  let sends = 0;
+  for (const command of data.commands) {
+    if (touchesGasCoin(command)) refuse("it uses the gas coin, which pays the fee.");
+    if (command.$kind === "SplitCoins" || command.$kind === "MergeCoins") continue;
+    if (command.$kind !== "MoveCall") refuse(`it has a ${command.$kind} command.`);
+    const call = command.MoveCall!;
+    const name = `${call.module}::${call.function}`;
+    if (normalizeSuiAddress(call.package) !== SUI_FRAMEWORK || !PRACTICE_TOP_UP_CALLS.includes(name)) refuse(`it calls ${call.package}::${name}.`);
+    if (!onlyUsdc(call.typeArguments)) refuse(`it calls ${name} with a coin type that isn't USDC.`);
+    if (name === "balance::send_funds") {
+      sends++;
+      if (pureAddress(data, call.arguments[1]) !== vault) refuse("it sends the money somewhere other than the wallet.");
+    }
+    if (name === "coin::send_funds" && pureAddress(data, call.arguments[1]) !== normalizeSuiAddress(sponsorAddress)) refuse("it sends change somewhere other than the sponsor.");
+  }
+  if (sends !== 1) refuse("it doesn't send the money to the wallet exactly once.");
+}
+
+export interface SuiPracticeTopUp {
+  /** The signed transaction's digest (it can be asked about before it is sent). */
+  digest: string;
+  /** The last epoch it can run in, when its bytes say. */
+  maxEpoch: string | null;
+  /** Sends it; its network fee is counted in the sweep's own daily limit (never the agent's allowance). */
+  send(): Promise<SuiExecuted>;
+}
+
+/**
+ * Practice naira in, Sui testnet only: Bursr's sponsor sends `units` of its own test USDC into the vault's address
+ * balance with balance::send_funds (the way NEAR Intents delivers), signed but not sent yet, so the caller can save its
+ * digest first. The vault then pulls it in with vault::receive_funds (sweepIntoVault). Its network fee is held from,
+ * and counted in, the business's sweep limit (SUI_DAILY_SWEEP_BUDGET), never the agent's allowance: past it,
+ * SuiFeeBudgetUsedUp. Refuses mainnet, more than SUI_PRACTICE_TOP_UP_MAX, and a sponsor short of test USDC (SuiPracticeShort).
+ */
+export async function preparePracticeTopUp(vaultId: string, units: bigint, options: SweepOption = {}): Promise<SuiPracticeTopUp> {
+  const net = suiNetwork();
+  if (net.network !== "testnet") throw new Error("Practice top-ups are for the Sui test network only.");
+  if (!isValidSuiObjectId(vaultId)) throw new Error("That isn't a Bursr wallet address.");
+  if (units <= 0n || units > SUI_PRACTICE_TOP_UP_MAX) throw new Error("One practice top-up can be up to $100.");
+  const client = options.client ?? suiClient();
+  const sponsor = options.sponsor ?? sponsorKeypair();
+  const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
+  let held: bigint;
+  try {
+    held = BigInt((await client.getBalance({ owner: sponsorAddress, coinType: net.usdcType, signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).balance.balance);
+  } catch (err) {
+    throw new Error("Bursr couldn't reach the Sui test network just now. Try again in a moment.", { cause: err });
+  }
+  if (held < units) throw new SuiPracticeShort();
+
+  const tx = new Transaction();
+  tx.setSender(sponsorAddress);
+  tx.setGasOwner(sponsorAddress);
+  tx.setGasPayment([]); // from the sponsor's SUI address balance
+  tx.moveCall({
+    target: "0x2::balance::send_funds",
+    typeArguments: [net.usdcType],
+    arguments: [tx.balance({ type: net.usdcType, balance: units, useGasCoin: false }), tx.pure.address(normalizeSuiAddress(vaultId))],
+  });
+  const bytes = await buildReading(tx, client, "prepare the practice top-up", null);
+  const data = Transaction.from(bytes).getData();
+  checkPracticeTopUp(data, sponsorAddress, vaultId);
+  const hold = options.db ? await budgetCheck(options.db, "sweep", BigInt(data.gasData.budget!), new Date()) : undefined;
+  let signature: string;
+  try {
+    signature = (await sponsor.signTransaction(bytes)).signature;
+  } catch (err) {
+    hold?.release();
+    throw err;
+  }
+  return {
+    digest: TransactionDataBuilder.getDigestFromBytes(bytes),
+    maxEpoch: maxEpochOf(bytes),
+    async send() {
+      let sent: unknown;
+      try {
+        sent = await executeSigned(bytes, [signature], { client });
+        return sent as SuiExecuted;
+      } catch (err) {
+        sent = err;
+        throw err;
+      } finally {
+        if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
+      }
+    },
+  };
+}
+
+/** USDC waiting in the vault's address balance (settled only), not yet pulled into its balance. */
+export async function vaultAddressBalance(vaultId: string, { client = suiClient() }: ClientOption = {}): Promise<bigint> {
+  const raw = (await client.getBalance({ owner: vaultId, coinType: suiNetwork().usdcType, signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).balance.addressBalance;
+  if (typeof raw !== "string" || !/^\d{1,20}$/.test(raw)) throw new Error("The money sent to your wallet has a balance Bursr can't read.");
+  return BigInt(raw);
 }
 
 async function countSweepFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold | undefined) {

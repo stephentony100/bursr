@@ -1,10 +1,14 @@
-import { type LinqChain, type LinqClient, usdcUnitsFromDecimal } from "./linq";
+import { createHash } from "node:crypto";
+import { checkSuiOfframp, LinqError, type LinqChain, type LinqClient, type SuiOfframpRequest, suiOfframpBody, usdcUnitsFromDecimal } from "./linq";
+import { suiNetwork } from "./sui-network";
 
 // Naira in and out. A ramp provider turns naira into USDC delivered to the
 // business's vault ("on") and USDC from the vault into naira at a bank
 // ("off"). Bursr talks to one provider through this interface:
 // - practice: no real money. A fixed rate and made-up bank details; on the
-//   Stellar test network the USDC moves on chain (lib/ramp-orders.ts).
+//   Stellar test network the USDC moves on chain (lib/ramp-orders.ts). On the
+//   Sui test network (makeSuiPracticeRamp) the vault really pays test USDC to a
+//   Bursr stand-in for Linq's deposit address, and only the bank is simulated.
 // - linq: Linq's business API (mainnet only, real money). Cash-out today;
 //   naira in waits until Bursr is registered with Linq as a business.
 // Each provider makes cash-out orders on one chain (`chain`): Stellar, or Sui
@@ -117,8 +121,24 @@ function checkAmount(usdMicros: bigint, max: bigint) {
   if (usdMicros > max) throw new RampError(`In practice, one order can be up to $${max / 1_000_000n}.`);
 }
 
-/** A practice provider. `sink`: the practice account that receives cash-out USDC (Bursr's test fee account). */
+/**
+ * A practice provider. `sink`: the practice account that receives cash-out USDC (Bursr's test fee account on Stellar;
+ * on Sui, Bursr's stand-in for Linq's deposit address: makeSuiPracticeRamp).
+ */
 export function makePracticeRamp(sink: () => string, chain: RampChain = "stellar"): RampProvider {
+  if (chain === "sui") return makeSuiPracticeRamp(sink);
+  return {
+    ...practiceBase(chain),
+    async startOffRamp(p) {
+      checkOffRampChain(chain, p);
+      if (p.exactNgn) throw new RampError("Practice payouts of an exact naira amount aren't ready yet.");
+      return { depositAddress: sink(), providerOrderId: null, usdMicros: p.usdMicros, ngnKobo: p.ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
+    },
+  };
+}
+
+/** What every practice provider shares: the fixed rate, made-up bank details for naira in, and any 10-digit account. */
+function practiceBase(chain: RampChain): Omit<RampProvider, "startOffRamp"> {
   return {
     name: "practice",
     chain,
@@ -129,14 +149,99 @@ export function makePracticeRamp(sink: () => string, chain: RampChain = "stellar
     async startOnRamp({ orderId, ngnKobo }) {
       return { bankName: "Practice Bank (no real money)", accountNumber: "0000000000", accountName: "Bursr Practice", reference: orderId, providerOrderId: null, ngnKobo, feeKobo: 0n, expiresAt: null };
     },
-    async startOffRamp(p) {
-      checkOffRampChain(chain, p);
-      if (p.exactNgn) throw new RampError("Practice payouts of an exact naira amount aren't ready yet.");
-      return { depositAddress: sink(), providerOrderId: null, usdMicros: p.usdMicros, ngnKobo: p.ngnKobo, koboPerUsd: PRACTICE_KOBO_PER_USD };
-    },
     async accountName(_bankCode, accountNumber) {
       checkAccountNumber(accountNumber);
       return "Practice account holder";
+    },
+  };
+}
+
+/** A Sui practice order's id: "practice-" and a hash of its key, so the same key brings back the same order, as Linq's does. */
+export const SUI_PRACTICE_ORDER_PREFIX = "practice-";
+
+/** True for a Sui practice order's id (never one of Linq's). */
+export function isSuiPracticeOrderId(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith(SUI_PRACTICE_ORDER_PREFIX);
+}
+
+/** Integer units as the decimal Linq writes ("31.25"), built as a string. */
+function decimalText(units: bigint, decimals: number): string {
+  const scale = 10n ** BigInt(decimals);
+  return `${units / scale}.${(units % scale).toString().padStart(decimals, "0")}`;
+}
+
+/**
+ * The Sui test network's practice provider: the money side is real test USDC, the bank side is simulated.
+ * - A naira payout or cash-out gets a made-up Linq order shaped like Linq's create answer (chain "sui", the network's
+ *   USDC, status "initiated", the amounts at ₦1,600 per $1, Linq's own rounding: exact naira costs
+ *   ceil(naira / rate) to the cent), run through the same request and answer checks as a real one (lib/linq.ts). Its
+ *   deposit address is `sink()`: Bursr's testnet stand-in for Linq (SUI_PRACTICE_LINQ_ADDRESS, or the sponsor's own
+ *   address: lib/sui-practice.ts), which the vault really pays. Up to $100 an order.
+ * - The order's id is "practice-…": once the vault's payment to it is confirmed, its naira counts as reached the bank
+ *   (lib/sui-practice.ts practiceLinqStatus). It has no live status before then: Bursr's own clock limits it.
+ * - Naira in: made-up bank details to "send" the naira to; Bursr then adds test USDC to the vault (lib/sui-naira-in.ts).
+ */
+export function makeSuiPracticeRamp(sink: () => string): RampProvider {
+  const base = practiceBase("sui");
+  return {
+    ...base,
+    async startOffRamp(p) {
+      checkOffRampChain("sui", p);
+      // What the vault sends: exact naira costs Linq's ceil(naira / rate * 100) / 100; exact USDC is whole cents.
+      let units: bigint;
+      if (p.exactNgn) {
+        if (p.ngnKobo <= 0n) throw new RampError("Enter an amount more than zero.");
+        const wholeCents = (p.ngnKobo * 100n + PRACTICE_KOBO_PER_USD - 1n) / PRACTICE_KOBO_PER_USD;
+        units = wholeCents * 10_000n;
+      } else {
+        cents(p.usdMicros);
+        units = p.usdMicros;
+      }
+      checkAmount(units, PRACTICE_MAX_USD);
+      const ngnKobo = p.exactNgn ? p.ngnKobo : ngnFor(units, PRACTICE_KOBO_PER_USD, "off");
+      const req: SuiOfframpRequest = {
+        chain: "sui",
+        amount: p.exactNgn ? { ngnKobo: p.ngnKobo } : { usdcUnits: units },
+        bankAccount: p.bank.accountNumber,
+        bankCode: p.bank.bankCode,
+        bankName: p.bank.bankName,
+        accountName: p.bank.accountName,
+        refundAddress: p.refundAddress,
+        customerRef: p.customerRef,
+        idempotencyKey: p.orderId,
+      };
+      try {
+        const usdcType = suiNetwork().usdcType;
+        suiOfframpBody(req); // the same refusals as a real order, before anything else
+        const o = checkSuiOfframp(
+          {
+            id: `${SUI_PRACTICE_ORDER_PREFIX}${createHash("sha256").update(`sui:${p.orderId}`).digest("hex").slice(0, 24)}`,
+            walletAddress: sink(),
+            coinType: usdcType,
+            chain: "sui",
+            amountStableCoin: decimalText(units, 6),
+            amountNGN: decimalText(ngnKobo, 2),
+            rate: decimalText(PRACTICE_KOBO_PER_USD, 2),
+            status: "initiated",
+            bankAccount: p.bank.accountNumber,
+            bankCode: p.bank.bankCode,
+          },
+          req,
+          usdcType,
+        );
+        return {
+          depositAddress: o.walletAddress,
+          providerOrderId: o.id,
+          usdMicros: o.usdcUnits,
+          ngnKobo: o.ngnKobo,
+          koboPerUsd: PRACTICE_KOBO_PER_USD,
+          bank: { bankCode: p.bank.bankCode, accountNumber: p.bank.accountNumber },
+        };
+      } catch (e) {
+        // In practice there's no service to ask again: a refused order is final, in the same words.
+        if (e instanceof LinqError) throw new RampError(e.message);
+        throw e;
+      }
     },
   };
 }

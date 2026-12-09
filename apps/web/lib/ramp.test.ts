@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { formatNgn, makeLinqRamp, makePracticeRamp, ngnFor, PRACTICE_KOBO_PER_USD, practiceRamp, RampError } from "./ramp";
+import { isValidSuiAddress } from "@mysten/sui/utils";
+import { formatNgn, isSuiPracticeOrderId, makeLinqRamp, makePracticeRamp, makeSuiPracticeRamp, ngnFor, PRACTICE_KOBO_PER_USD, practiceRamp, RampError, type RampProvider } from "./ramp";
 
 describe("naira amounts", () => {
   it("rounds in Bursr's disfavour: the owner pays at most, and receives at least, the exact amount less a kobo", () => {
@@ -116,5 +117,59 @@ describe("Linq ramp on Sui", () => {
     await expect(ramp.startOffRamp({ orderId: "x", usdMicros: 5_000_000n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT, chain: "stellar" })).rejects.toBeInstanceOf(RampError);
     await expect(ramp.startOffRamp({ orderId: "x", usdMicros: 0n, ngnKobo: 0n, bank, customerRef: "b1", refundAddress: VAULT, exactNgn: true })).rejects.toBeInstanceOf(RampError);
     expect(seen).toEqual([]);
+  });
+});
+
+describe("Sui practice provider (testnet): a made-up Linq order, held to the real order's checks", () => {
+  const VAULT = "0x" + "ab".repeat(32);
+  const STAND_IN = "0x" + "5e".repeat(32);
+  const bank = { bankCode: "058", bankName: "GTBank", accountNumber: "0123456789", accountName: "KEMI ADE" };
+  const req = (over: Partial<Parameters<RampProvider["startOffRamp"]>[0]> = {}) => ({ orderId: "item1:linq:058:0123456789:n500000", usdMicros: 0n, ngnKobo: 500_000n, bank, customerRef: "main", refundAddress: VAULT, chain: "sui" as const, exactNgn: true, ...over });
+
+  it("exact naira costs Linq's ceil(naira / rate) to the cent, paid to Bursr's stand-in, for the bank asked", async () => {
+    const p = makeSuiPracticeRamp(() => STAND_IN);
+    expect(p).toMatchObject({ name: "practice", chain: "sui" });
+    const o = await p.startOffRamp(req());
+    // ₦5,000 at ₦1,600 per $1 is $3.125: $3.13, rounded up to the cent as Linq does.
+    expect(o).toMatchObject({ depositAddress: STAND_IN, usdMicros: 3_130_000n, ngnKobo: 500_000n, koboPerUsd: PRACTICE_KOBO_PER_USD, bank: { bankCode: "058", accountNumber: "0123456789" } });
+    expect(o.providerOrderId).toMatch(/^practice-[0-9a-f]{24}$/);
+    expect(isSuiPracticeOrderId(o.providerOrderId)).toBe(true);
+    // The checks Tasks 3 and 4 run on any order: a Sui address, the naira asked for, their bank.
+    expect(isValidSuiAddress(o.depositAddress)).toBe(true);
+    // The same key brings back the same order (as Linq's idempotency key does); another key, another order.
+    expect((await p.startOffRamp(req())).providerOrderId).toBe(o.providerOrderId);
+    expect((await p.startOffRamp(req({ orderId: "item1:linq:058:0123456789:n600000", ngnKobo: 600_000n }))).providerOrderId).not.toBe(o.providerOrderId);
+  });
+
+  it("exact dollars in whole cents, with the naira at the practice rate (rounded down)", async () => {
+    const p = makeSuiPracticeRamp(() => STAND_IN);
+    expect(await p.startOffRamp(req({ exactNgn: false, ngnKobo: 0n, usdMicros: 5_000_000n }))).toMatchObject({ usdMicros: 5_000_000n, ngnKobo: 800_000n });
+    await expect(p.startOffRamp(req({ exactNgn: false, ngnKobo: 0n, usdMicros: 5_000_001n }))).rejects.toThrow(/cents/);
+  });
+
+  it("refuses what a real order would, before anything is paid: zero, over $100, a Stellar refund address, another chain", async () => {
+    let asked = 0;
+    const p = makeSuiPracticeRamp(() => (asked++, STAND_IN));
+    await expect(p.startOffRamp(req({ ngnKobo: 0n }))).rejects.toBeInstanceOf(RampError);
+    await expect(p.startOffRamp(req({ ngnKobo: 16_000_100n }))).rejects.toThrow(/up to \$100/); // ₦160,001 is $100.01
+    await expect(p.startOffRamp(req({ refundAddress: "GFEE" }))).rejects.toBeInstanceOf(RampError);
+    await expect(p.startOffRamp(req({ orderId: "" }))).rejects.toBeInstanceOf(RampError);
+    await expect(p.startOffRamp(req({ chain: "stellar" }))).rejects.toBeInstanceOf(RampError);
+    expect(asked).toBe(0);
+  });
+
+  it("a stand-in address that isn't a Sui address is refused by the same answer check as Linq's", async () => {
+    const p = makeSuiPracticeRamp(() => "GNOTSUI");
+    await expect(p.startOffRamp(req())).rejects.toThrow(/isn't a Sui address/);
+  });
+
+  it("quotes, practice bank details for naira in, and any 10-digit account, like the Stellar practice", async () => {
+    const p = makeSuiPracticeRamp(() => STAND_IN);
+    expect(await p.quote("on", 1_000_000n)).toMatchObject({ ngnKobo: 160_000n, koboPerUsd: PRACTICE_KOBO_PER_USD });
+    await expect(p.quote("on", 100_000_001n)).rejects.toThrow(/up to \$100/);
+    expect(await p.startOnRamp({ orderId: "r1", usdMicros: 1_000_000n, ngnKobo: 160_000n, deliverTo: VAULT, customerRef: "main" })).toMatchObject({ bankName: "Practice Bank (no real money)", reference: "r1", providerOrderId: null });
+    await expect(p.accountName("058", "0123456789")).resolves.toMatch(/practice/i);
+    await expect(p.accountName("058", "123")).rejects.toThrow(/10 digits/);
+    expect(p.orderStatus).toBeUndefined();
   });
 });

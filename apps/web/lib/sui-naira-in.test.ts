@@ -18,7 +18,7 @@ import {
   MAX_CONVERSION_BPS,
   onAccountFor,
   NAIRA_IN_MAINNET_ONLY,
-  NAIRA_IN_PRACTICE_SOON,
+  NAIRA_IN_NOT_HERE,
   readSwap,
   refreshSuiNairaIns,
   SUI_NAIRA_IN,
@@ -163,10 +163,13 @@ describe("where naira in for a Sui wallet runs: mainnet only", () => {
     expect(await t.db.rampOrder.count()).toBe(0);
   });
 
-  it("practice (Sui testnet) goes to the simulated top-up hook (built in Task 6)", async () => {
+  it("a practice provider takes its own steps (lib/sui-naira-practice.test.ts): never Linq or 1Click, and only in Sui testnet practice", async () => {
     h.provider = linqProvider("practice");
-    await expect(startSuiNairaIn(t.db, owner(), { ngnKobo: 5_000_000n })).rejects.toThrow(NAIRA_IN_PRACTICE_SOON);
+    // This file runs with LINQ_MODE=live: not Sui practice, so it's refused before anything is made.
+    await expect(startSuiNairaIn(t.db, owner(), { ngnKobo: 5_000_000n })).rejects.toThrow(NAIRA_IN_NOT_HERE);
     expect(h.onramps).toHaveLength(0);
+    expect(h.dryCalls).toHaveLength(0);
+    expect(await t.db.rampOrder.count()).toBe(0);
   });
 });
 

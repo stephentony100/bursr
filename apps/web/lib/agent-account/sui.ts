@@ -32,6 +32,8 @@ import {
 import { suiNetwork, suiUsdcToken } from "../sui-network";
 import { linqFromEnv } from "../linq";
 import { LINQ_REF, linqOutcome } from "../sui-naira";
+import { isSuiPracticeOrderId } from "../ramp";
+import { practiceLinqOutcome } from "../sui-practice";
 import { refusalForSuiVaultError, SUI_VAULT_ERRORS, suiPaymentKey, suiPersonKey, suiTzShifted } from "../sui-vault";
 import type { ActionRequest, Refusal } from "./evaluate";
 import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./types";
@@ -415,6 +417,8 @@ export class SuiVaultAccount implements AgentAccount {
     // A naira payout (the vault paid Linq's deposit address): Linq's status says how the bank payout ended.
     if (correlationId.startsWith(LINQ_REF)) {
       const id = correlationId.slice(LINQ_REF.length);
+      // A practice order on testnet (lib/sui-practice.ts): asked only once the vault's payment to it is confirmed.
+      if (isSuiPracticeOrderId(id)) return practiceLinqOutcome(id);
       const status = this.cfg.linqStatus ?? ((orderId: string) => linqFromEnv().status(orderId));
       return linqOutcome((await status(id)).status);
     }

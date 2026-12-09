@@ -636,3 +636,65 @@ describe("a 409 under a key the wallet shows used", () => {
     expect(await row(item.id)).toMatchObject({ payStatus: "sent", amountReceived: NGN.toString(), attempts: 0 });
   });
 });
+
+describe("practice on Sui testnet (M5 Task 6): a stand-in for Linq, the same checks, the bank simulated", () => {
+  const STAND_IN = `0x${"5e".repeat(32)}`;
+  const practiceEnv = () => {
+    vi.stubEnv("BURSAR_MODE", "live");
+    vi.stubEnv("BURSR_CHAIN", "sui");
+    vi.stubEnv("SUI_NETWORK", "testnet");
+    vi.stubEnv("LINQ_MODE", "practice");
+  };
+
+  it("the vault really pays the practice order's USDC to Bursr's stand-in, recorded as practice, then it counts as reached the bank", async () => {
+    practiceEnv();
+    const { makeSuiPracticeRamp } = await import("./ramp");
+    const { practiceLinqOutcome } = await import("./sui-practice");
+    const practice = makeSuiPracticeRamp(() => STAND_IN);
+    const item = await kemiItem();
+    const { account, execute, outcome } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, { ramp: () => practice })).toBe("sent");
+    // ₦80,000 at the practice ₦1,600 per $1: exactly $50.00, under the $52.50 ceiling, paid under the standing order.
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0][0]).toMatchObject({ kind: "withdraw", chain: "sui", recipient: STAND_IN, amount: 50_000_000n, order: { person: "p_kemi" } });
+    const r = await row(item.id);
+    const refs = JSON.parse(r.references) as string[];
+    expect(refs[0]).toBe("D1@812");
+    expect(refs[1]).toMatch(/^linq:practice-[0-9a-f]{24}$/);
+    expect(r).toMatchObject({ payStatus: "sent", amountSent: "50000000", amountReceived: NGN.toString() });
+    const sent = await t.db.auditEvent.findFirstOrThrow({ where: { kind: "payment_sent" } });
+    expect(sent.message).toMatch(/^Sent Kemi ₦80,000 \(Weekly pay\) to their bank: \$50\.00 from your Bursr wallet \(practice\)\.$/);
+    // The saved order passes the same checks as a real one: their bank, their exact naira.
+    expect((await saved(item.id, `${item.id}:linq`))?.order).toMatchObject({ depositAddress: STAND_IN, bankCode: "058", accountNumber: "0123456789", exactNgn: true, ngnKobo: NGN.toString(), usdcUnits: "50000000" });
+
+    // The next check: the vault's payment first, then the made-up Linq says the naira reached the bank.
+    outcome.mockImplementation(async (ref: string): Promise<Outcome> => (ref.startsWith("linq:") ? practiceLinqOutcome(ref.slice("linq:".length)) : { state: "done", txHash: "D1" }));
+    await refreshLivePayments(t.db, account);
+    expect((await row(item.id)).payStatus).toBe("delivered");
+  });
+
+  it("the vault's payment not confirmed yet: the practice payout stays on its way", async () => {
+    practiceEnv();
+    const { makeSuiPracticeRamp } = await import("./ramp");
+    const item = await kemiItem();
+    const { account, outcome } = fakeAccount();
+    expect(await payItem(t.db, account, item, noQuote, WED, { ramp: () => makeSuiPracticeRamp(() => STAND_IN) })).toBe("sent");
+    outcome.mockResolvedValue({ state: "pending" });
+    await refreshLivePayments(t.db, account);
+    expect((await row(item.id)).payStatus).toBe("sent");
+  });
+
+  it("a practice order is never taken for paid outside Sui testnet practice, and Linq is never asked about it", async () => {
+    const { SuiVaultAccount } = await import("./agent-account/sui");
+    const linqStatus = vi.fn(async () => ({ status: "disbursed" }));
+    const account = new SuiVaultAccount({ vaultId: VAULT, agentSecret: "", policy: {} as never, policyRevision: 1, linqStatus });
+    practiceEnv();
+    expect(await account.outcome("linq:practice-0123456789abcdef01234567")).toEqual({ state: "done" });
+    vi.stubEnv("LINQ_MODE", "live");
+    expect((await account.outcome("linq:practice-0123456789abcdef01234567")).state).toBe("pending");
+    vi.stubEnv("LINQ_MODE", "practice");
+    vi.stubEnv("SUI_NETWORK", "mainnet");
+    expect((await account.outcome("linq:practice-0123456789abcdef01234567")).state).toBe("pending");
+    expect(linqStatus).not.toHaveBeenCalled();
+  });
+});

@@ -54,16 +54,32 @@ describe("which naira provider this build uses", () => {
     expect(rampProvider()).toBeNull();
   });
 
-  it("Sui testnet: practice, whose naira payout says it isn't ready yet (never a Stellar address)", async () => {
-    live("sui", { SUI_NETWORK: "testnet", LINQ_MODE: "practice" });
+  it("Sui testnet: practice, paying Bursr's testnet stand-in for Linq (never a Stellar address)", async () => {
+    const standIn = "0x" + "5e".repeat(32);
+    live("sui", { SUI_NETWORK: "testnet", LINQ_MODE: "practice", SUI_PRACTICE_LINQ_ADDRESS: standIn });
     const p = rampProvider();
     expect(p?.name).toBe("practice");
     expect(p?.chain).toBe("sui");
     await expect(p?.accountName("000", "0123456789")).resolves.toMatch(/practice/i);
     const bank = { bankCode: "000", bankName: "Practice Bank", accountNumber: "0123456789", accountName: "A" };
-    await expect(p?.startOffRamp({ orderId: "o", usdMicros: 1_000_000n, ngnKobo: 160_000n, bank, customerRef: "b", refundAddress: "0x" + "ab".repeat(32) })).rejects.toThrow(/not ready yet/);
+    const placed = await p!.startOffRamp({ orderId: "o", usdMicros: 0n, ngnKobo: 160_000n, bank, customerRef: "b", refundAddress: "0x" + "ab".repeat(32), chain: "sui", exactNgn: true });
+    expect(placed).toMatchObject({ depositAddress: standIn, usdMicros: 1_000_000n, ngnKobo: 160_000n });
+    expect(placed.providerOrderId).toMatch(/^practice-/);
     live("sui", { SUI_NETWORK: "testnet", LINQ_MODE: "live" });
     expect(rampProvider()).toBeNull(); // Linq is mainnet only
+  });
+
+  it("Sui practice is only for the live Sui edition on testnet: never mainnet, never another edition or the dry run", () => {
+    live("sui", { SUI_NETWORK: "mainnet", LINQ_MODE: "practice" });
+    expect(rampProvider()).toBeNull();
+    vi.stubEnv("BURSAR_MODE", "dry-run");
+    vi.stubEnv("BURSR_CHAIN", "sui");
+    vi.stubEnv("SUI_NETWORK", "testnet");
+    vi.stubEnv("STELLAR_NETWORK", "testnet");
+    // The dry run keeps its own practice (lib/ramp-orders.ts, Stellar's): unchanged.
+    expect(rampProvider()).toMatchObject({ name: "practice", chain: "stellar" });
+    vi.stubEnv("BURSR_CHAIN", "near");
+    expect(rampProvider()).toMatchObject({ name: "practice", chain: "stellar" });
   });
 
   it("Stellar is as before: practice on testnet, Linq on mainnet", () => {

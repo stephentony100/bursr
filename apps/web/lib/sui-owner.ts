@@ -34,7 +34,7 @@ import {
 } from "./sui";
 import { isRateLimited, LinqError } from "./linq";
 import { rampProvider, verifyRampPerson, type RampPersonInput, type RampPersonView } from "./ramp-orders";
-import { placeSuiNairaIn, type SuiNairaInView } from "./sui-naira-in";
+import { finishPracticeSuiNairaIn, placeSuiNairaIn, type SuiNairaInView } from "./sui-naira-in";
 import type { OffRampOrder } from "./ramp";
 import {
   CASH_OUT_ALREADY_PAID,
@@ -854,6 +854,12 @@ async function applyNewRate(db: PrismaClient, rate: RateChange) {
 export async function startSuiNairaIn(db: PrismaClient, owner: OwnerSession, amount: { usdMicros: bigint } | { ngnKobo: bigint }): Promise<SuiNairaInView> {
   await assertSuiOwner(db, owner);
   return placeSuiNairaIn(db, amount);
+}
+
+/** Practice on Sui testnet: the owner says they sent the naira, and Bursr adds the order's test USDC to the vault (lib/sui-naira-in.ts). */
+export async function finishSuiPracticeNairaIn(db: PrismaClient, owner: OwnerSession, orderId: string): Promise<SuiNairaInView> {
+  await assertSuiOwner(db, owner);
+  return finishPracticeSuiNairaIn(db, orderId);
 }
 
 /** The business's person, verified once with Linq before naira can come in (the Stellar edition's check, for the Sui owner). */

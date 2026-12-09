@@ -1,5 +1,7 @@
 import { PayoutSchema } from "./domain";
+import { formatNaira } from "./naira-pay";
 import { isNairaPayout } from "./naira-payee";
+import { isSuiPracticeOrderId } from "./ramp";
 import { LINQ_REF, releaseSuiSetupFee, returnSuiFeeCredit, savedLinqOrder, settleSuiFeeCredit, suiFeeWords } from "./sui-naira";
 import type { PrismaClient } from "./generated/prisma/client";
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
@@ -153,7 +155,7 @@ export async function recordOwnerPaid(
     data: {
       kind: `owner_${ownerPayKindFor(row)}`,
       actor,
-      message: `You paid ${row.payeeName} ${formatUsd(BigInt(row.amountUsd))} (${row.forWhat}) from your Bursr wallet.`,
+      message: `You paid ${row.payeeName} ${formatUsd(BigInt(row.amountUsd))} (${row.forWhat}) from your Bursr wallet${isSuiPracticeOrderId(naira?.id) ? `: ${formatNaira(BigInt(naira!.ngnKobo))} to their bank (practice)` : ""}.`,
       data: JSON.stringify({ itemId, digest, references }),
     },
   });

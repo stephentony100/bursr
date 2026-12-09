@@ -28,7 +28,8 @@ export function earnedOn(o: Order): bigint {
       : o.kind === "off"
         ? (FEES_TAKEN.off as readonly string[]).includes(o.status)
         : o.kind === "sui_on"
-          ? SUI_ON_FEES_TAKEN.includes(o.status)
+          ? // Practice on Sui testnet keeps no fee anywhere (the naira is made up): only Linq's orders.
+            o.provider === "linq" && SUI_ON_FEES_TAKEN.includes(o.status)
           : false;
   return taken ? BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros) : 0n;
 }

@@ -23,8 +23,21 @@ import { formatNgn, RampError, type RampProvider } from "./ramp";
 import { linqOnrampStatusToOrder, rampProvider, type RampOrderView } from "./ramp-orders";
 import { ensureFeeUsdcTrustline, feeKeypair, prepareFeeUsdcPayment, StellarRefusedError, stellarTxLanding, submit, usdcBalance, usdcPaidIn, type StellarLanding } from "./stellar";
 import { stellarNetwork } from "./stellar-network";
-import { readVault } from "./sui";
-import { claimSuiSetupFee, SUI_NAIRA_IN, suiSetupFeeFree } from "./sui-naira";
+import {
+  preparePracticeTopUp,
+  readVault,
+  SuiFeeBudgetUsedUp,
+  SuiOutcomeUnknown,
+  SuiPracticeShort,
+  sweepIntoVault,
+  transactionStatus,
+  vaultAddressBalance,
+  type SuiPracticeTopUp,
+  type SuiSweep,
+  type SuiTxStatus,
+} from "./sui";
+import { claimSuiSetupFee, releaseSuiSetupFee, SUI_NAIRA_IN, suiSetupFeeFree } from "./sui-naira";
+import { suiNairaPractice } from "./sui-practice";
 import { sameAddressOn } from "./sui-route";
 import { getAccountRecord, getBusiness } from "./store";
 import { scoped } from "./tenant";
@@ -36,7 +49,7 @@ import { scoped } from "./tenant";
 //      refunds back to the fee account.
 // Bursr holds no float: the fee account only ever sends what this order brought in, less Bursr's fee (kept on Stellar,
 // as the Stellar edition does). The owner sees the conversion fee (from a dry quote) before paying. Mainnet only
-// (suiNairaInLive); practice on Sui testnet is a simulated top-up (practiceSuiNairaIn, built in Task 6).
+// (suiNairaInLive); practice on Sui testnet adds the sponsor's test USDC instead (placePracticeSuiNairaIn, below).
 //
 //   placeSuiNairaIn: KYC'd person, a dry quote, the vault's room, Linq's order    -> "awaiting_payment"
 //     -> Linq: naira received / processing                                          -> "paying"
@@ -97,7 +110,6 @@ const MAX_MEMO_BYTES = 28;
 
 export const NAIRA_IN_NOT_HERE = "Adding money from naira isn't available here yet.";
 export const NAIRA_IN_MAINNET_ONLY = "Adding naira to your Sui wallet starts when Bursr on Sui goes live.";
-export const NAIRA_IN_PRACTICE_SOON = "Practice top-ups from naira on Sui are coming soon.";
 const NO_PRICE = "Bursr couldn't get a price to move it to your Sui wallet just now, so nothing was ordered. Please try again in a few minutes.";
 
 const Units = z.string().regex(/^\d+$/);
@@ -240,10 +252,16 @@ export function suiNairaInView(o: Order): SuiNairaInView {
   const conversion = s ? BigInt(s.estimate.feeMicros) : null;
   const ngn = formatNaira(BigInt(o.ngnKobo));
   const parts = [conversion !== null ? `conversion fee ${usdText(conversion)}` : null, fees > 0n ? `Bursr's fee ${usdText(fees)}` : null].filter(Boolean);
+  const practice = o.provider === "practice" ? readPractice(o) : null;
   const words =
-    o.status === "done" && landed !== undefined
-      ? `${ngn} → ${usdText(BigInt(landed))} added`
-      : `${ngn} → about ${arrives !== null ? usdText(arrives) : usdText(usd)} added${parts.length ? ` (${parts.join(", ")})` : ""}`;
+    o.provider === "practice"
+      ? // Practice: exactly the dollars shown land (the owner "pays" Bursr's fees in naira); a setup fee another payment took lands too.
+        o.status === "done"
+        ? `${ngn} → ${usdText(BigInt(practice?.units ?? o.usdMicros))} added (practice)`
+        : `${ngn} → ${usdText(usd)} added${parts.length ? ` (${parts.join(", ")})` : ""}`
+      : o.status === "done" && landed !== undefined
+        ? `${ngn} → ${usdText(BigInt(landed))} added`
+        : `${ngn} → about ${arrives !== null ? usdText(arrives) : usdText(usd)} added${parts.length ? ` (${parts.join(", ")})` : ""}`;
   return {
     id: o.id,
     kind: "on",
@@ -292,27 +310,19 @@ function heldWords(o: Order, s: SuiSwapState | null): string {
 // --- Step 1: the owner's order -----------------------------------------------------------------------------------------
 
 /**
- * Practice on Sui testnet: a simulated top-up. The hook for M5 Task 6 (the Sui practice provider deposits the sponsor's
- * test USDC); until then it says it's coming.
- */
-export type SuiPracticeNairaIn = (db: PrismaClient, vaultId: string, amount: { usdMicros: bigint } | { ngnKobo: bigint }) => Promise<SuiNairaInView>;
-export const practiceSuiNairaIn: SuiPracticeNairaIn = async () => {
-  throw new RampError(NAIRA_IN_PRACTICE_SOON);
-};
-
-/**
  * The owner's naira in, step 1 (lib/sui-owner.ts startSuiNairaIn checked it's the owner): the person is verified with
  * Linq, a dry 1Click quote prices the move to the vault (the conversion fee the owner sees before paying), the vault's
  * room under its max covers it, and Linq makes its Stellar onramp order delivering to Bursr's fee account. The owner
  * gives the naira they send (Bursr works out the dollars once its fees are taken) or the dollars to move.
  */
-export async function placeSuiNairaIn(db: PrismaClient, amount: { usdMicros: bigint } | { ngnKobo: bigint }): Promise<SuiNairaInView> {
+export async function placeSuiNairaIn(db: PrismaClient, amount: { usdMicros: bigint } | { ngnKobo: bigint }, opts: { practice?: PracticeNairaInNetwork } = {}): Promise<SuiNairaInView> {
   const record = await getAccountRecord(db);
   if (!record || record.backend !== "sui") throw new RampError("Set up your Bursr wallet first.");
   const vaultId = normalizeSuiAddress(record.agentId);
   const provider: RampProvider | null = rampProvider();
   if (!provider || provider.chain !== "sui") throw new RampError(NAIRA_IN_NOT_HERE);
-  if (provider.name === "practice") return practiceSuiNairaIn(db, vaultId, amount);
+  // Practice on Sui testnet: the sponsor's test USDC lands in the vault; no Linq, no 1Click.
+  if (provider.name === "practice") return placePracticeSuiNairaIn(db, vaultId, provider, amount, opts.practice ?? realPracticeNetwork);
   if (!suiNairaInLive()) throw new RampError(NAIRA_IN_MAINNET_ONLY);
   const person = await db.rampCustomer.findFirst({});
   if (!person?.verified) throw new RampError("Verify your details first, so we can take naira from you.");
@@ -391,6 +401,278 @@ export async function placeSuiNairaIn(db: PrismaClient, amount: { usdMicros: big
     await db.rampOrder.updateMany({ where: { id: order.id, status: "awaiting_payment" }, data: { status: "failed" } });
     throw e;
   }
+}
+
+// --- Practice on Sui testnet: naira in with test money ------------------------------------------------------------------
+//
+//   placePracticeSuiNairaIn: made-up bank details to "send" the naira to, the vault's room checked -> "awaiting_payment"
+//     -> the owner says they sent it (finishPracticeSuiNairaIn): claimed once, Linq's arrival simulated -> "delivering"
+//          (advancePracticeSuiNairaIn, every step a compare-and-set on the order's status and its practice record:)
+//          Bursr's sponsor sends the order's test USDC into the vault's address balance with balance::send_funds
+//          (lib/sui.ts preparePracticeTopUp; its digest saved before it is sent); confirmed, the vault pulls it in
+//          with vault::receive_funds (the sweep, on its own fee limit, never the agent's)          -> "done"
+//          (refused, failed or never ran: back to "awaiting_payment" with nothing added, to try again; the network
+//          can't say yet: it stays "delivering" and is asked again)
+// No 1Click hop (it has no testnet) and no naira anywhere: only the test USDC is real. The owner "pays" Bursr's fees in
+// naira as in the Stellar practice, so exactly the dollars shown land; the one-time setup fee is claimed as on a live
+// order, and if another payment holds it, its amount lands in the vault too.
+
+/** RampOrder.swap of a practice naira-in: the vault it goes to and, once sending, what and how. */
+const PracticeRecordSchema = z.object({
+  practice: z.object({
+    vault: z.string(),
+    /** Test USDC (6 decimals) the sponsor sends: the order's dollars, plus a setup fee another payment already took. */
+    units: Units.optional(),
+    /** "<digest>@<maxEpoch>" from before it was sent; the bare digest once confirmed. */
+    tx: z.string().optional(),
+    /** When the send was confirmed (ISO). */
+    landedAt: z.string().optional(),
+  }),
+});
+type PracticeRecord = z.infer<typeof PracticeRecordSchema>["practice"];
+
+function readPractice(o: { swap: string | null }): PracticeRecord | null {
+  if (!o.swap) return null;
+  try {
+    const r = PracticeRecordSchema.safeParse(JSON.parse(o.swap));
+    return r.success ? r.data.practice : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What practice naira in asks of the Sui test network (tests pass fakes). */
+export interface PracticeNairaInNetwork {
+  prepare(vaultId: string, units: bigint, db: PrismaClient): Promise<SuiPracticeTopUp>;
+  status(digest: string, maxEpoch: string | null): Promise<SuiTxStatus>;
+  sweep(vaultId: string, db: PrismaClient): Promise<SuiSweep>;
+  /** USDC settled in the vault's address balance, not yet pulled in. */
+  waiting(vaultId: string): Promise<bigint>;
+  vault(vaultId: string): Promise<{ balance: bigint; maxBalance: bigint }>;
+  sleep(ms: number): Promise<void>;
+}
+
+const realPracticeNetwork: PracticeNairaInNetwork = {
+  prepare: (vaultId, units, db) => preparePracticeTopUp(vaultId, units, { db }),
+  status: (digest, maxEpoch) => transactionStatus(digest, maxEpoch ? { maxEpoch } : {}),
+  sweep: (vaultId, db) => sweepIntoVault(vaultId, { db }),
+  waiting: (vaultId) => vaultAddressBalance(vaultId),
+  vault: (vaultId) => readVault(vaultId),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+/** How often, and how far apart, Bursr tries to pull a practice top-up in right after it landed (send_funds settles at a checkpoint). */
+const PRACTICE_SWEEP_TRIES = 5;
+const PRACTICE_SWEEP_GAP_MS = 2_000;
+/**
+ * After this long, a landed practice top-up no longer waiting in the vault's address balance was pulled in by another
+ * sweep (the agent's): it's done. Before it, an empty address balance may only mean it hasn't settled yet.
+ */
+export const PRACTICE_SETTLED_MS = 30_000;
+
+export const PRACTICE_NOT_ADDED = "The practice top-up didn't go through, so nothing was added. Please try again.";
+
+/** Practice on Sui testnet, step 1: where to "send" the naira (made-up bank details), for the dollars that land. */
+async function placePracticeSuiNairaIn(db: PrismaClient, vaultId: string, provider: RampProvider, amount: { usdMicros: bigint } | { ngnKobo: bigint }, net: PracticeNairaInNetwork): Promise<SuiNairaInView> {
+  if (!suiNairaPractice()) throw new RampError(NAIRA_IN_NOT_HERE);
+  const terms = feeTerms(readEnv());
+  const setupDue = terms.setupUsdMicros > 0n && (await suiSetupFeeFree(db, ""));
+  let usdMicros: bigint;
+  if ("ngnKobo" in amount) {
+    if (amount.ngnKobo <= 0n) throw new RampError("Enter an amount more than zero.");
+    const { koboPerUsd } = await provider.quote("on", 1_000_000n);
+    usdMicros = vaultAmountFor((amount.ngnKobo * 1_000_000n) / koboPerUsd, terms, setupDue);
+    if (usdMicros <= 0n) throw new RampError("That's too little to cover the fees. Send a little more.");
+  } else {
+    usdMicros = amount.usdMicros;
+    if (usdMicros <= 0n) throw new RampError("Enter an amount more than zero.");
+    if (usdMicros % 10_000n !== 0n) throw new RampError("Enter the amount in dollars and cents, like 25.50.");
+  }
+  // The vault holds at most its max (receive_funds doesn't check it, so Bursr does): refuse an order that would go over it.
+  const v = await net.vault(vaultId);
+  const room = v.maxBalance > v.balance ? v.maxBalance - v.balance : 0n;
+  if (usdMicros > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room)} more right now.`);
+  const fees = rampFees(usdMicros, terms, setupDue);
+  const payFor = usdMicros + fees.totalMicros;
+  const q = await provider.quote("on", payFor); // up to $100 an order in practice
+  const record: z.infer<typeof PracticeRecordSchema> = { practice: { vault: vaultId } };
+  const order = await db.rampOrder.create({
+    data: {
+      kind: SUI_NAIRA_IN,
+      provider: provider.name,
+      status: "awaiting_payment",
+      usdMicros: usdMicros.toString(),
+      bursrFeeMicros: fees.feeMicros.toString(),
+      setupFeeMicros: fees.setupMicros.toString(),
+      ngnKobo: q.ngnKobo.toString(),
+      koboPerUsd: q.koboPerUsd.toString(),
+      expiresAt: q.expiresAt,
+      deliverTo: vaultId,
+      swap: JSON.stringify(record),
+    },
+  });
+  try {
+    const bank = await provider.startOnRamp({ orderId: order.id, usdMicros: payFor, ngnKobo: q.ngnKobo, deliverTo: vaultId, customerRef: (await getBusiness(db))?.id ?? "main" });
+    return suiNairaInView(
+      await db.rampOrder.update({
+        where: { id: order.id },
+        data: { bankName: bank.bankName, accountNumber: bank.accountNumber, accountName: bank.accountName, reference: bank.reference, providerOrderId: bank.providerOrderId, ngnKobo: bank.ngnKobo.toString() },
+      }),
+    );
+  } catch (e) {
+    await db.rampOrder.updateMany({ where: { id: order.id, status: "awaiting_payment" }, data: { status: "failed" } });
+    throw e;
+  }
+}
+
+/**
+ * Practice on Sui testnet, step 2 (lib/sui-owner.ts finishSuiPracticeNairaIn checked it's the owner): the owner says
+ * they sent the naira. Linq's arrival is simulated, and Bursr's sponsor sends the order's test USDC into the vault
+ * (advancePracticeSuiNairaIn). Claimed once, so a second tap never adds twice. A try that certainly added nothing goes
+ * back to waiting, with the reason, so the owner can tap again.
+ */
+export async function finishPracticeSuiNairaIn(db: PrismaClient, orderId: string, opts: { now?: Date; practice?: PracticeNairaInNetwork } = {}): Promise<SuiNairaInView> {
+  const now = opts.now ?? new Date();
+  const order = await db.rampOrder.findFirst({ where: { id: orderId, kind: SUI_NAIRA_IN } });
+  if (!order) throw new RampError("That order wasn't found. Start again.");
+  if (order.status === "done") return suiNairaInView(order);
+  if (order.provider !== "practice") throw new RampError("Your money arrives as soon as your bank transfer is received.");
+  if (!suiNairaPractice()) throw new RampError(NAIRA_IN_NOT_HERE);
+  if (order.status === "awaiting_payment") {
+    if (order.expiresAt < now) {
+      await db.rampOrder.updateMany({ where: { id: order.id, status: "awaiting_payment" }, data: { status: "expired" } });
+      throw new RampError("This quote ran out of time. Start again for a fresh one.");
+    }
+    const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_NAIRA_IN, status: "awaiting_payment" }, data: { status: "delivering" } });
+    if (count === 1) await audit(db, order, "sui_naira_in_received", `Your ${formatNaira(BigInt(order.ngnKobo))} arrived (practice). Bursr is adding ${usdText(BigInt(order.usdMicros))} to your Bursr wallet.`);
+  } else if (order.status !== "delivering") throw new RampError("This order is already being delivered.");
+  const problem = await advancePracticeSuiNairaIn(db, order.id, { now, net: opts.practice });
+  const after = await db.rampOrder.findFirst({ where: { id: order.id } });
+  if (problem) throw new RampError(problem);
+  return suiNairaInView(after ?? order);
+}
+
+/** The practice record changed only if it is still as read (and the order still delivering): true when this call changed it. */
+async function movePractice(db: PrismaClient, o: Order, next: PracticeRecord, data: Record<string, unknown> = {}): Promise<boolean> {
+  const { count } = await db.rampOrder.updateMany({ where: { id: o.id, kind: SUI_NAIRA_IN, status: "delivering", swap: o.swap }, data: { swap: JSON.stringify({ practice: next }), ...data } });
+  return count === 1;
+}
+
+/** Back to waiting for the owner's tap, nothing added: its setup fee claim freed. */
+async function practiceNotAdded(db: PrismaClient, o: Order, p: PracticeRecord): Promise<void> {
+  const { count } = await db.rampOrder.updateMany({
+    where: { id: o.id, kind: SUI_NAIRA_IN, status: "delivering", swap: o.swap },
+    data: { status: "awaiting_payment", swap: JSON.stringify({ practice: { vault: p.vault } }) },
+  });
+  if (count === 1) await releaseSuiSetupFee(db, `ramp:${o.id}`);
+}
+
+/**
+ * Moves a practice naira-in on (from the owner's tap, the status checks and the wallet page): sends the sponsor's test
+ * USDC once, confirms it, and pulls it into the vault. Safe to call any number of times: every step is a compare-and-set
+ * on the order as read, and the send's digest is saved before it goes out. Returns the words to show when this try
+ * certainly added nothing (the order is back to waiting), else null.
+ */
+export async function advancePracticeSuiNairaIn(anyDb: PrismaClient, orderId: string, { now = new Date(), net = realPracticeNetwork }: { now?: Date; net?: PracticeNairaInNetwork } = {}): Promise<string | null> {
+  for (let i = 0; i < 4; i++) {
+    const found = await anyDb.rampOrder.findFirst({ where: { id: orderId, kind: SUI_NAIRA_IN, provider: "practice" } });
+    if (!found || found.status !== "delivering") return null;
+    const db = scoped(anyDb, found.businessId);
+    const o = found;
+    const p = readPractice(o);
+    if (!p) return null; // never guessed at
+    if (!suiNairaPractice()) return null;
+
+    if (!p.tx) {
+      // Once per send: what the sponsor sends, the vault's room for it, then the signed transaction, saved before it goes out.
+      const record = await getAccountRecord(db);
+      if (!record || record.backend !== "sui" || normalizeSuiAddress(record.agentId) !== p.vault) {
+        await practiceNotAdded(db, o, p);
+        return "Your Bursr wallet changed since this order was made, so nothing was added. Start again.";
+      }
+      let units = BigInt(o.usdMicros);
+      if (BigInt(o.setupFeeMicros) > 0n && !(await claimSuiSetupFee(db, `ramp:${o.id}`))) units += BigInt(o.setupFeeMicros);
+      let top: SuiPracticeTopUp;
+      try {
+        const v = await net.vault(p.vault);
+        const room = v.maxBalance > v.balance ? v.maxBalance - v.balance : 0n;
+        if (units > room) throw new RampError(`Your Bursr wallet can take up to ${usdText(room)} more right now, so nothing was added.`);
+        top = await net.prepare(p.vault, units, db);
+      } catch (e) {
+        await practiceNotAdded(db, o, p);
+        if (e instanceof RampError || e instanceof SuiPracticeShort) return e.message;
+        if (e instanceof SuiFeeBudgetUsedUp) return "Bursr's practice allowance for today is used up, so nothing was added. Try again tomorrow.";
+        return PRACTICE_NOT_ADDED;
+      }
+      const sending = { ...p, units: units.toString(), tx: `${top.digest}@${top.maxEpoch ?? ""}` };
+      if (!(await movePractice(db, o, sending))) continue; // changed meanwhile: read it again
+      try {
+        await top.send();
+      } catch (e) {
+        if (e instanceof SuiOutcomeUnknown) return null; // asked again on the next check
+        const now2 = await anyDb.rampOrder.findFirst({ where: { id: o.id } });
+        if (now2) await practiceNotAdded(db, now2, sending);
+        return PRACTICE_NOT_ADDED;
+      }
+      const landed = await anyDb.rampOrder.findFirst({ where: { id: o.id } });
+      if (landed) await movePractice(db, landed, { ...sending, tx: top.digest, landedAt: now.toISOString() });
+      continue;
+    }
+
+    if (p.tx.includes("@")) {
+      // Sent, but not confirmed: the network decides.
+      const [digest, maxEpoch] = p.tx.split("@");
+      let s: SuiTxStatus;
+      try {
+        s = await net.status(digest, maxEpoch || null);
+      } catch {
+        return null;
+      }
+      if (s.state === "pending") return null;
+      if (s.state === "done") {
+        await movePractice(db, o, { ...p, tx: digest, landedAt: now.toISOString() });
+        continue;
+      }
+      await practiceNotAdded(db, o, p);
+      return PRACTICE_NOT_ADDED;
+    }
+
+    // Landed in the vault's address balance: pulled into its balance (vault::receive_funds), on the sweep's own fee limit.
+    const units = BigInt(p.units ?? o.usdMicros);
+    let pulled = false;
+    for (let t = 0; t < PRACTICE_SWEEP_TRIES && !pulled; t++) {
+      if (t > 0) await net.sleep(PRACTICE_SWEEP_GAP_MS);
+      try {
+        const r = await net.sweep(p.vault, db);
+        pulled = r.fromBalance >= units;
+        if (r.skippedBudget) break; // the sweep's limit is used up today: the agent's next sweep pulls it in
+      } catch (e) {
+        console.error("[bursar] practice naira in: sweep", e instanceof Error ? e.message : String(e));
+        break;
+      }
+    }
+    if (!pulled) {
+      // Pulled in by another sweep (the agent's)? Only once it has surely settled: an empty address balance right after
+      // it landed may just mean it hasn't settled yet.
+      const since = Date.parse(p.landedAt ?? "");
+      if (!Number.isFinite(since) || now.getTime() - since < PRACTICE_SETTLED_MS) return null;
+      try {
+        if ((await net.waiting(p.vault)) >= units) return null;
+      } catch {
+        return null;
+      }
+    }
+    const setupKept = BigInt(p.units ?? o.usdMicros) > BigInt(o.usdMicros);
+    const { count } = await db.rampOrder.updateMany({
+      where: { id: o.id, kind: SUI_NAIRA_IN, status: "delivering", swap: o.swap },
+      data: { status: "done", txHash: p.tx, ...(setupKept ? { setupFeeMicros: "0" } : {}) },
+    });
+    if (count === 1) {
+      await audit(db, o, "ramp_on", `${formatNaira(BigInt(o.ngnKobo))} → ${usdText(units)} added to your Bursr wallet (practice).`, { digest: p.tx });
+    }
+    return null;
+  }
+  return null;
 }
 
 // --- Checking a live quote -------------------------------------------------------------------------------------------
@@ -528,6 +810,8 @@ export interface AdvanceOptions {
   now?: Date;
   net?: NairaInNetwork;
   poolDb?: PrismaClient;
+  /** Practice on Sui testnet: the network it asks (tests pass fakes). */
+  practice?: PracticeNairaInNetwork;
 }
 
 /**
@@ -544,6 +828,11 @@ export async function advanceSuiNairaIn(anyDb: PrismaClient, orderId: string, op
   for (let i = 0; i < 10; i++) {
     const found = await anyDb.rampOrder.findFirst({ where: { id: orderId, kind: SUI_NAIRA_IN } });
     if (!found || !["delivering", "swapping", "refund_pending"].includes(found.status)) return;
+    // A practice order (Sui testnet) never takes the live steps: its own (advancePracticeSuiNairaIn).
+    if (found.provider === "practice") {
+      await advancePracticeSuiNairaIn(anyDb, orderId, { now: opts.now, net: opts.practice });
+      return;
+    }
     // The business's own client: its settings (the setup fee claim) are kept per business.
     const db = scoped(anyDb, found.businessId);
     let step: Step;

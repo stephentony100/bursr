@@ -33,7 +33,7 @@ import {
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 import { isRateLimited, LinqError } from "./linq";
 import { formatNaira, nairaRateCardText, nairaToUsdMicros } from "./naira-pay";
-import { RampError, type OffRampOrder, type RampProvider } from "./ramp";
+import { isSuiPracticeOrderId, RampError, type OffRampOrder, type RampProvider } from "./ramp";
 import { rampProvider } from "./ramp-orders";
 import {
   LINQ_REF,
@@ -896,7 +896,7 @@ export async function payItem(
       data: {
         kind: "payment_sent",
         actor: "agent",
-        message: `Sent ${item.payeeName} ${naira} (${item.forWhat}) to their bank: ${formatUsd(costUsd)} from your Bursr wallet.`,
+        message: `Sent ${item.payeeName} ${naira} (${item.forWhat}) to their bank: ${formatUsd(costUsd)} from your Bursr wallet${isSuiPracticeOrderId(order.id) ? " (practice)" : ""}.`,
         data: JSON.stringify({ itemId: item.id, references }),
       },
     });

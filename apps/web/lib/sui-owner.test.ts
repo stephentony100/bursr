@@ -12,7 +12,9 @@ import { telegramOwnerSession } from "./owner";
 import { SuiOutcomeUnknown, SuiVaultRefusal } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
-import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts } from "./sui-cash-out";
+import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts, suiCashOutView } from "./sui-cash-out";
+import { suiCashOutWords } from "../components/sui-outcome";
+import { makeSuiPracticeRamp } from "./ramp";
 import { applySuiLinqUpdate, creditSuiFee, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
 import { ownerAlreadyPaidRef, settleOwnerPays } from "./sui-owner-pay";
 import { SUI_SETUP_FAILED, SUI_SETUP_SLOW, suiPanelState } from "./sui-screens";
@@ -2007,6 +2009,27 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
     expect(await order(view.id)).toMatchObject({ status: "paying", txHash: digestOf(p), reference: null });
     const audits = await t.db.auditEvent.findMany({ where: { kind: "owner_cash_out" } });
     expect(audits.map((x) => x.message)).toEqual(["You cashed out ₦50,000 ($31.26) to your GTBank account (ADA OBI), with Bursr's fee of $0.65."]);
+  });
+
+  it("practice on Sui testnet: the vault really pays Bursr's stand-in for Linq, the bank is simulated, and it's done once sent (practice)", async () => {
+    const STAND_IN = "0x" + "5e".repeat(32);
+    ramp.provider = makeSuiPracticeRamp(() => STAND_IN);
+    vi.stubEnv("BURSR_SUI_EARNINGS_ADDRESS", "");
+    // The practice bank and the practice rate: ₦50,000 at ₦1,600 per $1 is exactly $31.25.
+    const view = await startSuiNairaOut(t.db, owner, { ngnKobo: 5_000_000n }, "000", "0123456789");
+    expect(view).toMatchObject({ practice: true, ngn: "₦50,000", usd: "$31.25", total: "$31.25", accountName: "Practice account holder" });
+    expect(await order(view.id)).toMatchObject({ provider: "practice", status: "quoted", depositAddress: STAND_IN, usdMicros: "31250000", providerOrderId: expect.stringMatching(/^practice-/) });
+    const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    const { calls, pure } = decode(p);
+    expect(calls.map((c) => c.fn)).toEqual(["owner_pay"]);
+    expect(addr(pure(calls[0].args[2]))).toBe(STAND_IN);
+    expect(u64(pure(calls[0].args[3]))).toBe(31_250_000n);
+    h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+    expect(await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).toMatchObject({ state: "done" });
+    const sent = await order(view.id);
+    expect(sent).toMatchObject({ status: "done", txHash: digestOf(p) });
+    expect((await t.db.auditEvent.findMany({ where: { kind: "owner_cash_out" } })).map((x) => x.message)).toEqual(["You cashed out ₦50,000 ($31.25) to your Practice Bank account (Practice account holder) (practice)."]);
+    expect(suiCashOutWords(suiCashOutView(sent))).toEqual({ tone: "ok", text: "₦50,000 reached your Practice Bank account (Practice account holder). (Practice: no naira moves.)" });
   });
 
   it("with no earnings address set, only the cash-out, and the summary says no fee is taken", async () => {

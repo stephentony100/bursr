@@ -4,12 +4,13 @@ import { feeTerms, NO_FEES, rampFees, vaultAmountFor, type RampFees } from "./bu
 import { readEnv } from "./env";
 import type { OwnerSession } from "./owner";
 import { LinqError, linqFromEnv } from "./linq";
-import { formatNgn, makeLinqRamp, makePracticeRamp, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type RampKind, type RampProvider } from "./ramp";
+import { formatNgn, makeLinqRamp, makePracticeRamp, makeSuiPracticeRamp, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type RampKind, type RampProvider } from "./ramp";
 import { ensureFeeUsdcTrustline, feeKeypair, hasUsdcTrustline, prepareCall, prepareGetTestUsdc, sc, StellarSimulationError, stellarConfig, submit, usdcBalance, waitForTx } from "./stellar";
 import { assertStellarOwner } from "./stellar-owner";
 import { refusalForVaultError, VAULT_MAX_BALANCE } from "./stellar-vault";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
+import { suiNairaPractice, suiPracticeLinqAddress } from "./sui-practice";
 
 // Naira orders for the Stellar edition (lib/ramp.ts is the provider).
 // - Naira in: Bursr quotes, shows where to send the naira, and once paid the
@@ -56,22 +57,20 @@ function usdText(micros: bigint): string {
   return `$${(micros / 1_000_000n).toString()}.${(micros % 1_000_000n).toString().padStart(6, "0").slice(0, 2)}`;
 }
 
-/** Sui testnet's practice provider until Sui practice payouts exist: quotes and bank names, but no cash-out yet. */
-const suiPracticeRamp = makePracticeRamp(() => {
-  throw new RampError("Practice payouts in naira on Sui are not ready yet.");
-}, "sui");
+/** Sui testnet's practice provider: the vault really pays test USDC to Bursr's stand-in for Linq; the bank is simulated. */
+const suiPracticeRamp = makeSuiPracticeRamp(suiPracticeLinqAddress);
 
 /**
  * Which provider this build uses, or null when naira isn't available here. Linq is mainnet only; practice is testnet only.
- * Sui edition: Linq, making Sui orders, on Sui mainnet with LINQ_MODE=live. On Sui testnet, a practice provider whose
- * cash-out says it isn't ready yet (bank names and quotes work, so people paid in naira can still be added and changed).
- * The edition is read from env rather than isSuiEdition(), which refuses mainnet until the mainnet switch.
+ * Sui edition: Linq, making Sui orders, on Sui mainnet with LINQ_MODE=live. On Sui testnet (LINQ_MODE not live), the
+ * Sui practice provider (lib/sui-practice.ts suiNairaPractice): paying people in naira, cash-out and naira in all work
+ * with test money. The edition is read from env rather than isSuiEdition(), which refuses mainnet until the mainnet switch.
  */
 export function rampProvider(): RampProvider | null {
   const env = readEnv();
   if (env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui") {
     if (env.LINQ_MODE === "live") return env.SUI_NETWORK === "mainnet" && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv(), "sui") : null;
-    return env.SUI_NETWORK === "testnet" ? suiPracticeRamp : null;
+    return suiNairaPractice() ? suiPracticeRamp : null;
   }
   const net = stellarConfig().network.name;
   if (env.LINQ_MODE === "live") return net === "mainnet" && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv()) : null;

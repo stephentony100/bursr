@@ -131,6 +131,7 @@ type InOrder = RampOrderView & Partial<Pick<SuiNairaInView, "words" | "held">>;
 
 /** What the page says while a real naira-in is on its way. */
 function inStatusWords(order: InOrder, sui: boolean): string {
+  if (order.practice) return "Adding it to your Bursr wallet. This takes a few seconds.";
   if (order.status === "awaiting_payment") return "Waiting for your transfer. This page updates by itself, or you can leave it.";
   if (!sui) return "Transfer received. Your USDC is on its way to your Bursr wallet.";
   return order.status === "swapping" ? "Your dollars are on their way to your Bursr wallet on Sui. This takes a few minutes." : "Transfer received. Bursr is moving your dollars to your Bursr wallet on Sui.";
@@ -144,7 +145,8 @@ export function NairaIn({ suggestedUsd, practice, needsVerify, chain = "stellar"
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const orderId = order?.id ?? null;
-  const waiting = order !== null && !order.practice && ["awaiting_payment", "paying", "delivering", "swapping"].includes(order.status);
+  // Real naira on its way, or (Sui practice) test money still being added to the wallet.
+  const waiting = order !== null && (order.practice ? sui && order.status === "delivering" : ["awaiting_payment", "paying", "delivering", "swapping"].includes(order.status));
 
   // Real naira: check every 15 seconds until the money lands (Linq's webhook may have done it already).
   useEffect(() => {
@@ -172,10 +174,12 @@ export function NairaIn({ suggestedUsd, practice, needsVerify, chain = "stellar"
     try {
       if (step === "start") setOrder(await post<InOrder>("/api/ramp", { step: "in_start", ngn: ngnKobo(amount) }));
       else {
-        const done = await post<RampOrderView>("/api/ramp", { step: "in_paid", orderId: order!.id });
+        const done = await post<InOrder>("/api/ramp", { step: "in_paid", orderId: order!.id });
         setOrder(done);
-        setMsg({ ok: true, text: `Added ${done.usd}. Your agent can pay from it now.` });
-        router.refresh();
+        if (done.status === "done") {
+          setMsg({ ok: true, text: `${done.words ?? `Added ${done.usd}`}. Your agent can pay from it now.` });
+          router.refresh();
+        }
       }
     } catch (e) {
       setMsg({ ok: false, text: friendlyError(e) });
@@ -237,7 +241,7 @@ export function NairaIn({ suggestedUsd, practice, needsVerify, chain = "stellar"
             )}
           </dl>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            {order.practice ? (
+            {order.practice && order.status === "awaiting_payment" ? (
               <button className={button} disabled={busy} onClick={() => go("paid")}>
                 {busy ? "Adding it to your wallet…" : "I've sent it"}
               </button>

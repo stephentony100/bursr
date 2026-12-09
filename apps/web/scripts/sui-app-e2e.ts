@@ -10,7 +10,9 @@
 // directly (vault::pay), Ben's week by standing order (vault::pay_order), a
 // second payment for the same week refused by the vault (code 14), an unlisted
 // address handed to the owner, the owner paying a missed week
-// (vault::owner_pay_order), and the agent's fees counted in the daily allowance.
+// (vault::owner_pay_order), and the agent's fees counted in the daily allowance. Naira practice (M5 Task 6): a
+// cash-out to the practice bank, which the vault really pays to Bursr's stand-in for Linq (the bank side simulated), and
+// a practice naira in, the sponsor's test USDC sent into the wallet's address balance and pulled in.
 //
 // A passkey needs a person at a device, so a throwaway Ed25519 key, made in
 // memory every run and never printed, stands in for the owner's passkey. The
@@ -27,12 +29,14 @@
 //
 // The env file needs SUI_SPONSOR_SECRET (a suiprivkey... string) and
 // SUI_NETWORK=testnet; it may also set SUI_GRPC_URL, SUI_VAULT_PACKAGE_ID,
-// SUI_VAULT_ORIGINAL_PACKAGE_ID and SUI_MAX_SPONSORED_GAS. Nothing from it is
+// SUI_VAULT_ORIGINAL_PACKAGE_ID, SUI_MAX_SPONSORED_GAS and SUI_PRACTICE_LINQ_ADDRESS. Nothing from it is
 // ever printed. The sponsor needs at least 0.6 test SUI in its address balance,
-// and 1.01 test USDC: 1 USDC (1_000_000 units) sent as a coin for the agent's
+// and 1.06 test USDC: 1 USDC (1_000_000 units) sent as a coin for the agent's
 // payments (200_000 to Ada, 300_000 for Ben's week, 300_000 for the week the
 // owner pays), 0.01 USDC (10_000 units) sent into the wallet's address balance,
-// and what is left (210_000) is taken out to the (throwaway) owner's address at the end.
+// 0.05 USDC (50_000) for the practice naira in; the practice cash-out pays 50_000
+// to the stand-in for Linq (the sponsor itself, unless SUI_PRACTICE_LINQ_ADDRESS is
+// set), and what is left is taken out to the (throwaway) owner's address at the end.
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -49,13 +53,15 @@ const SEND_USDC = 1_000_000n; // 1 USDC (6 decimals): what the agent pays from
 const FUNDS_USDC = 10_000n; // 0.01 USDC sent into the wallet's address balance with send_funds (the sweep's minimum)
 const ADA_PAY = 200_000n; // $0.20, USDC units (and micro-dollars: both have 6 decimals)
 const BEN_PAY = 300_000n; // $0.30 a week
+const NAIRA_OUT_KOBO = 8_000n; // ₦80: $0.05 at the practice rate of ₦1,600 per $1
+const NAIRA_IN_USD = 50_000n; // $0.05 of test USDC added through practice naira in
 const usd = (n: number) => (BigInt(n) * 1_000_000n).toString(); // micro-dollars
 const usdc = (n: number) => BigInt(n) * 1_000_000n; // USDC smallest units (6 decimals)
 const sui = (mist: bigint) => `${(Number(mist) / Number(MIST)).toFixed(4)} SUI`;
 
 // --- env: only what this run needs, set before any app module reads it ---------------
 
-const ENV_KEYS = ["SUI_SPONSOR_SECRET", "SUI_NETWORK", "SUI_GRPC_URL", "SUI_VAULT_PACKAGE_ID", "SUI_VAULT_ORIGINAL_PACKAGE_ID", "SUI_MAX_SPONSORED_GAS"] as const;
+const ENV_KEYS = ["SUI_SPONSOR_SECRET", "SUI_NETWORK", "SUI_GRPC_URL", "SUI_VAULT_PACKAGE_ID", "SUI_VAULT_ORIGINAL_PACKAGE_ID", "SUI_MAX_SPONSORED_GAS", "SUI_PRACTICE_LINQ_ADDRESS"] as const;
 
 function loadEnv() {
   const arg = process.argv.slice(2).find((a) => !a.startsWith("-"));
@@ -72,6 +78,9 @@ function loadEnv() {
     BURSAR_MODE: "live",
     BURSR_CHAIN: "sui",
     BURSAR_AGENT: "off",
+    // Naira practice on testnet (never Linq), and no Bursr fee on it, whatever another .env says.
+    LINQ_MODE: "practice",
+    BURSR_SUI_EARNINGS_ADDRESS: "",
     NEXT_PUBLIC_APP_URL: "https://bursr.xyz",
     BURSAR_PASSKEY_RP_ID: "bursr.xyz",
     // A throwaway database, so throwaway keys: random every run, only in memory.
@@ -92,7 +101,9 @@ function loadEnv() {
 loadEnv();
 
 const { readVault, readVaultOrders, readVaultOrderRecords, sponsorKeypair, sponsorSpentToday, sweepSpentToday, suiClient, executeSigned } = await import("../lib/sui");
-const { prepareSuiOwnerTx, submitSuiOwnerTx } = await import("../lib/sui-owner");
+const { finishSuiPracticeNairaIn, prepareSuiOwnerTx, startSuiNairaIn, startSuiNairaOut, submitSuiOwnerTx } = await import("../lib/sui-owner");
+const { suiNairaInStatus } = await import("../lib/sui-naira-in");
+const { suiPracticeLinqAddress } = await import("../lib/sui-practice");
 const { suiNetwork, suiUsdcToken } = await import("../lib/sui-network");
 const { agentAccount } = await import("../lib/agent-account");
 const { SuiVaultAccount } = await import("../lib/agent-account/sui");
@@ -233,8 +244,8 @@ async function main() {
     ok("Throwaway database: a business ($20 a payment, $50 a week, Lagos time), Ada paid on Sui, Ben paid $0.30 weekly");
 
     /** Prepare -> (optional stranger's signature, refused) -> test owner signs -> submit. Returns the digest. */
-    async function approve(kind: Prepared["kind"], opts: { amount?: bigint; itemId?: string; strangerFirst?: boolean } = {}) {
-      const p = await prepareSuiOwnerTx(t.db, owner, kind, { amount: opts.amount, itemId: opts.itemId });
+    async function approve(kind: Prepared["kind"], opts: { amount?: bigint; itemId?: string; orderId?: string; strangerFirst?: boolean } = {}) {
+      const p = await prepareSuiOwnerTx(t.db, owner, kind, { amount: opts.amount, itemId: opts.itemId, orderId: opts.orderId });
       const data = Transaction.from(fromBase64(p.bytes)).getData();
       check(normalizeSuiAddress(data.sender!) === OWNER, `${kind}: the owner is the sender`);
       check(normalizeSuiAddress(data.gasData.owner!) === normalizeSuiAddress(SPONSOR), `${kind}: Bursr's sponsor pays the fee`);
@@ -598,6 +609,54 @@ async function main() {
       check(feeAfter > 0n && BigInt(feeRows[0].value) === feeAfter, "it is above 0");
       check(feeAfter > feeBefore, "the agent's payments and the owner's catch-up added to it");
       ok(`Daily fee allowance: sui_fee_spent:${today} = ${feeAfter} MIST (${sui(feeAfter)}), ${sui(feeAfter - feeBefore)} of it since the agent started paying`);
+
+      // 8g. Naira practice (M5 Task 6). A cash-out of ₦80 to the practice bank: Bursr's made-up Linq order is checked like
+      //     a real one, and the owner's one approval really pays its $0.05 to Bursr's stand-in for Linq (vault::owner_pay);
+      //     only the bank side is simulated.
+      const STAND_IN = suiPracticeLinqAddress();
+      const cashOut = await startSuiNairaOut(t.db, owner, { ngnKobo: NAIRA_OUT_KOBO }, "000", "0123456789");
+      check(cashOut.practice && cashOut.usd === "$0.05" && cashOut.total === "$0.05", `a practice cash-out of $0.05 for ₦80 (${cashOut.usd}, total ${cashOut.total})`);
+      const coRow = await t.db.rampOrder.findUniqueOrThrow({ where: { id: cashOut.id } });
+      check(coRow.provider === "practice" && !!coRow.providerOrderId?.startsWith("practice-"), "the order is a practice order");
+      check(normalizeSuiAddress(coRow.depositAddress!) === normalizeSuiAddress(STAND_IN), "it pays Bursr's stand-in for Linq");
+      const balE = (await readVault(VAULT)).balance;
+      const standHeld = (await suiBalance(STAND_IN, USDC.assetId)).total;
+      const paidOut = await approve("cash_out", { orderId: cashOut.id });
+      const coTx = await onChain(paidOut.digest);
+      check(coTx.ran && coTx.calls.length === 1 && coTx.calls[0] === "vault::owner_pay", `it called vault::owner_pay once (it called ${coTx.calls.join(", ")})`);
+      check(coTx.sender === OWNER && coTx.gasOwner === normalizeSuiAddress(SPONSOR), "the owner sent it, Bursr's sponsor paid the fee");
+      const vE = await vaultWhen(VAULT, (v) => v.balance === balE - 50_000n, "the wallet's balance went down by $0.05");
+      check((await t.db.rampOrder.findUniqueOrThrow({ where: { id: cashOut.id } })).status === "done", "the practice cash-out is done once sent");
+      check((await usdcAt(STAND_IN, standHeld + 50_000n)) >= standHeld + 50_000n, "the stand-in for Linq received $0.05");
+      const coWords = (await t.db.auditEvent.findFirstOrThrow({ where: { kind: "owner_cash_out" } })).message;
+      check(/\(practice\)\.$/.test(coWords), `the record says practice ("${coWords}")`);
+      ok(`Practice cash-out: ₦80 to the Practice Bank, $0.05 paid to the stand-in for Linq (vault::owner_pay), balance ${balE} -> ${vE.balance}`, txLink(paidOut.digest));
+
+      //     Practice naira in of $0.05: the owner says they sent the naira; Bursr's sponsor sends its own test USDC into the
+      //     wallet's address balance (balance::send_funds), and the wallet pulls it in (vault::receive_funds) on the sweep's
+      //     own daily limit.
+      if ((await suiBalance(SPONSOR, USDC.assetId)).total < NAIRA_IN_USD) {
+        note(`The sponsor has less than 0.05 test USDC, so practice naira in is skipped. Get some for ${SPONSOR} at https://faucet.circle.com (Sui testnet).`);
+      } else {
+        const nairaIn = await startSuiNairaIn(t.db, owner, { usdMicros: NAIRA_IN_USD });
+        check(nairaIn.practice && nairaIn.status === "awaiting_payment" && nairaIn.usd === "$0.05", `a practice naira in of $0.05 (${nairaIn.words})`);
+        const balF = (await readVault(VAULT)).balance;
+        const sweepBefore = await sweepSpentToday(t.db);
+        let added = await finishSuiPracticeNairaIn(t.db, owner, nairaIn.id);
+        for (let i = 0; i < 8 && added.status !== "done"; i++) {
+          await sleep(2500);
+          added = (await suiNairaInStatus(t.db, nairaIn.id)) ?? added;
+        }
+        check(added.status === "done" && /added \(practice\)$/.test(added.words), `the practice naira in is done ("${added.words}")`);
+        const vF = await vaultWhen(VAULT, (v) => v.balance === balF + NAIRA_IN_USD, "the wallet's balance went up by $0.05");
+        const inDigest = (await t.db.rampOrder.findUniqueOrThrow({ where: { id: nairaIn.id } })).txHash!;
+        const inTx = await onChain(inDigest);
+        check(inTx.ran && inTx.calls.includes("balance::send_funds"), `the sponsor's transaction called balance::send_funds (it called ${inTx.calls.join(", ")})`);
+        check(inTx.sender === normalizeSuiAddress(SPONSOR) && !inTx.calls.some((c) => c.startsWith("vault::")), "the sponsor sent its own test USDC and touched no vault call");
+        check((await suiBalance(VAULT, USDC.assetId)).address < NAIRA_IN_USD, "the wallet's address balance was pulled into its balance");
+        check((await sweepSpentToday(t.db)) > sweepBefore, "the network fees were counted in the sweep's own daily limit");
+        ok(`Practice naira in: $0.05 of the sponsor's test USDC sent with balance::send_funds and pulled in with vault::receive_funds, balance ${balF} -> ${vF.balance}`, txLink(inDigest));
+      }
     }
 
     // 9. Take money out, to the owner's own address.
@@ -620,7 +679,7 @@ async function main() {
     console.log(`Ada      ${net.explorer("account", ADA)}`);
     console.log(`Ben      ${net.explorer("account", BEN)}`);
     console.log(`Sponsor  ${sui(start.total)} -> ${sui(end.total)}: spent ${sui(start.total - end.total)} on network fees`);
-    console.log(`Sponsor  ${startUsdc.total} -> ${endUsdc.total} USDC units: used ${startUsdc.total - endUsdc.total} (${ADA_PAY} to Ada, ${2n * BEN_PAY} to Ben, the rest, with the 0.01 sent into the address balance, taken out to the throwaway owner)`);
+    console.log(`Sponsor  ${startUsdc.total} -> ${endUsdc.total} USDC units: used ${startUsdc.total - endUsdc.total} (${ADA_PAY} to Ada, ${2n * BEN_PAY} to Ben, the rest, with the 0.01 sent into the address balance and the practice naira in, taken out to the throwaway owner; the practice cash-out's 50000 went to the stand-in for Linq)`);
     console.log("All checks passed on Sui testnet.");
   } finally {
     // 11. The throwaway database goes.

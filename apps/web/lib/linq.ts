@@ -139,7 +139,8 @@ function decimalOf(units: bigint, decimals: number): number {
   return Number(`${units / scale}.${(units % scale).toString().padStart(decimals, "0")}`);
 }
 
-function suiOfframpBody(r: SuiOfframpRequest) {
+/** The body of a Sui order; a bad request is refused before anything is asked. The Sui practice provider (lib/ramp.ts) runs it too. */
+export function suiOfframpBody(r: SuiOfframpRequest) {
   const a = r.amount as { ngnKobo?: unknown; usdcUnits?: unknown };
   const byNgn = typeof a.ngnKobo === "bigint";
   const byUsdc = typeof a.usdcUnits === "bigint";
@@ -178,9 +179,10 @@ function sameType(a: string, b: string): boolean {
  * Checks Linq's answer to a Sui order before any money moves ("Always read
  * `chain` and `coinType` back off the response rather than assuming"): Sui,
  * Circle's USDC on this network, a Sui deposit address, and the amount asked
- * for. The create answer must say `sui` exactly (that is what was asked).
+ * for. The create answer must say `sui` exactly (that is what was asked). The Sui practice provider (lib/ramp.ts) runs
+ * its made-up order through this too, so practice is held to the same checks.
  */
-function checkSuiOfframp(o: LinqOfframp, r: SuiOfframpRequest, usdcType: string): LinqSuiOfframp {
+export function checkSuiOfframp(o: LinqOfframp, r: SuiOfframpRequest, usdcType: string): LinqSuiOfframp {
   // A reused key brings back the original order ("Sending the same key twice returns the original order"), which
   // may be past its 10-minute window or already paid: only an order still waiting for its money is paid.
   if (o.status !== "initiated") throw new LinqError(`That order has expired or moved on (the naira service says "${o.status}"). ${NOT_SENT}`, 409);

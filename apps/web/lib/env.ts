@@ -142,6 +142,12 @@ const EnvSchema = z.object({
   BURSR_SUI_EARNINGS_ADDRESS: optional.refine((v) => v === undefined || /^0x[0-9a-fA-F]{64}$/.test(v), {
     message: "BURSR_SUI_EARNINGS_ADDRESS must be a Sui address: 0x and 64 hex characters.",
   }),
+  // Practice naira on Sui testnet only (LINQ_MODE=practice): the address Bursr's stand-in for Linq uses, which the vault
+  // really pays test USDC to for naira payouts and cash-outs (the bank side is simulated). Empty: Bursr's sponsor's own
+  // address (from SUI_SPONSOR_SECRET). Public, not a secret. Never used on mainnet or with Linq live.
+  SUI_PRACTICE_LINQ_ADDRESS: optional.refine((v) => v === undefined || /^0x[0-9a-fA-F]{64}$/.test(v), {
+    message: "SUI_PRACTICE_LINQ_ADDRESS must be a Sui address: 0x and 64 hex characters.",
+  }),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
