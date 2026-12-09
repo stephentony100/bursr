@@ -3,7 +3,7 @@ import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { feeTerms, rampFees, vaultAmountFor } from "./bursr-fees";
 import { db as rootDb } from "./db";
-import { earnedOn, owedOn } from "./earnings";
+import { earnedOn } from "./earnings";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
 import { linqFromEnv } from "./linq";
@@ -609,15 +609,36 @@ async function proveFunding(db: PrismaClient, o: Order, s: SuiSwapState, net: Na
 }
 
 /**
- * What the fee account may spend on this order now (Stellar units): its USDC, less everything it holds for every other
- * order (lib/earnings.ts owedOn, counted generously: other naira-ins on their way or held, refunded USDC held for an
- * owner, and the Stellar edition's naira in and refunds), less Bursr's earned fees not yet withdrawn. Never the pooled
- * balance on its own.
+ * USDC (Stellar units) that is already on the fee account for another order, and only that: money still to come (an
+ * order waiting for Linq's payment, or for a refund nobody has seen) is never set aside, so orders can't block each other.
+ * - a Sui naira-in: its try's proven payment (Linq's, or 1Click's refund) not yet certainly sent on; or a refund 1Click
+ *   says it sent back to a held order;
+ * - the Stellar edition: naira in whose delivery landed and isn't deposited yet ("delivering"), and a cash-out refund
+ *   received and being returned ("refunding").
  */
-async function spendable(poolDb: PrismaClient, net: NairaInNetwork, feeAccount: string, orderId: string): Promise<bigint> {
+export function onAccountFor(o: { kind: string; status: string; swap: string | null; usdMicros: string; bursrFeeMicros: string; setupFeeMicros: string }): bigint {
+  if (o.kind === SUI_NAIRA_IN) {
+    if (!["delivering", "refund_pending"].includes(o.status)) return 0n;
+    const t = readSwap(o)?.tries.at(-1);
+    if (!t) return 0n;
+    if (t.end?.refundedAmount) return BigInt(t.end.refundedAmount);
+    const certainlySent = Boolean(t.tx && !t.tx.includes("@"));
+    return t.funding && !certainlySent ? BigInt(t.funding.units) : 0n;
+  }
+  const whole = (BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros)) * USD_TO_STELLAR_UNITS;
+  if (o.kind === "on" && o.status === "delivering") return whole;
+  if (o.kind === "off" && o.status === "refunding") return whole;
+  return 0n;
+}
+
+/**
+ * What the fee account may spend on this order now (Stellar units): its USDC, less what is already on it for every
+ * other order (onAccountFor), less Bursr's earned fees not yet withdrawn. Never the pooled balance on its own.
+ */
+async function spendable(poolDb: PrismaClient, net: NairaInNetwork, orderId: string, feeAccount: string): Promise<bigint> {
   const balance = await net.usdcBalance(feeAccount);
-  const orders = await poolDb.rampOrder.findMany({ select: { id: true, kind: true, status: true, provider: true, usdMicros: true, bursrFeeMicros: true, setupFeeMicros: true, deliverTo: true } });
-  const reserved = orders.filter((x) => x.id !== orderId).reduce((sum, x) => sum + owedOn(x, feeAccount), 0n) * USD_TO_STELLAR_UNITS;
+  const orders = await poolDb.rampOrder.findMany({ select: { id: true, kind: true, status: true, provider: true, swap: true, usdMicros: true, bursrFeeMicros: true, setupFeeMicros: true, deliverTo: true } });
+  const reserved = orders.filter((x) => x.id !== orderId).reduce((sum, x) => sum + onAccountFor(x), 0n);
   const earned = orders.reduce((sum, x) => sum + earnedOn(x), 0n);
   const withdrawn = (await poolDb.earningsWithdrawal.findMany({ where: { status: { in: ["sending", "done"] } } })).reduce((sum, w) => sum + BigInt(w.usdMicros), 0n);
   const kept = earned > withdrawn ? (earned - withdrawn) * USD_TO_STELLAR_UNITS : 0n;
@@ -682,7 +703,7 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
   }
   const amountIn = BigInt(t.amountIn);
   // And the fee account holds it, on top of every other order's money and Bursr's earnings.
-  if ((await spendable(poolDb, net, s.refundTo, o.id)) < amountIn) return late ? hold(db, o, s, "Your money hasn't reached Bursr yet. We're checking.") : "wait";
+  if ((await spendable(poolDb, net, o.id, s.refundTo)) < amountIn) return late ? hold(db, o, s, "Your money hasn't reached Bursr yet. We're checking.") : "wait";
 
   if (!t.quote || Date.parse(t.quote.deadline) - now.getTime() < STELLAR_SEND_MARGIN_MS) {
     // No quote yet, or one nothing was ever sent to has run out: a fresh one, checked before it is saved.

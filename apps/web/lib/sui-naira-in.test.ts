@@ -16,6 +16,7 @@ import {
   heldSuiNairaIns,
   LANDING_HOLD_MS,
   MAX_CONVERSION_BPS,
+  onAccountFor,
   NAIRA_IN_MAINNET_ONLY,
   NAIRA_IN_PRACTICE_SOON,
   readSwap,
@@ -474,6 +475,38 @@ describe("Linq completed: claimed once, the order's own money proven, a checked 
     expect(await order(b.id)).toMatchObject({ status: "delivering" });
   });
 
+  it("order A is funded while order B still waits for Linq's payment: A sends (B's money isn't there, so nothing is set aside for it)", async () => {
+    const a = await placed();
+    const b = await startSuiNairaIn(t.db, owner(), { ngnKobo: 5_000_000n });
+    const { n, net } = fakeNet();
+    // B: Linq said completed, but its payment hasn't reached the account.
+    await completed(net, { orderId: "on_2", txHash: LINQ_TX2 });
+    expect(await order(b.id)).toMatchObject({ status: "delivering" });
+    // The account holds exactly A's delivery.
+    n.balance = PAY_UNITS;
+    n.landing.H1 = "done";
+    await completed(net);
+    // (B was claimed first and took the one-time setup fee, so A sends its $0.50 on to the vault too.)
+    expect(n.sent).toEqual([expect.objectContaining({ amount: 311_000_000n })]);
+    expect(await order(a)).toMatchObject({ status: "swapping" });
+    expect(readSwap(await order(b.id))!.tries[0].funding).toBeUndefined();
+  });
+
+  it("what is set aside for other orders: only money already on the account", () => {
+    const base = { usdMicros: "1000000", bursrFeeMicros: "0", setupFeeMicros: "0" };
+    const sui = (status: string, last: Record<string, unknown>) => ({ ...base, kind: "sui_on", status, swap: JSON.stringify({ vault: VAULT, refundTo: FEE, estimate: { amountOut: "1", feeMicros: "0" }, tries: [{ amountIn: "10", ...last }] }) });
+    expect(onAccountFor(sui("delivering", {}))).toBe(0n); // waiting for Linq's payment
+    expect(onAccountFor(sui("delivering", { funding: { txHash: LINQ_TX, units: "12" } }))).toBe(12n);
+    expect(onAccountFor(sui("delivering", { funding: { txHash: LINQ_TX, units: "12" }, tx: "H1@99" }))).toBe(12n); // unclear: still counted
+    expect(onAccountFor(sui("swapping", { funding: { txHash: LINQ_TX, units: "12" }, tx: "H1" }))).toBe(0n); // sent on
+    expect(onAccountFor(sui("refund_pending", { funding: { txHash: LINQ_TX, units: "12" }, tx: "H1", end: { status: "REFUNDED", refundedAmount: "11" } }))).toBe(11n);
+    expect(onAccountFor(sui("refund_pending", { funding: { txHash: LINQ_TX, units: "12" }, tx: "H1" }))).toBe(0n); // with the exchange service
+    expect(onAccountFor({ ...base, kind: "on", status: "delivering", swap: null })).toBe(10_000_000n);
+    expect(onAccountFor({ ...base, kind: "on", status: "paying", swap: null })).toBe(0n);
+    expect(onAccountFor({ ...base, kind: "off", status: "refunding", swap: null })).toBe(10_000_000n);
+    expect(onAccountFor({ ...base, kind: "off", status: "refund_pending", swap: null })).toBe(0n);
+  });
+
   it("the fee account short for hours: held with plain words", async () => {
     const id = await placed();
     const { n, net } = fakeNet();
@@ -581,11 +614,14 @@ describe("Linq completed: claimed once, the order's own money proven, a checked 
     );
   });
 
-  it("the Stellar edition's money on the same account is never spent either", async () => {
+  it("the Stellar edition's money already on the same account is never spent either", async () => {
     const id = await placed();
     const { n, net } = fakeNet();
-    // A Stellar cash-out refund waiting in the fee account: $5 (and its fees) belong to that business.
-    await t.db.rampOrder.create({ data: { businessId: "other", kind: "off", provider: "linq", status: "refund_pending", usdMicros: "5000000", ngnKobo: "0", koboPerUsd: "1", expiresAt: NOW } });
+    // A Stellar cash-out refund received and being returned: $5 (and its fees) belong to that business. A refund still to
+    // come, or a Stellar naira-in not delivered yet, isn't on the account and sets nothing aside.
+    await t.db.rampOrder.create({ data: { businessId: "other", kind: "off", provider: "linq", status: "refunding", usdMicros: "5000000", ngnKobo: "0", koboPerUsd: "1", expiresAt: NOW } });
+    await t.db.rampOrder.create({ data: { businessId: "other", kind: "off", provider: "linq", status: "refund_pending", usdMicros: "7000000", ngnKobo: "0", koboPerUsd: "1", expiresAt: NOW } });
+    await t.db.rampOrder.create({ data: { businessId: "other", kind: "on", provider: "linq", status: "paying", usdMicros: "9000000", ngnKobo: "0", koboPerUsd: "1", deliverTo: FEE, expiresAt: NOW } });
     n.balance = 306_000_000n + 49_000_000n;
     await completed(net);
     expect(n.prepared).toHaveLength(0);
