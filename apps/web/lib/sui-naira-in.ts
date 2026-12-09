@@ -1,6 +1,9 @@
 import { normalizeSuiAddress } from "@mysten/sui/utils";
 import { StrKey } from "@stellar/stellar-sdk";
+import { z } from "zod";
 import { feeTerms, rampFees, vaultAmountFor } from "./bursr-fees";
+import { db as rootDb } from "./db";
+import { earnedOn } from "./earnings";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
 import { linqFromEnv } from "./linq";
@@ -12,14 +15,13 @@ import {
   quoteStellarToSui,
   STELLAR_USDC_ONECLICK,
   SUI_USDC_ONECLICK,
-  type QuoteResponse,
   type StatusResponse,
   type StellarToSuiQuote,
-  type SwapStatus,
+  SwapStatus,
 } from "./oneclick";
 import { formatNgn, RampError, type RampProvider } from "./ramp";
 import { linqOnrampStatusToOrder, rampProvider, type RampOrderView } from "./ramp-orders";
-import { ensureFeeUsdcTrustline, feeKeypair, prepareFeeUsdcPayment, StellarRefusedError, stellarTxState, submit, usdcBalance } from "./stellar";
+import { ensureFeeUsdcTrustline, feeKeypair, prepareFeeUsdcPayment, StellarRefusedError, stellarTxLanding, submit, usdcBalance, usdcPaidIn, type StellarLanding } from "./stellar";
 import { stellarNetwork } from "./stellar-network";
 import { readVault } from "./sui";
 import { claimSuiSetupFee, SUI_NAIRA_IN, suiSetupFeeFree } from "./sui-naira";
@@ -40,14 +42,23 @@ import { scoped } from "./tenant";
 //     -> Linq: naira received / processing                                          -> "paying"
 //     -> Linq: completed (webhook or status check): claimed, once                   -> "delivering"
 //          (advanceSuiNairaIn, one step at a time, every step a compare-and-set on the order's status and swap JSON:)
+//          the order's own money is proven: Linq's payment (its tx hash, from the webhook or status check) is found on
+//          Horizon paying at least what Linq was asked to deliver into the fee account, and claimed for this order
+//          only (RampFunding, keyed by the hash); the fee account must also hold it on top of every other order's
+//          proven-but-unsent money and Bursr's unwithdrawn earnings;
 //          a live quote is fetched, checked and saved (with 1Click's signature) before anything is sent;
-//          the fee account's payment to its deposit address is signed and its `<hash>@<maxTime>` saved, then sent;
-//          Stellar confirms it                                                     -> "swapping"
-//          (refused when sent, failed, or never landed by its last valid time: sent again to the SAME saved quote)
+//          the fee account's payment to its deposit address is signed and its `<hash>@<maxTime>` and sequence saved,
+//          then sent; Stellar confirms it                                          -> "swapping"
+//          (refused when sent, failed, or certainly never landed: sent again to the SAME saved quote; a "not found"
+//          from a Horizon that hasn't caught up is never taken as "never landed")
 //     -> 1Click SUCCESS                                                             -> "done"
 //     -> 1Click REFUNDED / INCOMPLETE_DEPOSIT / FAILED with the money reported back: once more with a fresh checked
-//        quote ("delivering"); after that, or when 1Click doesn't say the money came back           -> "refund_pending"
-//        (Bursr is holding the owner's money: the owner is told plainly, and the admin page lists it)
+//        quote ("delivering"), once its refund is proven the same way; after that, or when 1Click doesn't say the
+//        money came back                                                            -> "refund_pending"
+//        (Bursr is holding the owner's money: the owner is told plainly, and the admin page lists it; 1Click is still
+//        asked, read-only, until a refund or a delivery shows)
+//     -> time limits, each held with plain words: Linq's payment or 1Click's refund not proven within 6 hours; three
+//        sends that didn't land; 1Click not finished 2 hours after the quote's deadline.
 //     -> Linq: failed / expired / fiat refunded                                     -> "failed"
 // The Stellar edition's order code takes only kinds "on" and "off", so it never touches these.
 // Amounts are integers: micro-dollars (6 decimals, the same as Sui USDC units), Stellar USDC units (7 decimals), kobo.
@@ -64,8 +75,12 @@ const MAX_REFUSALS = 3;
 const NO_QUOTE_HOLD_MS = 60 * 60_000;
 /** The most the conversion may cost, in basis points of what is sent (the owner saw the estimate first). */
 export const MAX_CONVERSION_BPS = 500n;
-/** Horizon can lag: a payment is "never landed" only this long after its last valid time. */
-const LANDING_GRACE_S = 120;
+/** Sends that didn't land (refused, failed, or never landed) for one try before Bursr holds it for the owner. */
+const MAX_SEND_FAILURES = 3;
+/** How long Bursr waits to see the order's own money (Linq's payment, or 1Click's refund) before it holds the order. */
+export const FUNDING_WAIT_MS = 6 * 60 * 60_000;
+/** How long after a quote's deadline Bursr waits for 1Click to finish before it holds the order. */
+export const SWAP_HOLD_AFTER_DEADLINE_MS = 2 * 60 * 60_000;
 /**
  * A quote is paid only while its deposit address has at least this long left: the fee account's payment is valid for
  * 5 minutes (lib/stellar.ts), and a deposit after the quote's deadline "may be lost" (OpenAPI Quote.deadline).
@@ -79,60 +94,87 @@ export const NAIRA_IN_MAINNET_ONLY = "Adding naira to your Sui wallet starts whe
 export const NAIRA_IN_PRACTICE_SOON = "Practice top-ups from naira on Sui are coming soon.";
 const NO_PRICE = "Bursr couldn't get a price to move it to your Sui wallet just now, so nothing was ordered. Please try again in a few minutes.";
 
+const Units = z.string().regex(/^\d+$/);
+
 /** A checked live quote as saved before anything is sent to it, with 1Click's signature and its whole answer. */
-export interface SavedSwapQuote {
-  depositAddress: string;
-  depositMemo: string;
-  amountIn: string;
-  amountOut: string;
-  minAmountOut: string;
-  deadline: string;
-  correlationId: string | null;
-  signature: string;
-  timestamp: string | null;
-  raw: QuoteResponse;
-}
+const SavedSwapQuoteSchema = z.object({
+  depositAddress: z.string(),
+  depositMemo: z.string().min(1),
+  amountIn: Units,
+  amountOut: Units,
+  minAmountOut: Units,
+  deadline: z.string(),
+  correlationId: z.string().nullable(),
+  signature: z.string().min(1),
+  timestamp: z.string().nullable(),
+  raw: z.unknown(),
+});
+export type SavedSwapQuote = z.infer<typeof SavedSwapQuoteSchema>;
 
 /** One send of the order's USDC to 1Click. */
-export interface SwapTry {
+const SwapTrySchema = z.object({
   /** Stellar USDC units the fee account sends for this try. */
-  amountIn: string;
-  quote?: SavedSwapQuote;
+  amountIn: Units,
+  /** Since when this try waits for its money (Linq's "completed", or 1Click's refund), ISO. */
+  since: z.string().optional(),
+  /** The Stellar payment that brought this try's money in, proven on Horizon and claimed for this order only. */
+  funding: z.object({ txHash: z.string(), units: Units }).optional(),
+  quote: SavedSwapQuoteSchema.optional(),
   /** The fee account's payment: "<hash>@<maxTime, unix s>" from before it was sent, the bare hash once it landed. */
-  tx?: string;
-  /** 1Click's final word on it. */
-  end?: { status: SwapStatus; refundedAmount?: string; amountOut?: string; destinationTx?: string; destinationUrl?: string };
-}
+  tx: z.string().optional(),
+  /** Its sequence number, to tell "landed or replaced" from "never landed". */
+  seq: Units.optional(),
+  /** Sends of this try that didn't land. */
+  sendFailures: z.number().int().optional(),
+  /** 1Click's final word on it, with the origin-chain transactions it listed (a refund among them). */
+  end: z
+    .object({
+      status: SwapStatus,
+      refundedAmount: Units.optional(),
+      amountOut: Units.optional(),
+      destinationTx: z.string().optional(),
+      destinationUrl: z.string().optional(),
+      originTxs: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+export type SwapTry = z.infer<typeof SwapTrySchema>;
 
 /** RampOrder.swap for a sui_on order. */
-export interface SuiSwapState {
+const SuiSwapStateSchema = z.object({
   /** The business's Sui vault: where the swap delivers. */
-  vault: string;
+  vault: z.string(),
   /** Bursr's Stellar fee account: where Linq delivers and 1Click refunds. */
-  refundTo: string;
-  /** The dry quote shown before the owner paid: about what lands, and the conversion fee (micro-dollars). */
-  estimate: { amountOut: string; feeMicros: string };
+  refundTo: z.string(),
+  /** What Linq was asked to deliver (Stellar units): the order and Bursr's fees. Its payment must bring at least this. */
+  payUnits: Units.optional(),
+  /** The dry quote shown before the owner paid: for what (Stellar units), about what lands, and the conversion fee (micro-dollars). */
+  estimate: z.object({ amountIn: Units.optional(), amountOut: Units, feeMicros: Units }),
+  /** Linq's "completed": when, and its payment's transaction and amount once Linq said them. */
+  linq: z.object({ completedAt: z.string(), txHash: z.string().optional(), amount: z.string().optional() }).optional(),
   /** What the fee account sends first (Stellar units): set once, when the order is claimed after Linq delivered. */
-  sendUnits?: string;
-  tries: SwapTry[];
+  sendUnits: Units.optional(),
+  tries: z.array(SwapTrySchema),
   /** Quotes refused by the checks in a row; the last refusal's words. */
-  refusals?: number;
-  lastRefusal?: string;
-  /** Since when 1Click has given no price at all (ISO). */
-  noQuoteSince?: string;
-  /** Why Bursr is holding it (refund_pending). */
-  held?: string;
+  refusals: z.number().int().optional(),
+  lastRefusal: z.string().optional(),
+  /** Since when 1Click has given no usable price (ISO). */
+  noQuoteSince: z.string().optional(),
+  /** Why Bursr is holding it (refund_pending), in plain words. */
+  held: z.string().optional(),
   /** The last send's references once it landed: `[<Stellar tx hash>, "1click:<deposit address>"]` (as lib/pay.ts keeps a payment's). */
-  refs?: string[];
-}
+  refs: z.array(z.string()).optional(),
+});
+export type SuiSwapState = z.infer<typeof SuiSwapStateSchema>;
 
 type Order = NonNullable<Awaited<ReturnType<PrismaClient["rampOrder"]["findFirst"]>>>;
 
+/** The order's swap state, checked; null when missing or unreadable. */
 export function readSwap(o: { swap: string | null }): SuiSwapState | null {
   if (!o.swap) return null;
   try {
-    const s = JSON.parse(o.swap) as SuiSwapState;
-    return s && typeof s.vault === "string" && Array.isArray(s.tries) ? s : null;
+    const r = SuiSwapStateSchema.safeParse(JSON.parse(o.swap));
+    return r.success ? r.data : null;
   } catch {
     return null;
   }
@@ -214,14 +256,20 @@ export function suiNairaInView(o: Order): SuiNairaInView {
     conversionFee: conversion !== null ? usdText(conversion) : null,
     feeTotal: fees > 0n ? usdText(fees) : null,
     words,
-    held: o.status === "refund_pending" ? heldWords(o, s) : null,
+    held: o.status === "refund_pending" ? [s?.held, heldWords(o, s)].filter(Boolean).join(" ") : null,
   };
 }
 
+/** Where the owner's money is while Bursr holds the order, as far as Bursr knows it: never more than that. */
 function heldWords(o: Order, s: SuiSwapState | null): string {
-  const last = s?.tries.at(-1);
-  const back = last?.end?.refundedAmount && /^\d+$/.test(last.end.refundedAmount) ? BigInt(last.end.refundedAmount) : last ? BigInt(last.amountIn) : BigInt(o.usdMicros) * USD_TO_STELLAR_UNITS;
-  return `Your ${formatNaira(BigInt(o.ngnKobo))} couldn't be moved into your Bursr wallet on Sui. Bursr is holding about ${usdText(stellarToMicros(back))} of it for you and will sort it out with you. Nothing more is needed from you now.`;
+  const t = s?.tries.at(-1);
+  const start = `Your ${formatNaira(BigInt(o.ngnKobo))} couldn't be moved into your Bursr wallet on Sui.`;
+  const end = "Bursr will sort it out with you. Nothing more is needed from you now.";
+  if (t?.end?.refundedAmount) return `${start} The exchange service sent about ${usdText(stellarToMicros(BigInt(t.end.refundedAmount)))} of it back, and Bursr is holding that for you. ${end}`;
+  if (t?.tx?.includes("@")) return `${start} Bursr is checking whether its last send of it went through. ${end}`;
+  if (t?.tx) return `${start} It is with the exchange service, which hasn't delivered it or sent it back yet; Bursr is following it up. ${end}`;
+  if (t?.funding) return `${start} Bursr is holding about ${usdText(stellarToMicros(BigInt(t.amountIn)))} of it for you. ${end}`;
+  return `${start} Bursr hasn't seen the naira service's payment for it yet and is following it up. ${end}`;
 }
 
 // --- Step 1: the owner's order -----------------------------------------------------------------------------------------
@@ -282,7 +330,13 @@ export async function placeSuiNairaIn(db: PrismaClient, amount: { usdMicros: big
   const fees = rampFees(usdMicros, terms, setupDue);
   const payFor = usdMicros + fees.totalMicros;
   const q = await provider.quote("on", payFor);
-  const swap: SuiSwapState = { vault: vaultId, refundTo: feeAccount, estimate: { amountOut: dry.quote.amountOut.toString(), feeMicros: conversion.toString() }, tries: [] };
+  const swap: SuiSwapState = {
+    vault: vaultId,
+    refundTo: feeAccount,
+    payUnits: (payFor * USD_TO_STELLAR_UNITS).toString(),
+    estimate: { amountIn: (usdMicros * USD_TO_STELLAR_UNITS).toString(), amountOut: dry.quote.amountOut.toString(), feeMicros: conversion.toString() },
+    tries: [],
+  };
   const order = await db.rampOrder.create({
     data: {
       kind: SUI_NAIRA_IN,
@@ -324,25 +378,38 @@ export async function placeSuiNairaIn(db: PrismaClient, amount: { usdMicros: big
 
 // --- Checking a live quote -------------------------------------------------------------------------------------------
 
-export type StellarToSuiVerdict = { ok: true } | { ok: false; reason: string };
+/** `retry`: the price is only worse than the one shown, not wrong: asked again, never counted as a refusal. */
+export type StellarToSuiVerdict = { ok: true } | { ok: false; reason: string; retry?: true };
 
 /**
  * Checks a live 1Click quote before Bursr's fee account pays its deposit address. Nothing is sent unless 1Click's own
- * echo of the request delivers USDC on Sui to the business's vault, takes USDC on Stellar deposited on Stellar, refunds
- * to Bursr's fee account on Stellar, takes exactly what Bursr will send, costs no more than MAX_CONVERSION_BPS, gives a
- * Stellar deposit address with its memo, is signed, and has at least STELLAR_SEND_MARGIN_MS left.
+ * echo of the request (every field present: an absent one fails) delivers USDC on Sui to the business's vault, takes
+ * USDC on Stellar deposited on Stellar, refunds to Bursr's fee account on Stellar, is EXACT_INPUT for exactly what Bursr
+ * will send in MEMO mode, costs no more than MAX_CONVERSION_BPS, gives a Stellar deposit address with its memo, is
+ * signed, and has at least STELLAR_SEND_MARGIN_MS left. With `expected` (the dry estimate shown to the owner, scaled to
+ * this amount), the least it delivers (minAmountOut, which already has 1Click's slippage taken off once) must be within
+ * one more slippage of it; otherwise it is asked again.
  */
-export function checkStellarToSuiQuote(input: { quote: StellarToSuiQuote; vault: string; refundTo: string; amountIn: bigint; now: Date }): StellarToSuiVerdict {
-  const { quote, vault, refundTo, amountIn, now } = input;
+export function checkStellarToSuiQuote(input: {
+  quote: StellarToSuiQuote;
+  vault: string;
+  refundTo: string;
+  amountIn: bigint;
+  now: Date;
+  expected?: { amountOut: bigint; slippageBps: number };
+}): StellarToSuiVerdict {
+  const { quote, vault, refundTo, amountIn, now, expected } = input;
   const no = (reason: string): StellarToSuiVerdict => ({ ok: false, reason });
-  const echo = quote.echo;
-  if (!echo?.recipient || !echo.destinationAsset || !echo.originAsset || !echo.refundTo) return no("The exchange service didn't confirm where the money goes.");
-  if ((echo.recipientType ?? "DESTINATION_CHAIN") !== "DESTINATION_CHAIN" || !sameAddressOn("sui", echo.recipient, vault)) return no("The exchange service's price wasn't for your Bursr wallet.");
-  if (echo.destinationAsset !== SUI_USDC_ONECLICK) return no("The exchange service's price wasn't for USDC on Sui.");
-  if (echo.originAsset !== STELLAR_USDC_ONECLICK || (echo.depositType ?? "ORIGIN_CHAIN") !== "ORIGIN_CHAIN") return no("The exchange service's price wasn't for USDC on Stellar.");
-  if ((echo.refundType ?? "ORIGIN_CHAIN") !== "ORIGIN_CHAIN" || echo.refundTo !== refundTo) return no("The exchange service wouldn't send a refund back to Bursr.");
-  if ((echo.swapType !== undefined && echo.swapType !== "EXACT_INPUT") || (echo.amount !== undefined && echo.amount !== amountIn.toString())) return no("The exchange service's price was for another amount.");
-  if (echo.depositMode !== undefined && echo.depositMode !== "MEMO") return no("The exchange service's price had no memo for Stellar.");
+  const e = quote.echo;
+  if (!e?.recipient || !e.destinationAsset || !e.originAsset || !e.refundTo || !e.recipientType || !e.depositType || !e.refundType || !e.swapType || !e.amount || !e.depositMode) {
+    return no("The exchange service didn't confirm where the money goes.");
+  }
+  if (e.recipientType !== "DESTINATION_CHAIN" || !sameAddressOn("sui", e.recipient, vault)) return no("The exchange service's price wasn't for your Bursr wallet.");
+  if (e.destinationAsset !== SUI_USDC_ONECLICK) return no("The exchange service's price wasn't for USDC on Sui.");
+  if (e.originAsset !== STELLAR_USDC_ONECLICK || e.depositType !== "ORIGIN_CHAIN") return no("The exchange service's price wasn't for USDC on Stellar.");
+  if (e.refundType !== "ORIGIN_CHAIN" || e.refundTo !== refundTo) return no("The exchange service wouldn't send a refund back to Bursr.");
+  if (e.swapType !== "EXACT_INPUT" || e.amount !== amountIn.toString()) return no("The exchange service's price was for another amount.");
+  if (e.depositMode !== "MEMO") return no("The exchange service's price had no memo for Stellar.");
   if (quote.amountIn !== amountIn) return no("The exchange service's price was for another amount.");
   if (quote.amountOut <= 0n || quote.minAmountOut <= 0n) return no("The exchange service's price would deliver nothing.");
   // Stellar units (7) against Sui units (6): the least that lands, against what is sent.
@@ -350,10 +417,13 @@ export function checkStellarToSuiQuote(input: { quote: StellarToSuiQuote; vault:
   if ((sentMicros - quote.minAmountOut) * 10_000n > sentMicros * MAX_CONVERSION_BPS) return no("The exchange service's price would lose too much on the way.");
   if (!quote.depositAddress || !StrKey.isValidEd25519PublicKey(quote.depositAddress) || quote.depositAddress === refundTo) return no("The exchange service gave a payment address Bursr can't pay.");
   // Stellar deposits need their memo ("MEMO … some chains will REQUIRE the memo together with depositAddress").
-  if (!quote.depositMemo || Buffer.byteLength(quote.depositMemo, "utf8") > MAX_MEMO_BYTES) return no("The exchange service's payment address came without a memo Bursr can send.");
+  if (!quote.depositMemo?.trim() || Buffer.byteLength(quote.depositMemo, "utf8") > MAX_MEMO_BYTES) return no("The exchange service's payment address came without a memo Bursr can send.");
   if (!quote.signature) return no("The exchange service didn't sign its price.");
   const deadline = Date.parse(quote.deadline ?? "");
   if (!Number.isFinite(deadline) || deadline - now.getTime() < STELLAR_SEND_MARGIN_MS) return no("The exchange service's price ran out before it was paid.");
+  if (expected && quote.minAmountOut * 10_000n < expected.amountOut * (10_000n - 2n * BigInt(expected.slippageBps))) {
+    return { ok: false, reason: "The exchange service's price is worse than the one you were shown.", retry: true };
+  }
   return { ok: true };
 }
 
@@ -371,12 +441,12 @@ async function audit(db: PrismaClient, o: Order, kind: string, message: string, 
   await db.auditEvent.create({ data: { businessId: o.businessId, kind, actor: "bursr", message, data: JSON.stringify({ orderId: o.id, ...data }) } });
 }
 
-/** Bursr holds the money for the owner (refund_pending): told plainly, and listed on the admin page. Never silent. */
-async function hold(db: PrismaClient, o: Order, s: SuiSwapState, why: string): Promise<boolean> {
+/** Bursr holds the money for the owner (refund_pending): told plainly (why, and where the money is), and listed on the admin page. Never silent. */
+async function hold(db: PrismaClient, o: Order, s: SuiSwapState, why: string): Promise<Step> {
   const next = { ...s, held: why };
-  if (!(await move(db, o, "refund_pending", next))) return false;
-  await audit(db, o, "sui_naira_in_held", heldWords(o, next), { why });
-  return true;
+  if (!(await move(db, o, "refund_pending", next))) return "wait";
+  await audit(db, o, "sui_naira_in_held", `${why} ${heldWords(o, next)}`, { why });
+  return "moved";
 }
 
 type Step = "moved" | "wait";
@@ -385,10 +455,15 @@ type Step = "moved" | "wait";
 export interface NairaInNetwork {
   live: () => boolean;
   feeAccount: () => string;
+  /** The fee account's whole USDC (Stellar units): only ever used with every other order's money taken off. */
   usdcBalance: (address: string) => Promise<bigint>;
+  /** How much more the vault may hold under its max (Sui units). */
+  vaultRoom: (vault: string) => Promise<bigint>;
   liveQuote: (p: { amountIn: bigint; recipient: string; refundTo: string }, now: Date) => ReturnType<typeof quoteStellarToSui>;
-  preparePayment: (to: string, amount: bigint, memo: string) => Promise<{ hash: string; maxTime: number; send: () => Promise<"sent" | "refused"> }>;
-  txState: (hash: string) => Promise<"done" | "failed" | "notFound">;
+  preparePayment: (to: string, amount: bigint, memo: string) => Promise<{ hash: string; maxTime: number; seq: string; send: () => Promise<"sent" | "refused"> }>;
+  txLanding: (p: { hash: string; seq: string; maxTime: number; source: string }) => Promise<StellarLanding>;
+  /** USDC a Stellar transaction paid into `to` (null: Horizon doesn't have it). */
+  paidIn: (hash: string, to: string) => Promise<bigint | null>;
   swapStatus: (depositAddress: string, memo: string) => Promise<StatusResponse>;
 }
 
@@ -396,12 +471,17 @@ export const realNetwork: NairaInNetwork = {
   live: suiNairaInLive,
   feeAccount: () => feeKeypair().publicKey(),
   usdcBalance,
+  vaultRoom: async (vault) => {
+    const v = await readVault(vault);
+    return v.maxBalance > v.balance ? v.maxBalance - v.balance : 0n;
+  },
   liveQuote: (p, now) => quoteStellarToSui({ dry: false, ...p }, now),
   preparePayment: async (to, amount, memo) => {
-    const { tx, hash, maxTime } = await prepareFeeUsdcPayment(to, amount, memo);
+    const { tx, hash, maxTime, seq } = await prepareFeeUsdcPayment(to, amount, memo);
     return {
       hash,
       maxTime,
+      seq,
       send: async () => {
         try {
           await submit(tx);
@@ -413,26 +493,42 @@ export const realNetwork: NairaInNetwork = {
       },
     };
   },
-  txState: stellarTxState,
+  txLanding: (p) => stellarTxLanding(p),
+  paidIn: usdcPaidIn,
   swapStatus: getStatus,
 };
 
+/** Options for moving orders on. `poolDb`: the unscoped client, to see every order that shares the fee account. */
+export interface AdvanceOptions {
+  now?: Date;
+  net?: NairaInNetwork;
+  poolDb?: PrismaClient;
+}
+
 /**
  * Moves a delivered naira-in on, one step at a time, until it waits (for Stellar, for 1Click, for the money) or ends.
- * Safe to call any number of times, from the webhook and the status checks at once: every step is a compare-and-set on
- * the order as read, so each send is made once; a send is saved (`<hash>@<maxTime>`) before it goes out, and a second
- * send is only made to the same checked quote after the first certainly never landed. A new quote is fetched only
- * before anything was sent to the last one, or after 1Click said the last one was refunded.
+ * Safe to call any number of times, from the status checks and the agent at once: every step is a compare-and-set on
+ * the order as read, so each send is made once; a send is saved (`<hash>@<maxTime>` and its sequence) before it goes
+ * out, and a second send is only made to the same checked quote after the first certainly never landed. A new quote
+ * is fetched only before anything was sent to the last one, or after 1Click said the last one was refunded. A held
+ * order is only asked about (read-only) until a refund or a delivery shows.
  */
-export async function advanceSuiNairaIn(anyDb: PrismaClient, orderId: string, { now = new Date(), net = realNetwork }: { now?: Date; net?: NairaInNetwork } = {}): Promise<void> {
-  for (let i = 0; i < 8; i++) {
+export async function advanceSuiNairaIn(anyDb: PrismaClient, orderId: string, opts: AdvanceOptions = {}): Promise<void> {
+  const now = opts.now ?? new Date();
+  const net = opts.net ?? realNetwork;
+  for (let i = 0; i < 10; i++) {
     const found = await anyDb.rampOrder.findFirst({ where: { id: orderId, kind: SUI_NAIRA_IN } });
-    if (!found || !["delivering", "swapping"].includes(found.status)) return;
+    if (!found || !["delivering", "swapping", "refund_pending"].includes(found.status)) return;
     // The business's own client: its settings (the setup fee claim) are kept per business.
     const db = scoped(anyDb, found.businessId);
     let step: Step;
     try {
-      step = found.status === "delivering" ? await deliverStep(db, found, net, now) : await swapStep(db, found, net);
+      if (found.status === "delivering") step = await deliverStep(db, found, net, now, opts.poolDb ?? rootDb());
+      else if (found.status === "swapping") step = await swapStep(db, found, net, now);
+      else {
+        await heldStep(db, found, net);
+        return;
+      }
     } catch (e) {
       console.error("[bursar] Sui naira in", e instanceof Error ? e.message : String(e));
       return; // checked again next time
@@ -441,66 +537,148 @@ export async function advanceSuiNairaIn(anyDb: PrismaClient, orderId: string, { 
   }
 }
 
-async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date): Promise<Step> {
+/** A Stellar transaction hash, as Horizon writes it. */
+const TX_HASH = /^[0-9a-f]{64}$/;
+
+/**
+ * Proves the try's money is the order's own: a successful Stellar transaction paying at least `need` USDC into the fee
+ * account, claimed for this order only (RampFunding, keyed by its hash across every business). The first try's is
+ * Linq's payment (its hash from Linq's webhook or status); a retry's is 1Click's refund, among the origin-chain
+ * transactions its status listed (never one of Bursr's own sends). The proof, or why there is none yet.
+ */
+async function proveFunding(db: PrismaClient, o: Order, s: SuiSwapState, net: NairaInNetwork): Promise<{ txHash: string; units: bigint } | { why: string }> {
+  const idx = s.tries.length - 1;
+  const t = s.tries[idx];
+  const own = new Set(s.tries.map((x) => x.tx?.split("@")[0]).filter(Boolean));
+  const first = idx === 0;
+  const candidates = first ? (s.linq?.txHash ? [s.linq.txHash] : []) : (s.tries[idx - 1].end?.originTxs ?? []).filter((h) => !own.has(h));
+  const need = first ? BigInt(s.payUnits ?? (BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros)) * USD_TO_STELLAR_UNITS) : BigInt(t.amountIn);
+  let why = first ? "The naira service hasn't said which payment brought this order's money yet." : "The exchange service's refund hasn't been seen on Bursr's Stellar account yet.";
+  for (const raw of candidates) {
+    const hash = raw.toLowerCase();
+    if (!TX_HASH.test(hash)) continue;
+    const units = await net.paidIn(hash, s.refundTo);
+    if (units === null || units === 0n) {
+      why = first ? "The naira service's payment for this order hasn't arrived on Bursr's Stellar account yet." : why;
+      continue;
+    }
+    if (first && units < need) {
+      why = "The naira service's payment for this order was less than it should have been.";
+      continue;
+    }
+    // One payment funds one order: the hash is claimed once, across every business.
+    try {
+      await db.rampFunding.create({ data: { txHash: hash, orderId: o.id, purpose: first ? "linq" : "refund", units: units.toString() } });
+    } catch {
+      const holder = await db.rampFunding.findUnique({ where: { txHash: hash } });
+      if (holder?.orderId !== o.id) {
+        why = first ? "The naira service's payment for this order was already used for another order." : "That refund was already used for another order.";
+        continue;
+      }
+    }
+    return { txHash: hash, units };
+  }
+  return { why };
+}
+
+/**
+ * What the fee account may spend on this order now (Stellar units): its USDC, less every other naira-in's proven money
+ * not yet certainly sent (sent with an unclear outcome counts as still there), less Bursr's earned fees not yet
+ * withdrawn. Never the pooled balance on its own.
+ */
+async function spendable(poolDb: PrismaClient, net: NairaInNetwork, feeAccount: string, orderId: string): Promise<bigint> {
+  const balance = await net.usdcBalance(feeAccount);
+  const others = await poolDb.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: { in: ["delivering", "refund_pending"] }, id: { not: orderId } } });
+  let reserved = 0n;
+  for (const other of others) {
+    const t = readSwap(other)?.tries.at(-1);
+    if (t?.funding && !(t.tx && !t.tx.includes("@"))) reserved += BigInt(t.amountIn);
+  }
+  const orders = await poolDb.rampOrder.findMany({ select: { kind: true, status: true, provider: true, usdMicros: true, bursrFeeMicros: true, setupFeeMicros: true, deliverTo: true } });
+  const earned = orders.reduce((sum, x) => sum + earnedOn(x), 0n);
+  const withdrawn = (await poolDb.earningsWithdrawal.findMany({ where: { status: { in: ["sending", "done"] } } })).reduce((sum, w) => sum + BigInt(w.usdMicros), 0n);
+  const kept = earned > withdrawn ? (earned - withdrawn) * USD_TO_STELLAR_UNITS : 0n;
+  return balance - reserved - kept;
+}
+
+const refsOf = (hash: string, t: SwapTry) => [hash, `${ONECLICK_REF}${t.quote?.depositAddress ?? ""}`];
+
+const SEND_FAILED = "Bursr couldn't send it on Stellar after three tries.";
+
+async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date, poolDb: PrismaClient): Promise<Step> {
   if (!net.live()) return "wait";
   const s = readSwap(o);
-  if (!s) return (await hold(db, o, { vault: "", refundTo: o.deliverTo ?? "", estimate: { amountOut: "0", feeMicros: "0" }, tries: [] }, "Bursr's record of this order is unreadable.")) ? "moved" : "wait";
+  if (!s) return hold(db, o, { vault: "", refundTo: o.deliverTo ?? "", estimate: { amountOut: "0", feeMicros: "0" }, tries: [] }, "Bursr's record of this order is unreadable.");
   const record = await getAccountRecord(db);
-  if (!record || record.backend !== "sui" || normalizeSuiAddress(record.agentId) !== s.vault) return (await hold(db, o, s, "Your Bursr wallet changed since this order was made.")) ? "moved" : "wait";
-  if (net.feeAccount() !== s.refundTo || o.deliverTo !== s.refundTo) return (await hold(db, o, s, "Bursr's Stellar account changed since this order was made.")) ? "moved" : "wait";
+  if (!record || record.backend !== "sui" || normalizeSuiAddress(record.agentId) !== s.vault) return hold(db, o, s, "Your Bursr wallet changed since this order was made.");
+  if (net.feeAccount() !== s.refundTo || o.deliverTo !== s.refundTo) return hold(db, o, s, "Bursr's Stellar account changed since this order was made.");
 
   // First, once: what the fee account sends. Bursr's fee stays on Stellar; a setup fee another payment already took
-  // goes to the vault too, so it's only ever taken once.
+  // goes to the vault too (if the vault has room for it), so it's only ever taken once.
   if (s.sendUnits === undefined) {
     let usd = BigInt(o.usdMicros);
     const extra: Record<string, string> = {};
     if (BigInt(o.setupFeeMicros) > 0n && !(await claimSuiSetupFee(db, `ramp:${o.id}`))) {
       usd += BigInt(o.setupFeeMicros);
       extra.setupFeeMicros = "0";
+      if (usd > (await net.vaultRoom(s.vault))) return hold(db, o, s, "Your Bursr wallet is too full to take it right now.");
     }
     const units = (usd * USD_TO_STELLAR_UNITS).toString();
-    return (await move(db, o, "delivering", { ...s, sendUnits: units, tries: [{ amountIn: units }] }, extra)) ? "moved" : "wait";
+    return (await move(db, o, "delivering", { ...s, sendUnits: units, tries: [{ amountIn: units, since: s.linq?.completedAt ?? now.toISOString() }] }, extra)) ? "moved" : "wait";
   }
   const t = s.tries.at(-1);
-  if (!t || t.end) return (await hold(db, o, s, "Bursr's record of this order is unreadable.")) ? "moved" : "wait";
-  const amountIn = BigInt(t.amountIn);
+  if (!t || t.end) return hold(db, o, s, "Bursr's record of this order is unreadable.");
 
-  // A payment saved but not yet known to have landed: Stellar says, by its hash.
+  // A payment saved but not yet known to have landed: Stellar says (never a "not found" from a Horizon behind the network).
   if (t.tx?.includes("@")) {
     const [hash, maxTime] = t.tx.split("@");
-    const state = await net.txState(hash);
-    if (state === "done") return (await move(db, o, "swapping", { ...withLast(s, { ...t, tx: hash }), refs: refsOf(hash, t) }, { txHash: hash })) ? "moved" : "wait";
-    // It failed on Stellar, or never landed and now never can: nothing was sent; the same quote is paid again.
-    const lastValid = Number(maxTime);
-    if (state === "failed" || (Number.isFinite(lastValid) && lastValid > 0 && now.getTime() / 1000 > lastValid + LANDING_GRACE_S)) {
-      return (await move(db, o, "delivering", withLast(s, { ...t, tx: undefined }))) ? "moved" : "wait";
-    }
-    return "wait";
+    const landing = await net.txLanding({ hash, seq: t.seq ?? "0", maxTime: Number(maxTime), source: s.refundTo });
+    if (landing === "done") return (await move(db, o, "swapping", { ...withLast(s, { ...t, tx: hash }), refs: refsOf(hash, t) }, { txHash: hash })) ? "moved" : "wait";
+    if (landing === "pending") return "wait";
+    // It failed on Stellar, or certainly never landed: nothing was sent; the same quote is paid again, up to a limit.
+    const failures = (t.sendFailures ?? 0) + 1;
+    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sendFailures: failures });
+    if (failures >= MAX_SEND_FAILURES) return hold(db, o, cleared, SEND_FAILED);
+    return (await move(db, o, "delivering", cleared)) ? "moved" : "wait";
   }
   if (t.tx) return (await move(db, o, "swapping", { ...s, refs: refsOf(t.tx, t) }, { txHash: t.tx })) ? "moved" : "wait";
 
-  // Only the order's own money: Linq's USDC must be on the fee account before anything is sent.
-  if ((await net.usdcBalance(s.refundTo)) < amountIn) return "wait";
+  // The try's own money, proven, within the time limit.
+  const since = Date.parse(t.since ?? s.linq?.completedAt ?? o.updatedAt.toISOString());
+  const late = now.getTime() - since > FUNDING_WAIT_MS;
+  if (!t.funding) {
+    const proof = await proveFunding(db, o, s, net);
+    if ("why" in proof) return late ? hold(db, o, s, proof.why) : "wait";
+    // A refund funds only what came back.
+    const amountIn = BigInt(t.amountIn) < proof.units ? BigInt(t.amountIn) : proof.units;
+    return (await move(db, o, "delivering", withLast(s, { ...t, amountIn: amountIn.toString(), funding: { txHash: proof.txHash, units: proof.units.toString() } }))) ? "moved" : "wait";
+  }
+  const amountIn = BigInt(t.amountIn);
+  // And the fee account holds it, on top of every other order's money and Bursr's earnings.
+  if ((await spendable(poolDb, net, s.refundTo, o.id)) < amountIn) return late ? hold(db, o, s, "Bursr's Stellar account doesn't hold enough for this order right now.") : "wait";
 
   if (!t.quote || Date.parse(t.quote.deadline) - now.getTime() < STELLAR_SEND_MARGIN_MS) {
     // No quote yet, or one nothing was ever sent to has run out: a fresh one, checked before it is saved.
     const r = await net.liveQuote({ amountIn, recipient: s.vault, refundTo: s.refundTo }, now);
-    if (!r.ok) {
-      // No price (the service is down, or won't quote the pair just now): asked again on the next check, for up to an hour.
+    const estIn = s.estimate.amountIn ? BigInt(s.estimate.amountIn) : 0n;
+    const expected = estIn > 0n ? { amountOut: (BigInt(s.estimate.amountOut) * amountIn) / estIn, slippageBps: readEnv().ONECLICK_SLIPPAGE_BPS } : undefined;
+    const verdict = r.ok ? checkStellarToSuiQuote({ quote: r.quote, vault: s.vault, refundTo: s.refundTo, amountIn, now, expected }) : ({ ok: false, reason: r.reason, retry: true } as const);
+    if (!verdict.ok && verdict.retry) {
+      // No price, or only a worse one than shown: asked again on the next check, for up to an hour.
       const since = s.noQuoteSince ?? now.toISOString();
-      if (now.getTime() - Date.parse(since) > NO_QUOTE_HOLD_MS) return (await hold(db, o, { ...s, lastRefusal: r.reason }, "The exchange service couldn't price the move for an hour.")) ? "moved" : "wait";
-      if (s.noQuoteSince === undefined || t.quote) await move(db, o, "delivering", { ...withLast(s, { amountIn: t.amountIn }), noQuoteSince: since, lastRefusal: r.reason });
+      if (now.getTime() - Date.parse(since) > NO_QUOTE_HOLD_MS) return hold(db, o, { ...s, lastRefusal: verdict.reason }, "The exchange service couldn't give a fair price to move it for an hour.");
+      if (s.noQuoteSince === undefined || t.quote || s.lastRefusal !== verdict.reason) await move(db, o, "delivering", { ...withLast(s, { ...t, quote: undefined }), noQuoteSince: since, lastRefusal: verdict.reason });
       return "wait";
     }
-    const verdict = checkStellarToSuiQuote({ quote: r.quote, vault: s.vault, refundTo: s.refundTo, amountIn, now });
     if (!verdict.ok) {
       // A price that fails the checks: nothing is sent to it. A few of those in a row, and Bursr stops and holds it.
       const refusals = (s.refusals ?? 0) + 1;
-      if (refusals >= MAX_REFUSALS) return (await hold(db, o, { ...s, refusals, lastRefusal: verdict.reason }, verdict.reason)) ? "moved" : "wait";
-      await move(db, o, "delivering", { ...withLast(s, { amountIn: t.amountIn }), refusals, lastRefusal: verdict.reason });
+      if (refusals >= MAX_REFUSALS) return hold(db, o, { ...s, refusals, lastRefusal: verdict.reason }, verdict.reason);
+      await move(db, o, "delivering", { ...withLast(s, { ...t, quote: undefined }), refusals, lastRefusal: verdict.reason });
       return "wait"; // asked again on the next check
     }
-    const q = r.quote;
+    const q = r.ok ? r.quote : null;
+    if (!q) return "wait";
     const saved: SavedSwapQuote = {
       depositAddress: q.depositAddress!,
       depositMemo: q.depositMemo!,
@@ -513,56 +691,71 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
       timestamp: q.timestamp,
       raw: q.raw,
     };
-    return (await move(db, o, "delivering", { ...withLast(s, { amountIn: t.amountIn, quote: saved }), refusals: 0, lastRefusal: undefined, noQuoteSince: undefined })) ? "moved" : "wait";
+    return (await move(db, o, "delivering", { ...withLast(s, { ...t, quote: saved }), refusals: undefined, lastRefusal: undefined, noQuoteSince: undefined })) ? "moved" : "wait";
   }
 
-  // Pay the saved, checked quote: its hash goes on the order first, so only Stellar decides from here.
+  // Pay the saved, checked quote: its hash and sequence go on the order first, so only Stellar decides from here.
   const p = await net.preparePayment(t.quote.depositAddress, amountIn, t.quote.depositMemo);
-  const sending = withLast(s, { ...t, tx: `${p.hash}@${p.maxTime}` });
+  const sending = withLast(s, { ...t, tx: `${p.hash}@${p.maxTime}`, seq: p.seq });
   if (!(await move(db, o, "delivering", sending))) return "wait";
   const sentFrom = { ...o, swap: JSON.stringify(sending) };
   let result: "sent" | "refused";
   try {
     result = await p.send();
   } catch {
-    return "wait"; // unclear: its hash is checked next time
+    return "wait"; // unclear: checked by its hash and sequence next time
   }
   if (result === "refused") {
-    await move(db, sentFrom, "delivering", withLast(s, { ...t, tx: undefined }));
+    const failures = (t.sendFailures ?? 0) + 1;
+    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sendFailures: failures });
+    if (failures >= MAX_SEND_FAILURES) return hold(db, sentFrom, cleared, SEND_FAILED);
+    await move(db, sentFrom, "delivering", cleared);
     return "wait";
   }
   return "moved";
 }
 
-const refsOf = (hash: string, t: SwapTry) => [hash, `${ONECLICK_REF}${t.quote?.depositAddress ?? ""}`];
-
 const REFUND_STATES: ReadonlySet<string> = new Set(["REFUNDED", "INCOMPLETE_DEPOSIT", "FAILED"]);
 
-async function swapStep(db: PrismaClient, o: Order, net: NairaInNetwork): Promise<Step> {
+const int = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? v : undefined);
+
+function endOf(st: StatusResponse, t: SwapTry): NonNullable<SwapTry["end"]> {
+  const d = st.swapDetails;
+  const originTxs = (d?.originChainTxHashes ?? []).map((x) => x.hash);
+  if (st.status === "SUCCESS") {
+    const dest = d?.destinationChainTxHashes?.[0];
+    return { status: "SUCCESS", amountOut: int(d?.amountOut) ?? t.quote?.amountOut, ...(dest ? { destinationTx: dest.hash, ...(dest.explorerUrl ? { destinationUrl: dest.explorerUrl } : {}) } : {}), ...(originTxs.length ? { originTxs } : {}) };
+  }
+  const refunded = int(d?.refundedAmount);
+  return { status: st.status, ...(refunded && refunded !== "0" ? { refundedAmount: refunded } : {}), ...(originTxs.length ? { originTxs } : {}) };
+}
+
+async function delivered(db: PrismaClient, o: Order, s: SuiSwapState, t: SwapTry, end: NonNullable<SwapTry["end"]>): Promise<Step> {
+  if (!(await move(db, o, "done", withLast(s, { ...t, end })))) return "wait";
+  await audit(db, o, "ramp_on", `${formatNaira(BigInt(o.ngnKobo))} → ${usdText(BigInt(end.amountOut ?? "0"))} added to your Bursr wallet.`, { destinationTx: end.destinationTx ?? null });
+  return "moved";
+}
+
+async function swapStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date): Promise<Step> {
   const s = readSwap(o);
   const t = s?.tries.at(-1);
-  if (!s || !t?.quote) return s ? ((await hold(db, o, s, "Bursr's record of this order is unreadable.")) ? "moved" : "wait") : "wait";
+  if (!s || !t?.quote) return s ? hold(db, o, s, "Bursr's record of this order is unreadable.") : "wait";
   const st = await net.swapStatus(t.quote.depositAddress, t.quote.depositMemo);
-  const details = st.swapDetails;
-  const int = (v: string | undefined) => (v !== undefined && /^\d+$/.test(v) ? v : undefined);
-  if (st.status === "SUCCESS") {
-    const dest = details?.destinationChainTxHashes?.[0];
-    const end: SwapTry["end"] = { status: "SUCCESS", amountOut: int(details?.amountOut) ?? t.quote.amountOut, ...(dest ? { destinationTx: dest.hash, ...(dest.explorerUrl ? { destinationUrl: dest.explorerUrl } : {}) } : {}) };
-    if (!(await move(db, o, "done", withLast(s, { ...t, end })))) return "wait";
-    await audit(db, o, "ramp_on", `${formatNaira(BigInt(o.ngnKobo))} → ${usdText(BigInt(end.amountOut!))} added to your Bursr wallet.`, { destinationTx: end.destinationTx ?? null });
-    return "moved";
+  if (st.status === "SUCCESS") return delivered(db, o, s, t, endOf(st, t));
+  if (!REFUND_STATES.has(st.status)) {
+    // Not finished hours after its deadline: held for the owner, and still asked about (read-only).
+    if (now.getTime() > Date.parse(t.quote.deadline) + SWAP_HOLD_AFTER_DEADLINE_MS) return hold(db, o, s, "The exchange service still hadn't finished moving it hours after it was sent.");
+    return "wait";
   }
-  if (!REFUND_STATES.has(st.status)) return "wait";
   // 1Click didn't deliver. It sends what it took back to Bursr's fee account (refundTo); once it says how much came
-  // back, Bursr tries once more with that much and a fresh checked quote. Otherwise Bursr holds it for the owner.
-  const refunded = int(details?.refundedAmount);
-  const end: SwapTry["end"] = { status: st.status, ...(refunded ? { refundedAmount: refunded } : {}) };
+  // back, Bursr tries once more with that much and a fresh checked quote, after proving the refund arrived.
+  const end = endOf(st, t);
   const done = withLast(s, { ...t, end });
-  const back = refunded ? BigInt(refunded) : 0n;
+  const back = end.refundedAmount ? BigInt(end.refundedAmount) : 0n;
   if (s.tries.length < MAX_TRIES && back > 0n) {
     const again = back < BigInt(t.amountIn) ? back : BigInt(t.amountIn);
-    if (!(await move(db, o, "delivering", { ...done, tries: [...done.tries, { amountIn: again.toString() }] }))) return "wait";
-    await audit(db, o, "sui_naira_in_retry", "Moving your naira-in to your Bursr wallet on Sui didn't go through the first time. The money came back, and Bursr is trying once more.", { status: st.status });
+    if (!(await move(db, o, "delivering", { ...done, tries: [...done.tries, { amountIn: again.toString(), since: now.toISOString() }] }))) return "wait";
+    await audit(db, o, "sui_naira_in_retry", "Moving your naira-in to your Bursr wallet on Sui didn't go through the first time. The money is coming back, and Bursr will try once more.", { status: st.status });
     return "moved";
   }
   const why =
@@ -571,7 +764,28 @@ async function swapStep(db: PrismaClient, o: Order, net: NairaInNetwork): Promis
       : back === 0n
         ? "The exchange service hasn't said yet how much came back."
         : "The exchange service sent it back twice.";
-  return (await hold(db, o, done, why)) ? "moved" : "wait";
+  return hold(db, o, done, why);
+}
+
+/**
+ * A held order whose last send landed with 1Click: still asked, read-only, until a refund or a delivery shows. A
+ * delivery finishes it (the money is in the vault); a refund is recorded so the owner and admin see what came back.
+ * Nothing is ever sent from here.
+ */
+async function heldStep(db: PrismaClient, o: Order, net: NairaInNetwork): Promise<void> {
+  const s = readSwap(o);
+  const t = s?.tries.at(-1);
+  if (!s || !t?.quote || !t.tx || t.tx.includes("@") || t.end?.refundedAmount || t.end?.status === "SUCCESS") return;
+  const st = await net.swapStatus(t.quote.depositAddress, t.quote.depositMemo);
+  if (st.status === "SUCCESS") {
+    await delivered(db, o, s, t, endOf(st, t));
+    return;
+  }
+  const end = endOf(st, t);
+  if (!REFUND_STATES.has(st.status) || !end.refundedAmount) return;
+  if (await move(db, o, "refund_pending", withLast(s, { ...t, end }))) {
+    await audit(db, o, "sui_naira_in_refund_seen", `The exchange service sent about ${usdText(stellarToMicros(BigInt(end.refundedAmount)))} of your ${formatNaira(BigInt(o.ngnKobo))} back to Bursr. Bursr is holding it for you and will sort it out with you.`);
+  }
 }
 
 // --- Linq's word, and the status checks ---------------------------------------------------------------------------------
@@ -581,48 +795,71 @@ export async function isSuiNairaInOrder(db: PrismaClient, linqOrderId: string): 
   return (await db.rampOrder.count({ where: { providerOrderId: linqOrderId, kind: SUI_NAIRA_IN } })) > 0;
 }
 
+/** Linq's payment details for a completed order, as its webhook or status check gives them (each optional). */
+export interface LinqPayment {
+  txHash?: string | null;
+  amount?: string | number | null;
+}
+
 /**
  * Linq's word on a Sui naira-in (its webhook, `db` unscoped, or the status check), mapped as the Stellar edition maps
- * naira in (linqOnrampStatusToOrder): completed → claimed once ("delivering") and moved on to the vault; failed,
- * expired or refunded to the bank → "failed"; received or processing → "paying". An order already moving is moved on.
+ * naira in (linqOnrampStatusToOrder): completed → claimed once ("delivering"), with Linq's payment (its transaction
+ * hash and amount) saved on the order as proof to check; failed, expired or refunded to the bank → "failed"; received
+ * or processing → "paying". The webhook only records (`advance: false`): moving the money on happens on the next status
+ * check or agent run, outside Linq's request.
  */
-export async function applySuiNairaInUpdate(anyDb: PrismaClient, linqOrderId: string, status: string, event?: string, opts: Parameters<typeof advanceSuiNairaIn>[2] = {}): Promise<void> {
+export async function applySuiNairaInUpdate(anyDb: PrismaClient, linqOrderId: string, status: string, event?: string, opts: AdvanceOptions & LinqPayment & { advance?: boolean } = {}): Promise<void> {
   const o = await anyDb.rampOrder.findFirst({ where: { providerOrderId: linqOrderId, kind: SUI_NAIRA_IN } });
   if (!o) return;
   const db = scoped(anyDb, o.businessId);
+  const now = opts.now ?? new Date();
   const next = linqOnrampStatusToOrder(status, event);
-  const open = { id: o.id, kind: SUI_NAIRA_IN, status: { in: ["awaiting_payment", "paying"] } };
+  const open = ["awaiting_payment", "paying"];
+  const hash = typeof opts.txHash === "string" && TX_HASH.test(opts.txHash.trim().toLowerCase()) ? opts.txHash.trim().toLowerCase() : undefined;
+  const amount = opts.amount !== undefined && opts.amount !== null ? String(opts.amount) : undefined;
+  const payment = { ...(hash ? { txHash: hash } : {}), ...(amount ? { amount } : {}) };
   if (next === "done") {
-    // Claimed once: only one update moves it to the vault.
-    const { count } = await db.rampOrder.updateMany({ where: open, data: { status: "delivering" } });
-    if (count === 1) await audit(db, o, "sui_naira_in_received", `Your ${formatNaira(BigInt(o.ngnKobo))} arrived. Bursr is moving it into your Bursr wallet on Sui.`);
+    const s = readSwap(o);
+    if (open.includes(o.status)) {
+      // Claimed once: only one update moves it to the vault.
+      const claimed = s
+        ? await move(db, o, "delivering", { ...s, linq: { completedAt: now.toISOString(), ...payment } })
+        : (await db.rampOrder.updateMany({ where: { id: o.id, kind: SUI_NAIRA_IN, status: { in: open } }, data: { status: "delivering" } })).count === 1;
+      if (claimed) await audit(db, o, "sui_naira_in_received", `Your ${formatNaira(BigInt(o.ngnKobo))} arrived. Bursr is moving it into your Bursr wallet on Sui.`, { linqTx: hash ?? null });
+    } else if (s && hash && !s.linq?.txHash && ["delivering", "refund_pending"].includes(o.status)) {
+      // Linq's payment said later (the status check after a webhook without it): saved, once.
+      await move(db, o, o.status, { ...s, linq: { completedAt: s.linq?.completedAt ?? now.toISOString(), ...payment } });
+    }
   } else if (next === "failed") {
-    const { count } = await db.rampOrder.updateMany({ where: open, data: { status: "failed" } });
+    const { count } = await db.rampOrder.updateMany({ where: { id: o.id, kind: SUI_NAIRA_IN, status: { in: open } }, data: { status: "failed" } });
     if (count === 1) await audit(db, o, "ramp_on_update", "Your naira deposit didn't complete. If you sent the naira, it goes back to your bank.", { linqOrderId, status });
     return;
   } else if (next === "paying") {
     await db.rampOrder.updateMany({ where: { id: o.id, kind: SUI_NAIRA_IN, status: "awaiting_payment" }, data: { status: "paying" } });
     return;
   }
-  await advanceSuiNairaIn(anyDb, o.id, opts);
+  if (opts.advance !== false) await advanceSuiNairaIn(anyDb, o.id, opts);
 }
 
+/** Linq's status check for an onramp order: its status and, when it says it, its payment. */
+export type LinqOnrampCheck = (customerRef: string, orderId: string) => Promise<{ status: string; txHash?: string | null; amount?: string | number | null }>;
+
 /**
- * The status check (Linq tries each webhook once; 1Click has no webhook): asks Linq about the business's orders still
- * waiting for naira, and moves on every order on its way to the vault. One failing check never stops the rest.
+ * The status check (Linq tries each webhook once; 1Click has no webhook): run from the wallet page, the order's status
+ * poll and the agent. Asks Linq about the business's orders still waiting for naira (and about a delivered one whose
+ * payment it hasn't named yet), and moves on every order on its way to the vault or held. One failing check never
+ * stops the rest.
  */
-export async function refreshSuiNairaIns(
-  db: PrismaClient,
-  { linqStatus, ...opts }: Parameters<typeof advanceSuiNairaIn>[2] & { linqStatus?: (customerRef: string, orderId: string) => Promise<{ status: string }> } = {},
-): Promise<void> {
-  const rows = await db.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: { in: ["awaiting_payment", "paying", "delivering", "swapping"] } } });
+export async function refreshSuiNairaIns(db: PrismaClient, { linqStatus, ...opts }: AdvanceOptions & { linqStatus?: LinqOnrampCheck } = {}): Promise<void> {
+  const rows = await db.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: { in: ["awaiting_payment", "paying", "delivering", "swapping", "refund_pending"] } } });
+  const ask = linqStatus ?? ((ref: string, id: string) => linqFromEnv().onrampStatus(ref, id));
   for (const o of rows) {
     try {
-      if (["awaiting_payment", "paying"].includes(o.status)) {
-        if (o.provider !== "linq" || !o.providerOrderId) continue;
-        const ask = linqStatus ?? ((ref: string, id: string) => linqFromEnv().onrampStatus(ref, id));
+      const s = readSwap(o);
+      const needsLinq = ["awaiting_payment", "paying"].includes(o.status) || (o.status === "delivering" && !s?.linq?.txHash && s?.tries.length === 1 && !s.tries[0].funding);
+      if (needsLinq && o.provider === "linq" && o.providerOrderId) {
         const st = await ask(o.businessId, o.providerOrderId);
-        await applySuiNairaInUpdate(db, o.providerOrderId, st.status, undefined, opts);
+        await applySuiNairaInUpdate(db, o.providerOrderId, st.status, undefined, { ...opts, txHash: st.txHash, amount: st.amount });
       } else await advanceSuiNairaIn(db, o.id, opts);
     } catch (e) {
       console.error("[bursar] Sui naira-in check", e instanceof Error ? e.message : String(e));
@@ -637,8 +874,11 @@ export async function suiNairaInStatus(db: PrismaClient, orderId: string, opts: 
   return o ? suiNairaInView(o) : null;
 }
 
-/** Naira-in orders Bursr is holding for owners (`db` unscoped: the admin page). */
+/** Naira-in orders Bursr is holding for owners (`db` unscoped: the admin page), with why and where the money is. */
 export async function heldSuiNairaIns(db: PrismaClient): Promise<{ orderId: string; businessId: string; ngnKobo: bigint; usdMicros: bigint; since: Date; why: string }[]> {
   const rows = await db.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: "refund_pending" }, orderBy: { updatedAt: "asc" } });
-  return rows.map((o) => ({ orderId: o.id, businessId: o.businessId, ngnKobo: BigInt(o.ngnKobo), usdMicros: BigInt(o.usdMicros), since: o.updatedAt, why: readSwap(o)?.held ?? "" }));
+  return rows.map((o) => {
+    const s = readSwap(o);
+    return { orderId: o.id, businessId: o.businessId, ngnKobo: BigInt(o.ngnKobo), usdMicros: BigInt(o.usdMicros), since: o.updatedAt, why: [s?.held, heldWords(o, s)].filter(Boolean).join(" ") };
+  });
 }

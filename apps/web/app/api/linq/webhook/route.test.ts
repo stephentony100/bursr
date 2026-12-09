@@ -73,11 +73,12 @@ describe("Linq webhook", () => {
     calls.isSui.mockResolvedValue(false);
   });
 
-  it("a Sui naira-in (delivered on Stellar, so its event may say stellar) is found by its order: the Sui naira-in handler only", async () => {
+  it("a Sui naira-in (delivered on Stellar, so its event may say stellar) is found by its order: the Sui naira-in handler only, recording Linq's payment", async () => {
     calls.isSui.mockResolvedValue(true);
-    const res = await POST(signed({ ...event, orderId: "on_1", chain: "stellar", status: "completed" }));
+    const res = await POST(signed({ ...event, orderId: "on_1", chain: "stellar", status: "completed", txHash: "a1".repeat(32), amountStableCoin: 31.25 }));
     expect(res.status).toBe(200);
-    expect(calls.suiNairaIn).toHaveBeenCalledWith(expect.anything(), "on_1", "completed", "order.completed");
+    // Recorded only, with Linq's payment: the money moves on at the next status check or agent run, not in Linq's request.
+    expect(calls.suiNairaIn).toHaveBeenCalledWith(expect.anything(), "on_1", "completed", "order.completed", { txHash: "a1".repeat(32), amount: 31.25, advance: false });
     expect(calls.onramp).not.toHaveBeenCalled();
     expect(calls.update).not.toHaveBeenCalled();
     expect(calls.refunds).not.toHaveBeenCalled();

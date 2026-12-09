@@ -16,7 +16,16 @@ import { applySuiNairaInUpdate } from "@/lib/sui-naira-in";
 
 // `chain` is any of Linq's names: a Sui order's is "sui" or, in Linq's webhook example, "usdsui" (linqChain reads both).
 // Orders are found by Linq's order id, so the chain is not needed to apply an event and never refuses one.
-const Event = z.object({ event: z.string(), orderId: z.string().min(1), status: z.string().default(""), chain: z.string().nullish().catch(null) });
+// `txHash` and `amountStableCoin` (Linq's payload): for a Sui naira-in, the Stellar payment that delivered its USDC, saved
+// on the order and checked on Horizon before any of it moves on (lib/sui-naira-in.ts).
+const Event = z.object({
+  event: z.string(),
+  orderId: z.string().min(1),
+  status: z.string().default(""),
+  chain: z.string().nullish().catch(null),
+  txHash: z.string().nullish().catch(null),
+  amountStableCoin: z.union([z.number(), z.string()]).nullish().catch(null),
+});
 
 export async function POST(req: Request) {
   const secret = readEnv().LINQ_WEBHOOK_SECRET;
@@ -36,7 +45,8 @@ export async function POST(req: Request) {
     if (linqChain(parsed.chain ?? undefined) === "sui" || (await isSuiLinqOrder(db(), parsed.orderId))) {
       await applySuiCashOutUpdate(db(), parsed.orderId, parsed.status, parsed.event);
       await applySuiLinqUpdate(db(), parsed.orderId, parsed.status, parsed.event);
-      await applySuiNairaInUpdate(db(), parsed.orderId, parsed.status, parsed.event);
+      // Recorded only (with Linq's payment): moving the money on happens on the next status check or agent run.
+      await applySuiNairaInUpdate(db(), parsed.orderId, parsed.status, parsed.event, { txHash: parsed.txHash, amount: parsed.amountStableCoin, advance: false });
       return NextResponse.json({ ok: true });
     }
     // Stellar edition: the same events cover cash-outs and naira in; each handler ignores the other kind.

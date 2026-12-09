@@ -393,35 +393,133 @@ export async function startAccount(address: string, xlm = "2"): Promise<void> {
 }
 
 /**
- * A USDC payment (7-decimal units) from Bursr's fee account to a G-account, with a text memo when one is given, built
- * and signed but NOT sent: the caller records its hash and last valid time first, then sends it (submit), so a send
- * whose outcome is unclear can be checked by its hash (stellarTxState) and never made twice.
+ * How 1Click's Stellar `depositMemo` goes on the fee account's payment: as a text memo (Memo.text, at most 28 bytes).
+ * Relied on: the near-intents skill's deposit-stellar rule, whose example is `.addMemo(Memo.text(quote.quote.depositMemo))`.
+ * The 1Click OpenAPI doesn't say text or id. UNCONFIRMED: confirm with 1Click (in writing, or by a minimum live deposit)
+ * before mainnet. The one place the memo type is chosen.
  */
-export async function prepareFeeUsdcPayment(to: string, amount: bigint, memo: string | null): Promise<{ tx: Transaction; hash: string; maxTime: number }> {
+export const ONECLICK_STELLAR_MEMO = (memo: string): Memo => Memo.text(memo);
+
+/**
+ * A USDC payment (7-decimal units) from Bursr's fee account to a 1Click deposit address, with its memo (required: a
+ * Stellar deposit without it is lost), built and signed but NOT sent: the caller records its hash, sequence number and
+ * last valid time first, then sends it (submit), so a send whose outcome is unclear can be checked (stellarTxLanding)
+ * and never made twice.
+ */
+export async function prepareFeeUsdcPayment(to: string, amount: bigint, memo: string): Promise<{ tx: Transaction; hash: string; maxTime: number; seq: string }> {
   if (amount <= 0n) throw new Error("Enter an amount more than zero.");
+  if (!memo?.trim()) throw new Error("A payment to the exchange service without its memo was refused.");
   const fee = feeKeypair();
   const decimal = `${amount / 10_000_000n}.${(amount % 10_000_000n).toString().padStart(7, "0")}`;
-  const b = (await builder(fee.publicKey())).addOperation(Operation.payment({ destination: to, asset: USDC_ASSET(), amount: decimal }));
-  if (memo) b.addMemo(Memo.text(memo));
-  const tx = b.build();
+  const tx = (await builder(fee.publicKey())).addOperation(Operation.payment({ destination: to, asset: USDC_ASSET(), amount: decimal })).addMemo(ONECLICK_STELLAR_MEMO(memo)).build();
   const maxTime = Number(tx.timeBounds?.maxTime ?? 0);
   // Without a last valid time Bursr could never tell that an unclear send won't land later.
   if (!(maxTime > 0)) throw new Error("A payment without a time limit was refused.");
   tx.sign(fee);
-  return { tx, hash: Buffer.from(tx.hash()).toString("hex"), maxTime };
+  return { tx, hash: Buffer.from(tx.hash()).toString("hex"), maxTime, seq: tx.sequence };
 }
 
+/** Where a sent transaction stands: landed (done or failed), can't be known yet (pending), or certainly never landed. */
+export type StellarLanding = "done" | "failed" | "pending" | "never";
+
+/** The lookups stellarTxLanding makes (Horizon, and Stellar RPC as a cross-check); swapped out in tests. */
+export interface LandingLookups {
+  /** Horizon's word on the transaction, or "notFound" (404). */
+  byHash: (hash: string) => Promise<"done" | "failed" | "notFound">;
+  /** When Horizon's latest ingested ledger closed (unix s). */
+  latestClosedAt: () => Promise<number>;
+  /** The source account's sequence number now. */
+  accountSeq: (account: string) => Promise<bigint>;
+  /** Stellar RPC's word on the transaction. */
+  rpcByHash: (hash: string) => Promise<"done" | "failed" | "notFound">;
+}
+
+const LANDING_GRACE_S = 120;
+
+export const horizonLookups: LandingLookups = {
+  byHash: async (hash) => {
+    try {
+      const t = await fetchJson(`${stellarConfig().horizonUrl}/transactions/${hash}`, z.object({ successful: z.boolean() }));
+      return t.successful ? "done" : "failed";
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) return "notFound";
+      throw e;
+    }
+  },
+  latestClosedAt: async () => {
+    const r = await fetchJson(`${stellarConfig().horizonUrl}/ledgers?order=desc&limit=1`, z.object({ _embedded: z.object({ records: z.array(z.object({ closed_at: z.string() })).min(1) }) }));
+    const at = Date.parse(r._embedded.records[0].closed_at);
+    if (!Number.isFinite(at)) throw new Error("Horizon gave no ledger time.");
+    return Math.floor(at / 1000);
+  },
+  accountSeq: async (account) => BigInt((await fetchJson(`${stellarConfig().horizonUrl}/accounts/${account}`, z.object({ sequence: z.string().regex(/^\d+$/) }))).sequence),
+  rpcByHash: async (hash) => {
+    const r = await rpcServer().getTransaction(hash);
+    if (r.status === rpc.Api.GetTransactionStatus.SUCCESS) return "done";
+    if (r.status === rpc.Api.GetTransactionStatus.FAILED) return "failed";
+    return "notFound";
+  },
+};
+
 /**
- * What Stellar's full history (Horizon) says about a transaction: landed and succeeded, landed and failed, or not
- * found (yet: Horizon can lag a few seconds, so "not found" means "never happened" only well after its last valid time).
+ * Whether a payment Bursr sent (from `source`, with sequence number `seq`, valid until `maxTime`, unix s) landed. A
+ * "not found" is never taken on its own, since Horizon can lag behind the network:
+ * - Horizon has it: done or failed;
+ * - Horizon's latest ingested ledger closed before the payment's last valid time (plus a grace): pending, it may still be
+ *   ingested;
+ * - the source account's sequence hasn't reached the payment's: nothing with that sequence landed, and now nothing
+ *   can: never;
+ * - it has: something with that sequence landed (this payment, or another that replaced it): Stellar RPC is asked by
+ *   hash; not found there either means it was replaced: never. If RPC can't say: pending.
  * Throws when Horizon can't say.
  */
-export async function stellarTxState(hash: string): Promise<"done" | "failed" | "notFound"> {
+export async function stellarTxLanding(p: { hash: string; seq: string; maxTime: number; source: string }, io: LandingLookups = horizonLookups): Promise<StellarLanding> {
+  const seen = await io.byHash(p.hash);
+  if (seen !== "notFound") return seen;
+  if (!(p.maxTime > 0) || (await io.latestClosedAt()) <= p.maxTime + LANDING_GRACE_S) return "pending";
+  if ((await io.accountSeq(p.source)) < BigInt(p.seq)) return "never";
   try {
-    const t = await fetchJson(`${stellarConfig().horizonUrl}/transactions/${hash}`, z.object({ successful: z.boolean() }));
-    return t.successful ? "done" : "failed";
+    const r = await io.rpcByHash(p.hash);
+    return r === "notFound" ? "never" : r;
+  } catch {
+    return "pending";
+  }
+}
+
+/** Parses Horizon's "12.3456789" into 7-decimal units. */
+const HorizonAmount = z.string().regex(/^\d+(\.\d{1,7})?$/);
+
+const HorizonPayment = z.looseObject({
+  type: z.string(),
+  to: z.string().optional(),
+  asset_type: z.string().optional(),
+  asset_code: z.string().optional(),
+  asset_issuer: z.string().optional(),
+  amount: HorizonAmount.optional(),
+  asset_balance_changes: z.array(z.looseObject({ type: z.string(), to: z.string().optional(), asset_code: z.string().optional(), asset_issuer: z.string().optional(), amount: HorizonAmount })).optional(),
+});
+
+/**
+ * USDC (7-decimal units) that a transaction paid into `to`, from Horizon: its classic payments and path payments, and
+ * the transfers of a contract call (asset_balance_changes). 0 when it failed or paid none; null when Horizon doesn't
+ * have it (yet). Throws when Horizon can't say. Proof that an order's own money arrived, never a balance.
+ */
+export async function usdcPaidIn(hash: string, to: string): Promise<bigint | null> {
+  const horizon = stellarConfig().horizonUrl;
+  let ok: boolean;
+  try {
+    ok = (await fetchJson(`${horizon}/transactions/${hash}`, z.object({ successful: z.boolean() }))).successful;
   } catch (e) {
-    if ((e as { status?: number }).status === 404) return "notFound";
+    if ((e as { status?: number }).status === 404) return null;
     throw e;
   }
+  if (!ok) return 0n;
+  const r = await fetchJson(`${horizon}/transactions/${hash}/payments?limit=200`, z.object({ _embedded: z.object({ records: z.array(HorizonPayment) }) }));
+  const usdc = (code?: string, issuer?: string) => code === "USDC" && issuer === STELLAR_USDC_ISSUER;
+  let total = 0n;
+  for (const p of r._embedded.records) {
+    if (["payment", "path_payment_strict_send", "path_payment_strict_receive"].includes(p.type) && p.to === to && usdc(p.asset_code, p.asset_issuer) && p.amount) total += parseStroops(p.amount);
+    for (const c of p.asset_balance_changes ?? []) if (c.type === "transfer" && c.to === to && usdc(c.asset_code, c.asset_issuer)) total += parseStroops(c.amount);
+  }
+  return total;
 }

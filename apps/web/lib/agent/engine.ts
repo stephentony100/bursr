@@ -9,6 +9,7 @@ import { getPlan, prepareAgentRun } from "../plans";
 import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
 import { settleOwnerPays } from "../sui-owner-pay";
+import { refreshSuiNairaIns } from "../sui-naira-in";
 import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
@@ -133,6 +134,13 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       report.sent += (await reclaimStuckPays(db, account, now)).sent;
     } catch (e) {
       console.error("[bursar] picking up tries cut short:", e instanceof Error ? e.message : String(e));
+    }
+    // Naira in on its way to the vault (lib/sui-naira-in.ts): Linq's webhook only records; it moves on from here and
+    // from the wallet page. Nothing happens off mainnet.
+    try {
+      await refreshSuiNairaIns(db, { now });
+    } catch (e) {
+      console.error("[bursar] moving naira in on:", e instanceof Error ? e.message : String(e));
     }
   }
 

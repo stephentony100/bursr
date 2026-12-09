@@ -80,7 +80,9 @@ const Onramp = z.object({
   status: z.string(),
 });
 export type LinqOnramp = z.infer<typeof Onramp>;
-const OnrampStatus = z.object({ orderId: z.string(), status: z.string(), amount: Num.optional(), amountNgn: Num.optional() });
+// `txHash`: the Stellar payment that delivered the USDC, when Linq gives it. The webhook's payload names it `txHash`;
+// the status reply may not carry it (unconfirmed until the first live order), so it is optional and checked on Horizon.
+const OnrampStatus = z.object({ orderId: z.string(), status: z.string(), amount: Num.optional(), amountNgn: Num.optional(), txHash: z.string().nullish() });
 
 /** The person behind a business, for Linq's KYC (docs: "Provision a customer"). `email` must be real. */
 export interface LinqCustomer {

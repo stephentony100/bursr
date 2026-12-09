@@ -34,14 +34,15 @@ export function earnedOn(o: Order): bigint {
 }
 
 /**
- * USDC in the fee account that belongs to a business: Linq naira-in not yet in its vault (a Sui naira-in until 1Click
- * says it landed, and while Bursr holds it), and refunds not yet returned. Counted generously.
+ * USDC in the fee account that belongs to a business: Linq naira-in not yet in its vault (a Sui naira-in until it is
+ * sent on to the exchange service, and while Bursr holds it), and refunds not yet returned. Counted generously.
  */
 export function owedOn(o: Order, feeAccount: string): bigint {
   const whole = BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros);
   if (o.kind === "on" && o.provider === "linq" && o.deliverTo === feeAccount && ["paying", "delivering"].includes(o.status)) return whole;
   if (o.kind === "off" && ["refund_pending", "refunding"].includes(o.status)) return whole;
-  if (o.kind === "sui_on" && o.provider === "linq" && ["paying", "delivering", "swapping", "refund_pending"].includes(o.status)) return whole;
+  // Not "swapping": its USDC has left for the exchange service (a refund comes back as "delivering" or "refund_pending").
+  if (o.kind === "sui_on" && o.provider === "linq" && ["paying", "delivering", "refund_pending"].includes(o.status)) return whole;
   return 0n;
 }
 
