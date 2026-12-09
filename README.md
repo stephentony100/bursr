@@ -70,11 +70,11 @@ npm run stellar:fee-e2e                             # testnet: Bursr's fee accou
 
 ## Sui edition (testnet)
 
-**Sui vault (testnet).** The Sui edition's Move contract, `contracts/bursr-sui-vault`, is a separate vault for the Sui-native build (see `contracts/bursr-sui-vault/README.md`). Needs the [Sui CLI](https://docs.sui.io/guides/developer/getting-started/sui-install) on PATH; tests run on 1.70+, publishing needs 1.85+ via `SUI_BIN`:
+**Sui vault (testnet).** The Sui edition's Move contract, `contracts/bursr-sui-vault`, is a separate vault for the Sui-native build (see `contracts/bursr-sui-vault/README.md`). Needs the [Sui CLI](https://docs.sui.io/guides/developer/getting-started/sui-install) on PATH, or named in `SUI_BIN`; building works on 1.70+, the tests and publishing need 1.85+ (for example `SUI_BIN=/path/to/sui-1.85.2/sui npm run vault:sui:test`; older CLIs are refused with "The vault tests need Sui CLI 1.85 or newer (set SUI_BIN)."):
 
 ```
 npm run vault:sui:build     # Sui vault (Move)
-npm run vault:sui:test      # "Test result: OK. Total tests: 93; passed: 93; failed: 0"
+npm run vault:sui:test      # "Test result: OK. Total tests: 107; passed: 107; failed: 0"
 npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
 ```
 

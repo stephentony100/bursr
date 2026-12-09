@@ -14,7 +14,7 @@ The Bursr vault on Sui, in Move. One shared `Vault<T>` per business holds its mo
 - **Balance ceiling while in beta.** `deposit` won't take the vault above `max_balance` (500 USDC by default). Refunds come back in even above it.
 - **Refunds and stray objects.** Coins sent to the vault's object id come back into the balance with `receive_refund` (anyone may call it; it never sends money out). Any other object sent there by mistake is passed on by an owner with `recover`. `recover` used on a `Coin<T>` moves it without a key or a `Withdrawn` event: it's owner-only, but the app should prefer `withdraw` for coins so the payment-key and event bookkeeping stays consistent.
 - **Money sent as an address balance.** On Sui, money can arrive at an address without a coin: `balance::send_funds` adds it to the address's (or object's) address balance. NEAR Intents pays out and refunds on Sui only this way (its bridge wallet's sends are all `balance::redeem_funds` then `balance::send_funds`, with no coin created), gasless USDC transfers must use it, the Sui SDK docs call it the preferred way to send, and Linq refunds may use it too. `receive_refund` only sees coins, so money sent to the vault's object id this way would be stuck without:
-  - `receive_funds<T>(vault, amount, ctx)`: takes `amount` of `T` from the vault object's address balance into the vault's balance, even above `max_balance`, like `receive_refund`. Anyone may call it; it never sends money out. It emits `RefundReceived`. Zero aborts 4 (`EBadAmount`); more than the address balance holds aborts in `sui::funds_accumulator` (code 5). The app reads the amount with `getBalance({ owner: vaultId, coinType }).addressBalance`.
+  - `receive_funds<T>(vault, amount, ctx)`: takes `amount` of `T` from the vault object's address balance into the vault's balance, even above `max_balance`, like `receive_refund`. Anyone may call it; it never sends money out. It emits `FundsReceived` (`RefundReceived` is only for coins taken in with `receive_refund`). Zero aborts 4 (`EBadAmount`); more than the address balance holds aborts in `sui::funds_accumulator` (code 5). The app reads the amount with `getBalance({ owner: vaultId, coinType }).addressBalance`.
   - `recover_funds<T, U>(vault, amount, to, ctx)`: owner only, the address-balance twin of `recover`. Passes `amount` of any coin type `U` from the vault object's address balance to `to`, as a `Coin<U>` (like `withdraw` and payments, so every wallet and exchange sees it). `U` may be the vault's own coin `T`: the vault's balance is never touched, and an owner could take that money out anyway. It emits `FundsRecovered`. Zero aborts 4.
 
   Both need the `enable_object_funds_withdraw` protocol flag (on for mainnet and testnet at protocol 144).
@@ -62,7 +62,8 @@ The owner approves it once. A `Vault<T>` can't be dropped, stored or transferred
 |---|---|
 | `Created` | `vault`, `owner`, `agent`, `per_payment_cap`, `weekly_cap`, `tz_shifted_min` |
 | `Deposited` | `vault`, `from`, `amount` |
-| `RefundReceived` | `vault`, `amount` (from `receive_refund` or `receive_funds`) |
+| `RefundReceived` | `vault`, `amount` (a coin taken in with `receive_refund`) |
+| `FundsReceived` | `vault`, `amount` (address-balance money taken in with `receive_funds`) |
 | `Withdrawn` | `vault`, `key`, `to`, `amount`, `by` |
 | `Paid` | `vault`, `key`, `to`, `amount`, `by`, `person`, `period`, `kind`, `signer` |
 | `RulesChanged` | `vault`, `by`, `what`, `subject`, `person`, `amount`, `kind` |
@@ -134,7 +135,7 @@ An earlier period that was already paid returns 14 (`EPeriodPaid`), not 20, beca
 
 Run from the repo root. They need the Sui CLI (`sui`) on PATH.
 
-The unit tests need Sui CLI 1.85.2 or newer: its test runner tracks address balances. Sui CLI 1.70.2 builds the package (the framework revision in `Move.lock` has `withdraw_funds_from_object`), but its test runner lets any address-balance withdrawal through, so the four tests that take more than was sent fail on it. With the newer CLI, run `cd contracts/bursr-sui-vault && /path/to/sui-1.85.2/sui move test`.
+The unit tests need Sui CLI 1.85 or newer, whose test runner tracks address balances. Sui CLI 1.70.2 builds the package (the framework revision in `Move.lock` has `withdraw_funds_from_object`), but its test runner lets any address-balance withdrawal through, so the four tests that take more than was sent would fail on it. `npm run vault:sui:test` uses the CLI named in `SUI_BIN` (else `sui` on PATH) and refuses anything older than 1.85: `SUI_BIN=/path/to/sui-1.85.2/sui npm run vault:sui:test`.
 
 ```
 npm run vault:sui:build            # compile

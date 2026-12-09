@@ -110,7 +110,10 @@ public struct Created has copy, drop {
     tz_shifted_min: u64,
 }
 public struct Deposited has copy, drop { vault: ID, from: address, amount: u64 }
+/// A coin sent to the vault's object id was taken in with `receive_refund`.
 public struct RefundReceived has copy, drop { vault: ID, amount: u64 }
+/// Money sent to the vault's object id as an address balance was taken in with `receive_funds`.
+public struct FundsReceived has copy, drop { vault: ID, amount: u64 }
 public struct Withdrawn has copy, drop { vault: ID, key: vector<u8>, to: address, amount: u64, by: address }
 /// `by` is who paid (BY_AGENT_LIST, BY_AGENT_ORDER, BY_OWNER or
 /// BY_OWNER_ORDER); `person` and `period` are the standing order's (empty and 0
@@ -227,7 +230,7 @@ public fun receive_refund<T>(vault: &mut Vault<T>, to_receive: Receiving<Coin<T>
 /// (how NEAR Intents delivers and refunds on Sui, and how gasless wallet sends
 /// and `balance::send_funds` pay), is taken into the balance, even above
 /// `max_balance`, like `receive_refund`. Anyone may call it; it never sends
-/// money out. Aborts (sui::funds_accumulator code 5 on chain) if `amount` is
+/// money out. Emits `FundsReceived`. Aborts (sui::funds_accumulator code 5 on chain) if `amount` is
 /// more than the vault's address balance holds.
 public fun receive_funds<T>(vault: &mut Vault<T>, amount: u64, _ctx: &TxContext) {
     assert_current(vault);
@@ -235,7 +238,7 @@ public fun receive_funds<T>(vault: &mut Vault<T>, amount: u64, _ctx: &TxContext)
     let funds = balance::redeem_funds(balance::withdraw_funds_from_object<T>(&mut vault.id, amount));
     let amount = balance::value(&funds);
     balance::join(&mut vault.balance, funds);
-    event::emit(RefundReceived { vault: object::id(vault), amount });
+    event::emit(FundsReceived { vault: object::id(vault), amount });
 }
 
 // --- owners only ---------------------------------------------------------------
@@ -682,6 +685,11 @@ public fun rules_changed_for_testing(
 #[test_only]
 public fun refund_received_for_testing(vault: ID, amount: u64): RefundReceived {
     RefundReceived { vault, amount }
+}
+
+#[test_only]
+public fun funds_received_for_testing(vault: ID, amount: u64): FundsReceived {
+    FundsReceived { vault, amount }
 }
 
 #[test_only]

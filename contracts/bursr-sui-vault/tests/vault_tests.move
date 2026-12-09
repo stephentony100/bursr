@@ -2,7 +2,7 @@
 module bursr_sui_vault::vault_tests;
 
 use bursr_sui_vault::periods;
-use bursr_sui_vault::vault::{Self, Vault, Created, FundsRecovered, Paid, RefundReceived, RulesChanged};
+use bursr_sui_vault::vault::{Self, Vault, Created, FundsReceived, FundsRecovered, Paid, RefundReceived, RulesChanged};
 use sui::clock::{Self, Clock};
 use sui::coin::{Self, Coin};
 use sui::event;
@@ -901,6 +901,8 @@ fun a_refund_sent_to_the_vault_comes_back_into_its_balance() {
         let ticket = ts::most_recent_receiving_ticket<Coin<USDC>>(&vault_id);
         vault::receive_refund(&mut v, ticket);
         assert!(vault::balance_value(&v) == 425 * USD, 0); // over max_balance is fine: refunds always come back
+        assert!(event::events_by_type<RefundReceived>() == vector[vault::refund_received_for_testing(vault_id, 25 * USD)], 1);
+        assert!(event::events_by_type<FundsReceived>().length() == 0, 2);
         ts::return_shared(v);
     };
     finish(s, clock);
@@ -1441,7 +1443,8 @@ fun money_sent_to_the_vaults_address_balance_comes_into_its_balance() {
         let mut v = ts::take_shared<Vault<USDC>>(&s);
         vault::receive_funds(&mut v, 150 * USD, ts::ctx(&mut s));
         assert!(vault::balance_value(&v) == 550 * USD, 0);
-        assert!(event::events_by_type<RefundReceived>() == vector[vault::refund_received_for_testing(id, 150 * USD)], 1);
+        assert!(event::events_by_type<FundsReceived>() == vector[vault::funds_received_for_testing(id, 150 * USD)], 1);
+        assert!(event::events_by_type<RefundReceived>().length() == 0, 2); // RefundReceived is for coin refunds only
         ts::return_shared(v);
     };
     ts::next_tx(&mut s, OWNER); // ends the transaction: the withdrawal was within what was sent
