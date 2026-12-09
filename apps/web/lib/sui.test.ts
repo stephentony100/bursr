@@ -44,6 +44,7 @@ import {
   SuiFundsShort,
   SUI_SWEEP_CALLS,
   sweepIntoVault,
+  checkBeforeSigning,
 } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
 import type { Rules } from "./domain";
@@ -1438,7 +1439,8 @@ describe("sweep: money in the vault's address balance", () => {
     const { client, calls } = fakeClient({ addressBalance: "2500000", vaultObject: usdcVault(), mutate });
     const err = await sweepIntoVault(VAULT_ID, { client, sponsor }).catch((e) => e);
     expect(err.message).toBe("Bursr can't approve this change.");
-    expect(err.cause.message).toMatch(/vault::re(cover|ceive)_funds/);
+    // The sponsor is the sweep's sender, so the signing check's own sweep rule refuses it, whatever the allowlist.
+    expect(err.cause.message).toMatch(/Bursr's sponsor only sends sweeps\./);
     expect(sign).not.toHaveBeenCalled();
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
   });
@@ -1470,10 +1472,20 @@ describe("sweep: money in the vault's address balance", () => {
     expect(pureU64(data, data.commands[0].MoveCall!.arguments[1])).toBe("3000000");
   });
 
-  it("the network's own 'insufficient funds for withdraw' is read the same way", async () => {
-    const unknown = { $kind: "Unknown", message: "Insufficient funds for withdraw", Unknown: null };
-    const { client } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(unknown)], vaultObject: usdcVault() });
-    expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
+  it.each(["Insufficient funds for withdraw", "Insufficient balance for withdraw", "insufficient funds for transaction withdraw"])(
+    "the network's own '%s' is read the same way",
+    async (message) => {
+      const unknown = { $kind: "Unknown", message, Unknown: null };
+      const { client } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(unknown)], vaultObject: usdcVault() });
+      expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
+    },
+  );
+
+  it("outside the sweep (an owner's approval), the same shortfall reads in neutral words", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const err = await buildSponsored(ownerTx(), OWNER, { client: fakeClient({ resolveThrows: atBuild(abort()) }).client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiFundsShort);
+    expect(err.message).toBe("The network couldn't take that money yet. Try again shortly.");
   });
 
   it("code 5 again on the second try: stops for this run without an error, nothing signed", async () => {
@@ -1528,6 +1540,62 @@ describe("sweep: money in the vault's address balance", () => {
     const full = abort("0x" + "0".repeat(63) + "2");
     const { client } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(full)], vaultObject: usdcVault() });
     expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
+  });
+});
+
+describe("checkBeforeSigning: Bursr's sponsor only ever sends sweeps", () => {
+  const sponsor = Ed25519Keypair.generate();
+  const SPONSOR = sponsor.toSuiAddress();
+  /** A transaction's data as the sponsor would check it: `sender` sends, the sponsor pays from its address balance. */
+  function built(sender: string, add: (tx: Transaction) => void) {
+    const tx = new Transaction();
+    tx.setSender(sender);
+    tx.setGasOwner(SPONSOR);
+    tx.setGasPayment([]);
+    tx.setGasBudget(3_900_000);
+    add(tx);
+    return tx.getData();
+  }
+  const vaultCall = (fn: string, typeArg = suiNetwork().usdcType) => (tx: Transaction) =>
+    tx.moveCall({ target: `${suiNetwork().packageId}::vault::${fn}`, typeArguments: [typeArg], arguments: [vaultRef(tx), tx.pure.u64(1)] });
+  const refusal = (run: () => void) => {
+    try {
+      run();
+    } catch (e) {
+      return e as Error & { cause: Error };
+    }
+    throw new Error("it was not refused");
+  };
+
+  it.each([
+    ["no allowlist", undefined],
+    ["a widened allowlist", [...SUI_SWEEP_CALLS, "vault::withdraw", "vault::recover_funds", "vault::owner_pay"]],
+  ])("with the sponsor as sender and %s, a call outside SUI_SWEEP_CALLS is refused", (_name, onlyCalls) => {
+    for (const fn of ["withdraw", "recover_funds", "owner_pay"]) {
+      const err = refusal(() => checkBeforeSigning(built(SPONSOR, vaultCall(fn)), SPONSOR, SPONSOR, onlyCalls));
+      expect(err.message).toBe("Bursr can't approve this change.");
+      expect(err.cause.message).toMatch(/Bursr's sponsor only sends sweeps\./);
+    }
+  });
+
+  it("with the sponsor as sender, a sweep call on another coin, or any other command, is refused whatever the allowlist", () => {
+    const onSui = refusal(() => checkBeforeSigning(built(SPONSOR, vaultCall("receive_funds", SUI)), SPONSOR, SPONSOR, undefined));
+    expect(onSui.cause.message).toMatch(/Bursr's sponsor only sends sweeps\./);
+    const split = (tx: Transaction) => tx.splitCoins(tx.objectRef({ objectId: "0x" + "c1".repeat(32), version: "5", digest: DIGEST }), [1]);
+    const splitErr = refusal(() => checkBeforeSigning(built(SPONSOR, split), SPONSOR, SPONSOR, ["vault::receive_funds"]));
+    expect(splitErr.cause.message).toMatch(/Bursr's sponsor only sends sweeps\./);
+  });
+
+  it("with the sponsor as sender, receive_refund and receive_funds on USDC pass even with no allowlist given", () => {
+    const both = (tx: Transaction) => {
+      vaultCall("receive_funds")(tx);
+      vaultCall("receive_refund")(tx);
+    };
+    expect(() => checkBeforeSigning(built(SPONSOR, both), SPONSOR, SPONSOR, undefined)).not.toThrow();
+  });
+
+  it("an owner as sender is not bound by the sweep rule", () => {
+    expect(() => checkBeforeSigning(built(OWNER, vaultCall("withdraw")), OWNER, SPONSOR, undefined)).not.toThrow();
   });
 });
 

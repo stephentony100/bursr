@@ -95,14 +95,14 @@ function firstLine(s) {
   return String(s).split('\n').map((l) => l.trim()).filter(Boolean).filter((l) => !l.startsWith('[warning]')).slice(0, 2).join(' | ');
 }
 
-/** The Move abort in the CLI's error text: { module, code }, or null. */
+/** The Move abort in the CLI's error text: { module, code, address (the module's package, 0x + 64 hex) }, or null. */
 function abortOf(out) {
   // Executed and aborted: "... aborted within function '0x…::vault::pay' at instruction 12 with code 5"
-  let m = out.match(/aborted within function '0x[0-9a-fA-F]+::(\w+)::(\w+)'[^\n]*?with code (\d+)/);
-  if (m) return { module: m[1], code: Number(m[3]) };
+  let m = out.match(/aborted within function '(0x[0-9a-fA-F]+)::(\w+)::(\w+)'[^\n]*?with code (\d+)/);
+  if (m) return { module: m[2], code: Number(m[4]), address: addrNorm(m[1]) };
   // Dry-run form: "MoveAbort(MoveLocation { module: ModuleId { address: …, name: Identifier(\"vault\") }, … }, 5)"
-  m = out.match(/MoveAbort\(MoveLocation \{ module: ModuleId \{ address: [0-9a-fA-F]+, name: Identifier\("(\w+)"\) \}.*?\}, (\d+)\)/);
-  if (m) return { module: m[1], code: Number(m[2]) };
+  m = out.match(/MoveAbort\(MoveLocation \{ module: ModuleId \{ address: ([0-9a-fA-F]+), name: Identifier\("(\w+)"\) \}.*?\}, (\d+)\)/);
+  if (m) return { module: m[2], code: Number(m[3]), address: addrNorm(m[1]) };
   return null;
 }
 
@@ -134,11 +134,16 @@ function txAborts(args, module, code) {
   if (a.module !== module || a.code !== code) throw new Error(`expected ${module} code ${code}, got ${a.module} code ${a.code}`);
 }
 
-/** Is this the framework's "less is settled in the address balance than asked for" (sui::funds_accumulator code 5)? */
+const FRAMEWORK = '0x' + '2'.padStart(64, '0');
+
+/**
+ * Is this the framework's "less is settled in the address balance than asked for": code 5 in the funds_accumulator
+ * module of package 0x2 (never the vault's own code 5, nor a module of that name in another package)?
+ */
 function fundsShort(out) {
   const a = abortOf(out);
-  if (a) return a.module === 'funds_accumulator' && a.code === 5;
-  return /insufficient\s*funds\s*for\s*withdraw/i.test(out);
+  if (a) return a.address === FRAMEWORK && a.module === 'funds_accumulator' && a.code === 5;
+  return /insufficient\s+(funds|balance)\s+for\s+(transaction\s+)?withdraw/i.test(out);
 }
 
 /**

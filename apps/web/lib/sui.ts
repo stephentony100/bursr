@@ -508,9 +508,11 @@ type BuiltData = ReturnType<Transaction["getData"]>;
 
 /**
  * What the sponsor checks in the built transaction before it signs. `onlyCalls`
- * narrows the MoveCalls further to `module::function` names (the sweep).
+ * narrows the MoveCalls further to `module::function` names. Whatever a caller
+ * passes, a transaction the sponsor itself sends may only be a sweep: every
+ * command a call in SUI_SWEEP_CALLS on USDC. Exported for its tests only.
  */
-function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: readonly string[]) {
+export function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: string, onlyCalls?: readonly string[]) {
   const refuse = (why: string): never => {
     // Plain words reach the owner; why goes in `cause`, for the logs.
     throw new Error("Bursr can't approve this change.", { cause: new Error(`Bursr won't pay the fee for this transaction: ${why}`) });
@@ -533,6 +535,11 @@ function checkBeforeSigning(data: BuiltData, sender: string, sponsorAddress: str
 
   const current = normalizeSuiAddress(suiNetwork().packageId);
   for (const command of data.commands) {
+    // Bound here, not by the caller: with the sponsor as sender, only a sweep, never anything that moves money out.
+    if (senderIsSponsor) {
+      const call = command.$kind === "MoveCall" ? command.MoveCall : null;
+      if (!call || !SUI_SWEEP_CALLS.includes(`${call.module}::${call.function}`) || !onlyUsdc(call.typeArguments)) refuse("Bursr's sponsor only sends sweeps.");
+    }
     if (!SPONSORED_COMMAND_KINDS.includes(command.$kind)) refuse(`it has a ${command.$kind} command.`);
     if (touchesGasCoin(command)) refuse("it uses the gas coin, which pays the fee.");
     if (command.$kind === "MoveCall") {
@@ -724,9 +731,9 @@ function vaultAbort(error: SuiClientTypes.ExecutionError): { code: number; modul
 }
 
 /**
- * Less money was settled in the vault object's address balance than vault::receive_funds asked for: someone pulled it
- * in first, or a deposit hasn't settled yet (send_funds settles at checkpoint boundaries). Only the sweep withdraws
- * from an address balance this way; it reads the balance again and tries once more.
+ * Less money was settled in an address balance than a withdrawal from it asked for: someone pulled it in first, or a
+ * deposit hasn't settled yet (send_funds settles at checkpoint boundaries). The sweep (vault::receive_funds) catches it,
+ * reads the balance again and tries once more; anywhere else its neutral words reach the owner.
  */
 export class SuiFundsShort extends Error {
   constructor(
@@ -734,7 +741,7 @@ export class SuiFundsShort extends Error {
     /** Only when it ran on the network (not a simulation): the fee it still burned, or null if the network left it out. */
     readonly gasUsed?: bigint | null,
   ) {
-    super("The money sent to your wallet isn't ready to move in yet. Bursr will try again shortly.");
+    super("The network couldn't take that money yet. Try again shortly.");
     this.name = "SuiFundsShort";
   }
 }
@@ -747,7 +754,8 @@ const FUNDS_SHORT_CODE = 5;
  * Whether a failure is a withdrawal from an address balance asking for more than is settled: a MoveAbort with code 5
  * located in the Sui framework's own funds_accumulator module (0x2), never Bursr's vault (whose code 5 is
  * EAlreadyPaid) nor a module of that name in any other package; or the network's own check for it
- * (INSUFFICIENT_FUNDS_FOR_WITHDRAW), which the SDK passes on as Unknown with only its description.
+ * (INSUFFICIENT_FUNDS_FOR_WITHDRAW), which the SDK passes on as Unknown with only its description. The structured
+ * MoveAbort is what testnet returned (9 Dec 2026); the description match is the fallback.
  */
 function fundsShort(error: SuiClientTypes.ExecutionError | null): boolean {
   if (!error) return false;
@@ -762,7 +770,7 @@ function fundsShort(error: SuiClientTypes.ExecutionError | null): boolean {
     }
     return pkg === FRAMEWORK_PACKAGE && Number(error.MoveAbort.abortCode) === FUNDS_SHORT_CODE;
   }
-  return error.$kind === "Unknown" && /insufficient\s*funds\s*for\s*withdraw/i.test(error.message ?? "");
+  return error.$kind === "Unknown" && /insufficient\s+(funds|balance)\s+for\s+(transaction\s+)?withdraw/i.test(error.message ?? "");
 }
 
 const EXECUTE_INCLUDE = { effects: true, events: true, objectTypes: true } as const;
