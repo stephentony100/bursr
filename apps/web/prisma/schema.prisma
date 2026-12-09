@@ -379,9 +379,6 @@ model RampOrder {
   @@index([businessId])
 }
 
-/// Naira in through Linq: the person behind a business, registered and
-/// verified with Linq (POST /b2b/customers, /b2b/customers/kyc). The NIN goes
-/// to Linq once and is never stored here.
 /// A Stellar transaction that paid USDC into Bursr's fee account for one Sui naira-in (lib/sui-naira-in.ts): Linq's
 /// delivery, or 1Click's refund before a second try. Keyed by the transaction's hash, across every business (not
 /// scoped), so one payment funds exactly one order.
@@ -395,6 +392,9 @@ model RampFunding {
   createdAt DateTime @default(now())
 }
 
+/// Naira in through Linq: the person behind a business, registered and
+/// verified with Linq (POST /b2b/customers, /b2b/customers/kyc). The NIN goes
+/// to Linq once and is never stored here.
 model RampCustomer {
   id         String    @id @default(cuid())
   /// The business this belongs to (lib/tenant.ts); one person per business.

@@ -14,6 +14,7 @@ import {
   checkStellarToSuiQuote,
   FUNDING_WAIT_MS,
   heldSuiNairaIns,
+  LANDING_HOLD_MS,
   MAX_CONVERSION_BPS,
   NAIRA_IN_MAINNET_ONLY,
   NAIRA_IN_PRACTICE_SOON,
@@ -460,13 +461,14 @@ describe("Linq completed: claimed once, the order's own money proven, a checked 
     expect(n.quotes).toHaveLength(1); // only the first order's earlier ask: the second never got a price
     expect(n.prepared).toHaveLength(0);
     // Bursr's unwithdrawn earnings are never spent either. (The first order took the one-time setup fee, so the second
-    // sends its $0.50 on to the vault too: 311,000,000 units.)
-    n.balance = 306_000_000n + 311_000_000n;
+    // sends its $0.50 on to the vault too: 311,000,000 units. The first order's whole delivery, 312,500,000, stays
+    // reserved for it.)
+    n.balance = 312_500_000n + 311_000_000n;
     await t.db.rampOrder.create({ data: { kind: "sui_on", provider: "linq", status: "done", usdMicros: "1000000", bursrFeeMicros: "100000", setupFeeMicros: "0", ngnKobo: "0", koboPerUsd: "1", expiresAt: NOW } });
     await advanceSuiNairaIn(t.db, b.id, at(net));
     expect(n.prepared).toHaveLength(0);
     // Room for both, and the earnings: the second moves on.
-    n.balance = 306_000_000n + 311_000_000n + 1_000_000n;
+    n.balance = 312_500_000n + 311_000_000n + 1_000_000n;
     await advanceSuiNairaIn(t.db, b.id, at(net));
     expect(n.sent.map((x) => x.amount)).toEqual([311_000_000n]);
     expect(await order(b.id)).toMatchObject({ status: "delivering" });
@@ -478,7 +480,7 @@ describe("Linq completed: claimed once, the order's own money proven, a checked 
     n.balance = 0n;
     await completed(net);
     await advanceSuiNairaIn(t.db, id, at(net, later(FUNDING_WAIT_MS + 60_000)));
-    expect(readSwap(await order(id))!.held).toBe("Bursr's Stellar account doesn't hold enough for this order right now.");
+    expect(readSwap(await order(id))!.held).toBe("Your money hasn't reached Bursr yet. We're checking.");
   });
 
   it("two checks at once: still one send", async () => {
@@ -565,14 +567,31 @@ describe("Linq completed: claimed once, the order's own money proven, a checked 
     expect(n.prepared).toHaveLength(0);
   });
 
-  it("an unreadable record is held, never guessed at", async () => {
+  it("an unreadable record is held, never guessed at, and kept exactly as it was", async () => {
     const id = await placed();
     const { n, net } = fakeNet();
     await completed(net, { txHash: null });
-    await t.db.rampOrder.update({ where: { id }, data: { swap: JSON.stringify({ vault: VAULT, tries: "lots" }) } });
+    const unreadable = JSON.stringify({ vault: VAULT, tries: "lots" });
+    await t.db.rampOrder.update({ where: { id }, data: { swap: unreadable } });
     await advanceSuiNairaIn(t.db, id, at(net));
-    expect(await order(id)).toMatchObject({ status: "refund_pending" });
+    expect(await order(id)).toMatchObject({ status: "refund_pending", swap: unreadable });
     expect(n.prepared).toHaveLength(0);
+    expect((await suiNairaInStatus(t.db, id, at(net)))?.held).toBe(
+      "Your ₦50,000 couldn't be moved into your Bursr wallet on Sui. Bursr is checking its record of it by hand. Bursr will sort it out with you. Nothing more is needed from you now.",
+    );
+  });
+
+  it("the Stellar edition's money on the same account is never spent either", async () => {
+    const id = await placed();
+    const { n, net } = fakeNet();
+    // A Stellar cash-out refund waiting in the fee account: $5 (and its fees) belong to that business.
+    await t.db.rampOrder.create({ data: { businessId: "other", kind: "off", provider: "linq", status: "refund_pending", usdMicros: "5000000", ngnKobo: "0", koboPerUsd: "1", expiresAt: NOW } });
+    n.balance = 306_000_000n + 49_000_000n;
+    await completed(net);
+    expect(n.prepared).toHaveLength(0);
+    n.balance = 306_000_000n + 50_000_000n;
+    await advanceSuiNairaIn(t.db, id, at(net));
+    expect(n.sent).toHaveLength(1);
   });
 });
 
@@ -642,6 +661,41 @@ describe("a send whose outcome is unclear: retried to the SAME saved quote, neve
     expect(await order(id)).toMatchObject({ status: "delivering" });
   });
 
+  it("still can't tell after hours: held with plain words (said once), and still checked while held, hourly", async () => {
+    const id = await placed();
+    const { n, net } = fakeNet();
+    n.sendResult = "throw";
+    await completed(net);
+    await advanceSuiNairaIn(t.db, id, at(net, later(HOUR)));
+    expect(await order(id)).toMatchObject({ status: "delivering" });
+    await advanceSuiNairaIn(t.db, id, at(net, later(LANDING_HOLD_MS + 60_000)));
+    expect(await order(id)).toMatchObject({ status: "refund_pending" });
+    const words = "Your ₦50,000 couldn't be moved into your Bursr wallet on Sui. Bursr is checking whether its last send of it went through. Bursr will sort it out with you. Nothing more is needed from you now.";
+    expect((await audits("sui_naira_in_held")).map((a) => a.message)).toEqual([words]);
+    expect((await suiNairaInStatus(t.db, id, at(net, later(LANDING_HOLD_MS + 2 * 60_000))))?.held).toBe(words);
+    // Checked within the hour again: not asked. An hour on, Stellar says it landed: followed with 1Click from here.
+    n.landing.H1 = "done";
+    await refreshSuiNairaIns(t.db, at(net, later(LANDING_HOLD_MS + 30 * 60_000)));
+    expect(await order(id)).toMatchObject({ status: "refund_pending" });
+    await refreshSuiNairaIns(t.db, at(net, later(LANDING_HOLD_MS + 3 * HOUR)));
+    expect(await order(id)).toMatchObject({ status: "swapping", txHash: "H1" });
+    expect(await audits("sui_naira_in_resumed")).toHaveLength(1);
+    expect(n.prepared).toHaveLength(1);
+  });
+
+  it("held while checking, then it certainly never landed: the money is with Bursr, said so; nothing is sent", async () => {
+    const id = await placed();
+    const { n, net } = fakeNet();
+    n.sendResult = "throw";
+    await completed(net);
+    await advanceSuiNairaIn(t.db, id, at(net, later(LANDING_HOLD_MS + 60_000)));
+    n.landing.H1 = "never";
+    await refreshSuiNairaIns(t.db, at(net, later(LANDING_HOLD_MS + 2 * HOUR)));
+    expect(await order(id)).toMatchObject({ status: "refund_pending" });
+    expect((await suiNairaInStatus(t.db, id, at(net, later(LANDING_HOLD_MS + 2 * HOUR))))?.held).toContain("Bursr is holding about $30.60 of it for you");
+    expect(n.prepared).toHaveLength(1);
+  });
+
   it("certainly never landed: sent again to the same deposit address", async () => {
     const id = await placed();
     const { n, net } = fakeNet();
@@ -689,7 +743,7 @@ describe("a send whose outcome is unclear: retried to the SAME saved quote, neve
     await advanceSuiNairaIn(t.db, id, at(net));
     expect(n.prepared).toHaveLength(3);
     expect(await order(id)).toMatchObject({ status: "refund_pending" });
-    expect(readSwap(await order(id))!.held).toBe("Bursr couldn't send it on Stellar after three tries.");
+    expect(readSwap(await order(id))!.held).toBe("Bursr tried three times to move it on, and it didn't go through.");
     await advanceSuiNairaIn(t.db, id, at(net));
     expect(n.prepared).toHaveLength(3);
   });
@@ -768,6 +822,17 @@ describe("following 1Click until the vault has the money", () => {
     expect(await order(id)).toMatchObject({ status: "refund_pending" });
   });
 
+  it("Linq's payment listed as if it were the refund never funds the retry (a claim is for one purpose only)", async () => {
+    const { id, n, net } = await swapping();
+    n.swap = { status: "REFUNDED", swapDetails: { refundedAmount: "305990000", originChainTxHashes: [{ hash: LINQ_TX }] } };
+    await advanceSuiNairaIn(t.db, id, at(net));
+    expect(n.quotes).toHaveLength(1);
+    await advanceSuiNairaIn(t.db, id, at(net, later(FUNDING_WAIT_MS + 60_000)));
+    expect(await order(id)).toMatchObject({ status: "refund_pending" });
+    expect(readSwap(await order(id))!.held).toBe("That refund was already used for another order.");
+    expect(await t.db.rampFunding.findMany()).toEqual([expect.objectContaining({ txHash: LINQ_TX, purpose: "linq" })]);
+  });
+
   it("a refund that never shows on Horizon: no retry, held after 6 hours", async () => {
     const { id, n, net } = await swapping();
     n.swap = { status: "REFUNDED", swapDetails: { refundedAmount: "305990000", originChainTxHashes: [{ hash: "H1" }, { hash: REFUND_TX }] } };
@@ -775,7 +840,7 @@ describe("following 1Click until the vault has the money", () => {
     await advanceSuiNairaIn(t.db, id, at(net, later(FUNDING_WAIT_MS + 60_000)));
     expect(n.quotes).toHaveLength(1);
     expect(await order(id)).toMatchObject({ status: "refund_pending" });
-    expect(readSwap(await order(id))!.held).toBe("The exchange service's refund hasn't been seen on Bursr's Stellar account yet.");
+    expect(readSwap(await order(id))!.held).toBe("The exchange service's refund hasn't reached Bursr yet.");
   });
 
   it("REFUNDED without saying how much came back: held at once, then asked read-only until the refund shows", async () => {
@@ -786,13 +851,18 @@ describe("following 1Click until the vault has the money", () => {
     expect(readSwap(await order(id))!.held).toBe("The exchange service hasn't said yet how much came back.");
     expect((await suiNairaInStatus(t.db, id, at(net)))?.held).toContain("It is with the exchange service, which hasn't delivered it or sent it back yet");
     n.swap = { status: "REFUNDED", swapDetails: { refundedAmount: "305000000" } };
-    await refreshSuiNairaIns(t.db, at(net));
+    // A held order is asked at most hourly.
+    const before = n.statusAsked.length;
+    await refreshSuiNairaIns(t.db, at(net, later(30 * 60_000)));
+    expect(n.statusAsked).toHaveLength(before);
+    expect(await audits("sui_naira_in_refund_seen")).toHaveLength(0);
+    await refreshSuiNairaIns(t.db, at(net, later(61 * 60_000)));
     expect(await order(id)).toMatchObject({ status: "refund_pending" });
     expect((await audits("sui_naira_in_refund_seen")).map((a) => a.message)).toEqual(["The exchange service sent about $30.50 of your ₦50,000 back to Bursr. Bursr is holding it for you and will sort it out with you."]);
     expect((await suiNairaInStatus(t.db, id, at(net)))?.held).toContain("sent about $30.50 of it back, and Bursr is holding that for you");
     // Seen once: no more asking, nothing sent.
     const asked = n.statusAsked.length;
-    await refreshSuiNairaIns(t.db, at(net));
+    await refreshSuiNairaIns(t.db, at(net, later(5 * HOUR)));
     expect(n.statusAsked).toHaveLength(asked);
     expect(n.prepared).toHaveLength(1);
   });
@@ -823,7 +893,7 @@ describe("following 1Click until the vault has the money", () => {
     expect(await order(id)).toMatchObject({ status: "refund_pending" });
     expect(readSwap(await order(id))!.held).toBe("The exchange service still hadn't finished moving it hours after it was sent.");
     n.swap = { status: "SUCCESS", swapDetails: { amountOut: "30540000" } };
-    await refreshSuiNairaIns(t.db, at(net));
+    await refreshSuiNairaIns(t.db, at(net, later(20 * 60_000 + SWAP_HOLD_AFTER_DEADLINE_MS + 2 * HOUR)));
     expect(await order(id)).toMatchObject({ status: "done" });
     expect(n.prepared).toHaveLength(1);
   });

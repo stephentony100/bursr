@@ -3,7 +3,7 @@ import { StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { feeTerms, rampFees, vaultAmountFor } from "./bursr-fees";
 import { db as rootDb } from "./db";
-import { earnedOn } from "./earnings";
+import { earnedOn, owedOn } from "./earnings";
 import { readEnv } from "./env";
 import type { PrismaClient } from "./generated/prisma/client";
 import { linqFromEnv } from "./linq";
@@ -79,6 +79,12 @@ export const MAX_CONVERSION_BPS = 500n;
 const MAX_SEND_FAILURES = 3;
 /** How long Bursr waits to see the order's own money (Linq's payment, or 1Click's refund) before it holds the order. */
 export const FUNDING_WAIT_MS = 6 * 60 * 60_000;
+/** How long a send can stay "can't tell yet whether it landed" before Bursr holds the order (and keeps checking). */
+export const LANDING_HOLD_MS = 2 * 60 * 60_000;
+/** A held order is asked about at most this often. */
+export const HELD_CHECK_EVERY_MS = 60 * 60_000;
+/** The words for a send Bursr can't yet tell went through: the hold's reason and where the money is, said once. */
+const CHECKING_SEND = "Bursr is checking whether its last send of it went through.";
 /** How long after a quote's deadline Bursr waits for 1Click to finish before it holds the order. */
 export const SWAP_HOLD_AFTER_DEADLINE_MS = 2 * 60 * 60_000;
 /**
@@ -124,6 +130,8 @@ const SwapTrySchema = z.object({
   tx: z.string().optional(),
   /** Its sequence number, to tell "landed or replaced" from "never landed". */
   seq: Units.optional(),
+  /** When that send was saved (ISO): a landing check that stays unclear for hours is held. */
+  sentAt: z.string().optional(),
   /** Sends of this try that didn't land. */
   sendFailures: z.number().int().optional(),
   /** 1Click's final word on it, with the origin-chain transactions it listed (a refund among them). */
@@ -162,6 +170,8 @@ const SuiSwapStateSchema = z.object({
   noQuoteSince: z.string().optional(),
   /** Why Bursr is holding it (refund_pending), in plain words. */
   held: z.string().optional(),
+  /** When a held order was last asked about (ISO): at most hourly. */
+  heldCheckedAt: z.string().optional(),
   /** The last send's references once it landed: `[<Stellar tx hash>, "1click:<deposit address>"]` (as lib/pay.ts keeps a payment's). */
   refs: z.array(z.string()).optional(),
 });
@@ -256,8 +266,14 @@ export function suiNairaInView(o: Order): SuiNairaInView {
     conversionFee: conversion !== null ? usdText(conversion) : null,
     feeTotal: fees > 0n ? usdText(fees) : null,
     words,
-    held: o.status === "refund_pending" ? [s?.held, heldWords(o, s)].filter(Boolean).join(" ") : null,
+    held: o.status === "refund_pending" ? heldText(o, s) : null,
   };
+}
+
+/** Why Bursr holds it and where the money is, each said once (a reason the money words already give isn't repeated). */
+function heldText(o: Order, s: SuiSwapState | null): string {
+  const words = heldWords(o, s);
+  return s?.held && !words.includes(s.held) ? `${s.held} ${words}` : words;
 }
 
 /** Where the owner's money is while Bursr holds the order, as far as Bursr knows it: never more than that. */
@@ -265,8 +281,9 @@ function heldWords(o: Order, s: SuiSwapState | null): string {
   const t = s?.tries.at(-1);
   const start = `Your ${formatNaira(BigInt(o.ngnKobo))} couldn't be moved into your Bursr wallet on Sui.`;
   const end = "Bursr will sort it out with you. Nothing more is needed from you now.";
+  if (!s) return `${start} Bursr is checking its record of it by hand. ${end}`;
   if (t?.end?.refundedAmount) return `${start} The exchange service sent about ${usdText(stellarToMicros(BigInt(t.end.refundedAmount)))} of it back, and Bursr is holding that for you. ${end}`;
-  if (t?.tx?.includes("@")) return `${start} Bursr is checking whether its last send of it went through. ${end}`;
+  if (t?.tx?.includes("@")) return `${start} ${CHECKING_SEND} ${end}`;
   if (t?.tx) return `${start} It is with the exchange service, which hasn't delivered it or sent it back yet; Bursr is following it up. ${end}`;
   if (t?.funding) return `${start} Bursr is holding about ${usdText(stellarToMicros(BigInt(t.amountIn)))} of it for you. ${end}`;
   return `${start} Bursr hasn't seen the naira service's payment for it yet and is following it up. ${end}`;
@@ -445,7 +462,15 @@ async function audit(db: PrismaClient, o: Order, kind: string, message: string, 
 async function hold(db: PrismaClient, o: Order, s: SuiSwapState, why: string): Promise<Step> {
   const next = { ...s, held: why };
   if (!(await move(db, o, "refund_pending", next))) return "wait";
-  await audit(db, o, "sui_naira_in_held", `${why} ${heldWords(o, next)}`, { why });
+  await audit(db, o, "sui_naira_in_held", heldText(o, next), { why });
+  return "moved";
+}
+
+/** An order whose record can't be read is held as it is: only its status changes, so the record is kept for a person to read. */
+async function holdUnreadable(db: PrismaClient, o: Order): Promise<Step> {
+  const { count } = await db.rampOrder.updateMany({ where: { id: o.id, kind: SUI_NAIRA_IN, status: o.status, swap: o.swap }, data: { status: "refund_pending" } });
+  if (count !== 1) return "wait";
+  await audit(db, o, "sui_naira_in_held", heldWords(o, null), { why: "unreadable record" });
   return "moved";
 }
 
@@ -526,7 +551,7 @@ export async function advanceSuiNairaIn(anyDb: PrismaClient, orderId: string, op
       if (found.status === "delivering") step = await deliverStep(db, found, net, now, opts.poolDb ?? rootDb());
       else if (found.status === "swapping") step = await swapStep(db, found, net, now);
       else {
-        await heldStep(db, found, net);
+        await heldStep(db, found, net, now);
         return;
       }
     } catch (e) {
@@ -553,13 +578,13 @@ async function proveFunding(db: PrismaClient, o: Order, s: SuiSwapState, net: Na
   const first = idx === 0;
   const candidates = first ? (s.linq?.txHash ? [s.linq.txHash] : []) : (s.tries[idx - 1].end?.originTxs ?? []).filter((h) => !own.has(h));
   const need = first ? BigInt(s.payUnits ?? (BigInt(o.usdMicros) + BigInt(o.bursrFeeMicros) + BigInt(o.setupFeeMicros)) * USD_TO_STELLAR_UNITS) : BigInt(t.amountIn);
-  let why = first ? "The naira service hasn't said which payment brought this order's money yet." : "The exchange service's refund hasn't been seen on Bursr's Stellar account yet.";
+  let why = first ? "The naira service hasn't said which payment brought this order's money yet." : "The exchange service's refund hasn't reached Bursr yet.";
   for (const raw of candidates) {
     const hash = raw.toLowerCase();
     if (!TX_HASH.test(hash)) continue;
     const units = await net.paidIn(hash, s.refundTo);
     if (units === null || units === 0n) {
-      why = first ? "The naira service's payment for this order hasn't arrived on Bursr's Stellar account yet." : why;
+      why = first ? "The naira service's payment for this order hasn't reached Bursr yet." : why;
       continue;
     }
     if (first && units < need) {
@@ -567,11 +592,13 @@ async function proveFunding(db: PrismaClient, o: Order, s: SuiSwapState, net: Na
       continue;
     }
     // One payment funds one order: the hash is claimed once, across every business.
+    const purpose = first ? "linq" : "refund";
     try {
-      await db.rampFunding.create({ data: { txHash: hash, orderId: o.id, purpose: first ? "linq" : "refund", units: units.toString() } });
+      await db.rampFunding.create({ data: { txHash: hash, orderId: o.id, purpose, units: units.toString() } });
     } catch {
+      // Claimed before: only ever by this order, for this same purpose (Linq's payment is never a refund, nor the reverse).
       const holder = await db.rampFunding.findUnique({ where: { txHash: hash } });
-      if (holder?.orderId !== o.id) {
+      if (holder?.orderId !== o.id || holder.purpose !== purpose) {
         why = first ? "The naira service's payment for this order was already used for another order." : "That refund was already used for another order.";
         continue;
       }
@@ -582,19 +609,15 @@ async function proveFunding(db: PrismaClient, o: Order, s: SuiSwapState, net: Na
 }
 
 /**
- * What the fee account may spend on this order now (Stellar units): its USDC, less every other naira-in's proven money
- * not yet certainly sent (sent with an unclear outcome counts as still there), less Bursr's earned fees not yet
- * withdrawn. Never the pooled balance on its own.
+ * What the fee account may spend on this order now (Stellar units): its USDC, less everything it holds for every other
+ * order (lib/earnings.ts owedOn, counted generously: other naira-ins on their way or held, refunded USDC held for an
+ * owner, and the Stellar edition's naira in and refunds), less Bursr's earned fees not yet withdrawn. Never the pooled
+ * balance on its own.
  */
 async function spendable(poolDb: PrismaClient, net: NairaInNetwork, feeAccount: string, orderId: string): Promise<bigint> {
   const balance = await net.usdcBalance(feeAccount);
-  const others = await poolDb.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: { in: ["delivering", "refund_pending"] }, id: { not: orderId } } });
-  let reserved = 0n;
-  for (const other of others) {
-    const t = readSwap(other)?.tries.at(-1);
-    if (t?.funding && !(t.tx && !t.tx.includes("@"))) reserved += BigInt(t.amountIn);
-  }
-  const orders = await poolDb.rampOrder.findMany({ select: { kind: true, status: true, provider: true, usdMicros: true, bursrFeeMicros: true, setupFeeMicros: true, deliverTo: true } });
+  const orders = await poolDb.rampOrder.findMany({ select: { id: true, kind: true, status: true, provider: true, usdMicros: true, bursrFeeMicros: true, setupFeeMicros: true, deliverTo: true } });
+  const reserved = orders.filter((x) => x.id !== orderId).reduce((sum, x) => sum + owedOn(x, feeAccount), 0n) * USD_TO_STELLAR_UNITS;
   const earned = orders.reduce((sum, x) => sum + earnedOn(x), 0n);
   const withdrawn = (await poolDb.earningsWithdrawal.findMany({ where: { status: { in: ["sending", "done"] } } })).reduce((sum, w) => sum + BigInt(w.usdMicros), 0n);
   const kept = earned > withdrawn ? (earned - withdrawn) * USD_TO_STELLAR_UNITS : 0n;
@@ -603,15 +626,15 @@ async function spendable(poolDb: PrismaClient, net: NairaInNetwork, feeAccount: 
 
 const refsOf = (hash: string, t: SwapTry) => [hash, `${ONECLICK_REF}${t.quote?.depositAddress ?? ""}`];
 
-const SEND_FAILED = "Bursr couldn't send it on Stellar after three tries.";
+const SEND_FAILED = "Bursr tried three times to move it on, and it didn't go through.";
 
 async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date, poolDb: PrismaClient): Promise<Step> {
   if (!net.live()) return "wait";
   const s = readSwap(o);
-  if (!s) return hold(db, o, { vault: "", refundTo: o.deliverTo ?? "", estimate: { amountOut: "0", feeMicros: "0" }, tries: [] }, "Bursr's record of this order is unreadable.");
+  if (!s) return holdUnreadable(db, o);
   const record = await getAccountRecord(db);
   if (!record || record.backend !== "sui" || normalizeSuiAddress(record.agentId) !== s.vault) return hold(db, o, s, "Your Bursr wallet changed since this order was made.");
-  if (net.feeAccount() !== s.refundTo || o.deliverTo !== s.refundTo) return hold(db, o, s, "Bursr's Stellar account changed since this order was made.");
+  if (net.feeAccount() !== s.refundTo || o.deliverTo !== s.refundTo) return hold(db, o, s, "Bursr's account that receives it changed since this order was made.");
 
   // First, once: what the fee account sends. Bursr's fee stays on Stellar; a setup fee another payment already took
   // goes to the vault too (if the vault has room for it), so it's only ever taken once.
@@ -627,17 +650,21 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
     return (await move(db, o, "delivering", { ...s, sendUnits: units, tries: [{ amountIn: units, since: s.linq?.completedAt ?? now.toISOString() }] }, extra)) ? "moved" : "wait";
   }
   const t = s.tries.at(-1);
-  if (!t || t.end) return hold(db, o, s, "Bursr's record of this order is unreadable.");
+  if (!t || t.end) return hold(db, o, s, "Bursr's record of this order is incomplete.");
 
   // A payment saved but not yet known to have landed: Stellar says (never a "not found" from a Horizon behind the network).
   if (t.tx?.includes("@")) {
     const [hash, maxTime] = t.tx.split("@");
     const landing = await net.txLanding({ hash, seq: t.seq ?? "0", maxTime: Number(maxTime), source: s.refundTo });
     if (landing === "done") return (await move(db, o, "swapping", { ...withLast(s, { ...t, tx: hash }), refs: refsOf(hash, t) }, { txHash: hash })) ? "moved" : "wait";
-    if (landing === "pending") return "wait";
+    if (landing === "pending") {
+      // Still can't tell, hours on: held (the owner is told Bursr is checking), and checked again while held.
+      const sentAt = Date.parse(t.sentAt ?? "");
+      return Number.isFinite(sentAt) && now.getTime() - sentAt > LANDING_HOLD_MS ? hold(db, o, s, CHECKING_SEND) : "wait";
+    }
     // It failed on Stellar, or certainly never landed: nothing was sent; the same quote is paid again, up to a limit.
     const failures = (t.sendFailures ?? 0) + 1;
-    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sendFailures: failures });
+    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sentAt: undefined, sendFailures: failures });
     if (failures >= MAX_SEND_FAILURES) return hold(db, o, cleared, SEND_FAILED);
     return (await move(db, o, "delivering", cleared)) ? "moved" : "wait";
   }
@@ -655,7 +682,7 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
   }
   const amountIn = BigInt(t.amountIn);
   // And the fee account holds it, on top of every other order's money and Bursr's earnings.
-  if ((await spendable(poolDb, net, s.refundTo, o.id)) < amountIn) return late ? hold(db, o, s, "Bursr's Stellar account doesn't hold enough for this order right now.") : "wait";
+  if ((await spendable(poolDb, net, s.refundTo, o.id)) < amountIn) return late ? hold(db, o, s, "Your money hasn't reached Bursr yet. We're checking.") : "wait";
 
   if (!t.quote || Date.parse(t.quote.deadline) - now.getTime() < STELLAR_SEND_MARGIN_MS) {
     // No quote yet, or one nothing was ever sent to has run out: a fresh one, checked before it is saved.
@@ -696,7 +723,7 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
 
   // Pay the saved, checked quote: its hash and sequence go on the order first, so only Stellar decides from here.
   const p = await net.preparePayment(t.quote.depositAddress, amountIn, t.quote.depositMemo);
-  const sending = withLast(s, { ...t, tx: `${p.hash}@${p.maxTime}`, seq: p.seq });
+  const sending = withLast(s, { ...t, tx: `${p.hash}@${p.maxTime}`, seq: p.seq, sentAt: now.toISOString() });
   if (!(await move(db, o, "delivering", sending))) return "wait";
   const sentFrom = { ...o, swap: JSON.stringify(sending) };
   let result: "sent" | "refused";
@@ -707,7 +734,7 @@ async function deliverStep(db: PrismaClient, o: Order, net: NairaInNetwork, now:
   }
   if (result === "refused") {
     const failures = (t.sendFailures ?? 0) + 1;
-    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sendFailures: failures });
+    const cleared = withLast(s, { ...t, tx: undefined, seq: undefined, sentAt: undefined, sendFailures: failures });
     if (failures >= MAX_SEND_FAILURES) return hold(db, sentFrom, cleared, SEND_FAILED);
     await move(db, sentFrom, "delivering", cleared);
     return "wait";
@@ -739,7 +766,8 @@ async function delivered(db: PrismaClient, o: Order, s: SuiSwapState, t: SwapTry
 async function swapStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date): Promise<Step> {
   const s = readSwap(o);
   const t = s?.tries.at(-1);
-  if (!s || !t?.quote) return s ? hold(db, o, s, "Bursr's record of this order is unreadable.") : "wait";
+  if (!s) return holdUnreadable(db, o);
+  if (!t?.quote) return hold(db, o, s, "Bursr's record of this order is incomplete.");
   const st = await net.swapStatus(t.quote.depositAddress, t.quote.depositMemo);
   if (st.status === "SUCCESS") return delivered(db, o, s, t, endOf(st, t));
   if (!REFUND_STATES.has(st.status)) {
@@ -768,22 +796,50 @@ async function swapStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Da
 }
 
 /**
- * A held order whose last send landed with 1Click: still asked, read-only, until a refund or a delivery shows. A
- * delivery finishes it (the money is in the vault); a refund is recorded so the owner and admin see what came back.
- * Nothing is ever sent from here.
+ * A held order, asked about read-only and at most hourly, until it is clear where the money is. Nothing is ever sent
+ * from here.
+ * - Its last send couldn't be confirmed: Stellar is asked again. It landed: followed with 1Click like any other
+ *   ("swapping"). It certainly never landed: recorded (the money is with Bursr), still held.
+ * - Its last send landed with 1Click: 1Click is asked until a refund or a delivery shows. A delivery finishes it (the
+ *   money is in the vault); a refund is recorded so the owner and admin see what came back.
  */
-async function heldStep(db: PrismaClient, o: Order, net: NairaInNetwork): Promise<void> {
+async function heldStep(db: PrismaClient, o: Order, net: NairaInNetwork, now: Date): Promise<void> {
   const s = readSwap(o);
   const t = s?.tries.at(-1);
-  if (!s || !t?.quote || !t.tx || t.tx.includes("@") || t.end?.refundedAmount || t.end?.status === "SUCCESS") return;
+  if (!s || !t?.tx || t.end?.refundedAmount || t.end?.status === "SUCCESS") return;
+  if (s.heldCheckedAt && now.getTime() - Date.parse(s.heldCheckedAt) < HELD_CHECK_EVERY_MS) return;
+  const checked = { ...s, heldCheckedAt: now.toISOString() };
+  if (t.tx.includes("@")) {
+    const [hash, maxTime] = t.tx.split("@");
+    const landing = await net.txLanding({ hash, seq: t.seq ?? "0", maxTime: Number(maxTime), source: s.refundTo });
+    if (landing === "done") {
+      if (await move(db, o, "swapping", { ...withLast(checked, { ...t, tx: hash }), held: undefined, refs: refsOf(hash, t) }, { txHash: hash })) {
+        await audit(db, o, "sui_naira_in_resumed", `Bursr's last send of your ${formatNaira(BigInt(o.ngnKobo))} went through. It is on its way to your Bursr wallet on Sui.`);
+      }
+      return;
+    }
+    if (landing === "pending") {
+      await move(db, o, "refund_pending", checked);
+      return;
+    }
+    // Never landed: the money is still with Bursr (said so on the screens), and the order stays held.
+    if (await move(db, o, "refund_pending", { ...withLast(checked, { ...t, tx: undefined, seq: undefined, sentAt: undefined }), held: "Bursr's last send of it didn't go through." })) {
+      await audit(db, o, "sui_naira_in_held", heldText(o, { ...withLast(s, { ...t, tx: undefined }), held: "Bursr's last send of it didn't go through." }));
+    }
+    return;
+  }
+  if (!t.quote) return;
   const st = await net.swapStatus(t.quote.depositAddress, t.quote.depositMemo);
   if (st.status === "SUCCESS") {
-    await delivered(db, o, s, t, endOf(st, t));
+    await delivered(db, o, checked, t, endOf(st, t));
     return;
   }
   const end = endOf(st, t);
-  if (!REFUND_STATES.has(st.status) || !end.refundedAmount) return;
-  if (await move(db, o, "refund_pending", withLast(s, { ...t, end }))) {
+  if (!REFUND_STATES.has(st.status) || !end.refundedAmount) {
+    await move(db, o, "refund_pending", checked);
+    return;
+  }
+  if (await move(db, o, "refund_pending", withLast(checked, { ...t, end }))) {
     await audit(db, o, "sui_naira_in_refund_seen", `The exchange service sent about ${usdText(stellarToMicros(BigInt(end.refundedAmount)))} of your ${formatNaira(BigInt(o.ngnKobo))} back to Bursr. Bursr is holding it for you and will sort it out with you.`);
   }
 }
@@ -879,6 +935,6 @@ export async function heldSuiNairaIns(db: PrismaClient): Promise<{ orderId: stri
   const rows = await db.rampOrder.findMany({ where: { kind: SUI_NAIRA_IN, status: "refund_pending" }, orderBy: { updatedAt: "asc" } });
   return rows.map((o) => {
     const s = readSwap(o);
-    return { orderId: o.id, businessId: o.businessId, ngnKobo: BigInt(o.ngnKobo), usdMicros: BigInt(o.usdMicros), since: o.updatedAt, why: [s?.held, heldWords(o, s)].filter(Boolean).join(" ") };
+    return { orderId: o.id, businessId: o.businessId, ngnKobo: BigInt(o.ngnKobo), usdMicros: BigInt(o.usdMicros), since: o.updatedAt, why: heldText(o, s) };
   });
 }

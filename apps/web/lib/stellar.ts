@@ -422,19 +422,26 @@ export async function prepareFeeUsdcPayment(to: string, amount: bigint, memo: st
 /** Where a sent transaction stands: landed (done or failed), can't be known yet (pending), or certainly never landed. */
 export type StellarLanding = "done" | "failed" | "pending" | "never";
 
-/** The lookups stellarTxLanding makes (Horizon, and Stellar RPC as a cross-check); swapped out in tests. */
+/** Stellar RPC's word on a transaction, with the ledgers it can see: the latest and the oldest it still keeps (unix s). */
+export interface RpcTxLookup {
+  state: "done" | "failed" | "notFound";
+  latestCloseTime: number;
+  oldestCloseTime: number;
+}
+
+/** The lookups stellarTxLanding makes (Horizon, and Stellar RPC as the decider); swapped out in tests. */
 export interface LandingLookups {
   /** Horizon's word on the transaction, or "notFound" (404). */
   byHash: (hash: string) => Promise<"done" | "failed" | "notFound">;
-  /** When Horizon's latest ingested ledger closed (unix s). */
-  latestClosedAt: () => Promise<number>;
-  /** The source account's sequence number now. */
+  /** Stellar RPC's word on the transaction (getTransaction), with its ledger window. */
+  rpcByHash: (hash: string) => Promise<RpcTxLookup>;
+  /** The source account's sequence number now, from Stellar RPC (getAccount). */
   accountSeq: (account: string) => Promise<bigint>;
-  /** Stellar RPC's word on the transaction. */
-  rpcByHash: (hash: string) => Promise<"done" | "failed" | "notFound">;
 }
 
 const LANDING_GRACE_S = 120;
+/** A payment is valid for 5 minutes from when it was built (TIMEOUT_S): it can only land after maxTime − this. */
+const LANDING_WINDOW_S = TIMEOUT_S;
 
 export const horizonLookups: LandingLookups = {
   byHash: async (hash) => {
@@ -446,41 +453,36 @@ export const horizonLookups: LandingLookups = {
       throw e;
     }
   },
-  latestClosedAt: async () => {
-    const r = await fetchJson(`${stellarConfig().horizonUrl}/ledgers?order=desc&limit=1`, z.object({ _embedded: z.object({ records: z.array(z.object({ closed_at: z.string() })).min(1) }) }));
-    const at = Date.parse(r._embedded.records[0].closed_at);
-    if (!Number.isFinite(at)) throw new Error("Horizon gave no ledger time.");
-    return Math.floor(at / 1000);
-  },
-  accountSeq: async (account) => BigInt((await fetchJson(`${stellarConfig().horizonUrl}/accounts/${account}`, z.object({ sequence: z.string().regex(/^\d+$/) }))).sequence),
   rpcByHash: async (hash) => {
     const r = await rpcServer().getTransaction(hash);
-    if (r.status === rpc.Api.GetTransactionStatus.SUCCESS) return "done";
-    if (r.status === rpc.Api.GetTransactionStatus.FAILED) return "failed";
-    return "notFound";
+    const state = r.status === rpc.Api.GetTransactionStatus.SUCCESS ? "done" : r.status === rpc.Api.GetTransactionStatus.FAILED ? "failed" : "notFound";
+    return { state, latestCloseTime: Number(r.latestLedgerCloseTime), oldestCloseTime: Number(r.oldestLedgerCloseTime) };
   },
+  accountSeq: async (account) => BigInt((await rpcServer().getAccount(account)).sequenceNumber()),
 };
 
 /**
  * Whether a payment Bursr sent (from `source`, with sequence number `seq`, valid until `maxTime`, unix s) landed. A
- * "not found" is never taken on its own, since Horizon can lag behind the network:
- * - Horizon has it: done or failed;
- * - Horizon's latest ingested ledger closed before the payment's last valid time (plus a grace): pending, it may still be
- *   ingested;
- * - the source account's sequence hasn't reached the payment's: nothing with that sequence landed, and now nothing
- *   can: never;
- * - it has: something with that sequence landed (this payment, or another that replaced it): Stellar RPC is asked by
- *   hash; not found there either means it was replaced: never. If RPC can't say: pending.
- * Throws when Horizon can't say.
+ * "not found" from Horizon is never taken on its own (a load-balanced Horizon can answer from a node that lags), and
+ * Stellar RPC decides only within the ledgers it can see:
+ * - Horizon or RPC has it: done or failed;
+ * - RPC's latest ledger closed before the payment's last valid time (plus a grace): pending, it may still land;
+ * - the source account's sequence (read from RPC, after that) hasn't reached the payment's: nothing with that sequence
+ *   landed, and now nothing can: never;
+ * - RPC still keeps every ledger the payment could have landed in (its oldest closed before maxTime − 5 minutes) and
+ *   hasn't got it: it was replaced: never;
+ * - otherwise: pending. RPC that can't answer: pending. Throws when Horizon can't say.
  */
 export async function stellarTxLanding(p: { hash: string; seq: string; maxTime: number; source: string }, io: LandingLookups = horizonLookups): Promise<StellarLanding> {
   const seen = await io.byHash(p.hash);
   if (seen !== "notFound") return seen;
-  if (!(p.maxTime > 0) || (await io.latestClosedAt()) <= p.maxTime + LANDING_GRACE_S) return "pending";
-  if ((await io.accountSeq(p.source)) < BigInt(p.seq)) return "never";
+  if (!(p.maxTime > 0)) return "pending";
   try {
     const r = await io.rpcByHash(p.hash);
-    return r === "notFound" ? "never" : r;
+    if (r.state !== "notFound") return r.state;
+    if (!(r.latestCloseTime > p.maxTime + LANDING_GRACE_S)) return "pending";
+    if ((await io.accountSeq(p.source)) < BigInt(p.seq)) return "never";
+    return r.oldestCloseTime < p.maxTime - LANDING_WINDOW_S ? "never" : "pending";
   } catch {
     return "pending";
   }

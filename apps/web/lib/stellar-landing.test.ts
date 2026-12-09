@@ -15,46 +15,41 @@ function lookups(over: Partial<LandingLookups> = {}): LandingLookups & { calls: 
   return {
     calls,
     byHash: async () => (calls.push("byHash"), "notFound"),
-    latestClosedAt: async () => (calls.push("latest"), MAX_TIME + 600),
-    accountSeq: async () => (calls.push("seq"), 499n),
-    rpcByHash: async () => (calls.push("rpc"), "notFound"),
+    // RPC is past the payment's last valid time, and still keeps every ledger it could have landed in.
+    rpcByHash: async () => (calls.push("rpc"), { state: "notFound", latestCloseTime: MAX_TIME + 600, oldestCloseTime: MAX_TIME - 86_400 }),
+    accountSeq: async () => (calls.push("seq"), 501n),
     ...over,
   };
 }
+const rpcSays = (latestCloseTime: number, oldestCloseTime: number, state: "done" | "failed" | "notFound" = "notFound") => async () => ({ state, latestCloseTime, oldestCloseTime });
 
-describe("stellarTxLanding: never a resend on a Horizon that lags", () => {
-  it("Horizon has it: done or failed", async () => {
+describe("stellarTxLanding: never a resend on a Horizon that lags, never past what RPC can see", () => {
+  it("Horizon or RPC has it: done or failed", async () => {
     expect(await stellarTxLanding(payment, lookups({ byHash: async () => "done" }))).toBe("done");
     expect(await stellarTxLanding(payment, lookups({ byHash: async () => "failed" }))).toBe("failed");
+    // A load-balanced Horizon answering from a node behind: RPC has it.
+    expect(await stellarTxLanding(payment, lookups({ rpcByHash: rpcSays(MAX_TIME + 600, MAX_TIME - 86_400, "done") }))).toBe("done");
   });
 
-  it("not found, but Horizon's latest ledger closed before the payment's last valid time (plus a grace): pending", async () => {
-    const io = lookups({ latestClosedAt: async () => MAX_TIME + 60 });
+  it("RPC's latest ledger closed before the payment's last valid time (plus a grace): pending", async () => {
+    const io = lookups({ rpcByHash: rpcSays(MAX_TIME + 60, MAX_TIME - 86_400), accountSeq: async () => 1n });
     expect(await stellarTxLanding(payment, io)).toBe("pending");
     expect(io.calls).not.toContain("seq");
   });
 
-  it("not found, Horizon caught up, and the account's sequence never reached the payment's: never", async () => {
+  it("RPC past it, and the account's sequence (read from RPC) never reached the payment's: never", async () => {
+    expect(await stellarTxLanding(payment, lookups({ accountSeq: async () => 499n, rpcByHash: rpcSays(MAX_TIME + 600, MAX_TIME + 500) }))).toBe("never");
+  });
+
+  it("the sequence moved past it: never only while RPC still keeps every ledger it could have landed in", async () => {
     expect(await stellarTxLanding(payment, lookups())).toBe("never");
+    // RPC's oldest ledger is newer than when the payment could first land (retention): it can't tell, so pending.
+    expect(await stellarTxLanding(payment, lookups({ rpcByHash: rpcSays(MAX_TIME + 600, MAX_TIME - 200) }))).toBe("pending");
   });
 
-  it("not found, but the sequence moved past it: landed or replaced, so it is looked up by hash on Stellar RPC", async () => {
-    expect(await stellarTxLanding(payment, lookups({ accountSeq: async () => 500n, rpcByHash: async () => "done" }))).toBe("done");
-    expect(await stellarTxLanding(payment, lookups({ accountSeq: async () => 501n, rpcByHash: async () => "notFound" }))).toBe("never");
-    expect(
-      await stellarTxLanding(
-        payment,
-        lookups({
-          accountSeq: async () => 501n,
-          rpcByHash: async () => {
-            throw new Error("rpc down");
-          },
-        }),
-      ),
-    ).toBe("pending");
-  });
-
-  it("Horizon can't say: it throws, and nothing is decided", async () => {
+  it("RPC can't answer: pending; Horizon can't answer: it throws, and nothing is decided", async () => {
+    expect(await stellarTxLanding(payment, lookups({ rpcByHash: async () => Promise.reject(new Error("rpc down")) }))).toBe("pending");
+    expect(await stellarTxLanding(payment, lookups({ accountSeq: async () => Promise.reject(new Error("rpc down")) }))).toBe("pending");
     await expect(stellarTxLanding(payment, lookups({ byHash: async () => Promise.reject(new Error("503")) }))).rejects.toThrow("503");
   });
 });
