@@ -1,3 +1,4 @@
+import { explorerLink } from "./chains";
 import type { SuiNetwork } from "./sui-network";
 
 // Sui edition: turns a paid plan item's `references` (lib/pay.ts,
@@ -16,7 +17,8 @@ import type { SuiNetwork } from "./sui-network";
 //                                         deposit address itself isn't shown
 //   `txurl:<https url>`                  1Click's explorer link for the
 //                                         destination chain's transaction; shown
-//                                         as its link, and only if it is https
+//                                         as its link, only if it is https on a
+//                                         known explorer (lib/chains.ts)
 //   (no refs at all)                     the owner paid it outside Bursr
 
 export interface SuiWalletReceipt {
@@ -40,16 +42,6 @@ const ONECLICK_REF = "1click:";
 const TX_PREFIX = "tx:";
 const TX_URL_PREFIX = "txurl:";
 
-/** An https link, as given, or null: never any other scheme (no `javascript:` or `data:` link can reach the page). */
-function httpsLink(raw: string): string | null {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" && u.hostname ? u.href : null;
-  } catch {
-    return null;
-  }
-}
-
 // A Sui transaction digest: 32 bytes, base58-encoded (the base58 alphabet
 // drops 0, O, I and l), which comes out to 43 or 44 characters.
 const SUI_DIGEST = /^[1-9A-HJ-NP-Za-km-z]{43,44}$/;
@@ -72,7 +64,7 @@ export function suiReceipt(references: string[], network: Pick<SuiNetwork, "expl
   for (const ref of references) {
     if (ref.startsWith(ONECLICK_REF)) continue; // the deposit address itself: nothing to link to
     if (ref.startsWith(TX_URL_PREFIX)) {
-      if (!destinationUrl) destinationUrl = httpsLink(ref.slice(TX_URL_PREFIX.length));
+      if (!destinationUrl) destinationUrl = explorerLink(ref.slice(TX_URL_PREFIX.length));
       continue;
     }
 

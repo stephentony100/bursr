@@ -61,6 +61,7 @@ import {
   SuiSponsorBusy,
   walletCreatedToday,
   releaseFeeHoldsForTests,
+  SUI_FREEZES_EXEMPT_A_DAY,
   sweepIntoVault,
   checkBeforeSigning,
 } from "./sui";
@@ -1865,6 +1866,30 @@ describe("pausing payments is never refused for a fee allowance", () => {
       await recordSponsorSpend(A(), 3_000_000n, { hold: built.hold });
       expect(await ownerSpentToday(A())).toBe(603_000_000n);
       expect(await sponsorSpentEverywhereToday(A())).toBe(before + 3_000_000n);
+    });
+  });
+
+  it("only three of a business's pauses a (UTC) day skip the ceiling; later ones are held against it, never against the owner's pot", async () => {
+    await recordSponsorSpend(A(), 600_000_000n, { pot: "owner" });
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "1000" }, async () => {
+      for (let i = 0; i < SUI_FREEZES_EXEMPT_A_DAY; i++) {
+        const built = await buildOwnerFreezeSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() });
+        expect(built.hold.exempt).toBe(true);
+      }
+      const err = await buildOwnerFreezeSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+      expect(err).toBeInstanceOf(SuiSponsorBusy);
+      // Another business has its own three.
+      (await buildOwnerFreezeSponsored(ownerTx(), OWNER, B(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() })).hold.release();
+    });
+    // Within the ceiling, the fourth goes through past the owner's pot (600M of 500M), held in the ceiling only.
+    const fourth = await buildOwnerFreezeSponsored(ownerTx(), OWNER, A(), { client: fakeClient().client, sponsor: Ed25519Keypair.generate() });
+    expect(fourth.hold).toMatchObject({ mist: 3_900_000n, pot: "owner" });
+    expect(fourth.hold.exempt).toBeUndefined();
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: String((await sponsorSpentEverywhereToday(A())) + 3_900_000n) }, async () => {
+      // The fourth's hold fills the ceiling: nothing else fits until it is recorded or released.
+      await expect(ownerBudgetCheck(B(), 1n)).rejects.toBeInstanceOf(SuiSponsorBusy);
+      fourth.hold.release();
+      (await ownerBudgetCheck(B(), 1n)).release();
     });
   });
 

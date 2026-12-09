@@ -40,7 +40,7 @@ import { isSuiPracticeOrderId } from "../ramp";
 import { practiceLinqOutcome } from "../sui-practice";
 import { refusalForSuiVaultError, SUI_VAULT_ERRORS, suiPaymentKey, suiPersonKey, suiTzShifted } from "../sui-vault";
 import type { ActionRequest, Refusal } from "./evaluate";
-import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./types";
+import { AlreadyPausedError, type AccountStatus, type ActionOutcome, type AgentAccount, type Outcome } from "./types";
 
 // Live agent account on Sui (testnet): the business's Move vault
 // (contracts/bursr-sui-vault). The agent is the sender of vault::pay (an
@@ -178,15 +178,21 @@ export function oneClickOutcome(s: StatusResponse): Outcome {
       };
     }
     case "REFUNDED":
-      return { state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", ...deliveredTo };
+      return { state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", ...refundOf(s, "REFUNDED"), ...deliveredTo };
     case "FAILED":
       return { state: "failed", reason: "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet.", ...deliveredTo };
     // "Deposit below required amount": 1Click refunds it to refundTo, the vault.
     case "INCOMPLETE_DEPOSIT":
-      return { state: "refunded", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...deliveredTo };
+      return { state: "refunded", reason: "The exchange service got less than this payment needed, so it didn't go through. The money comes back to your Bursr wallet.", ...refundOf(s, "INCOMPLETE_DEPOSIT"), ...deliveredTo };
     default:
       return { state: "pending", reason: s.status, ...deliveredTo };
   }
+}
+
+/** What 1Click says it sent back (`swapDetails.refundedAmount`), only when it is a whole number above 0: the proof a re-pay needs. */
+function refundOf(s: StatusResponse, status: "REFUNDED" | "INCOMPLETE_DEPOSIT"): { refund?: { status: typeof status; amount: bigint } } {
+  const raw = s.swapDetails?.refundedAmount;
+  return raw !== undefined && /^\d{1,30}$/.test(raw) && BigInt(raw) > 0n ? { refund: { status, amount: BigInt(raw) } } : {};
 }
 
 /** The link as given when it is a well-formed https URL (no other scheme, so never a `javascript:` link), else null. */
@@ -311,12 +317,14 @@ export class SuiVaultAccount implements AgentAccount {
    * The agent's emergency stop: vault::freeze_payments<USDC>(vault), sent by the agent with Bursr's sponsor paying the
    * fee (the agent may freeze, never unfreeze: vault.move). Throws when it can't, or when the network didn't confirm it.
    * A safety action: never refused for the business's fee allowance or the sponsor's ceiling, but its spend is counted.
+   * A wallet that is paused already isn't paused again (AlreadyPausedError): that would only spend Bursr's fee.
    */
   async freezePayments(): Promise<void> {
     const db = this.cfg.db;
     if (!db) throw new Error(NO_RECORDS);
     const agent = this.agentKeypair();
     if (!agent) throw new Error(KEY_UNUSABLE);
+    if ((await readVault(this.cfg.vaultId, this.cfg.client ? { client: this.cfg.client } : {})).frozen) throw new AlreadyPausedError();
     const { packageId, usdcType } = suiNetwork();
     const tx = new Transaction();
     tx.moveCall({ target: `${packageId}::vault::freeze_payments`, typeArguments: [usdcType], arguments: [tx.object(this.cfg.vaultId)] });

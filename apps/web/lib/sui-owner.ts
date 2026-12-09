@@ -102,8 +102,9 @@ import {
   settleOwnerPays,
   type SuiOwnerPayKind,
 } from "./sui-owner-pay";
-import { checkSuiCrossQuote, isSuiOwnerCode, isSuiOwnerPayingCode, sameAddressOn, SUI_NEEDS_MEMO, SUI_QUOTE_MARGIN_MS, suiOwnerCode } from "./sui-route";
-import { liveQuoteFromSui, ONECLICK_MAINNET_ONLY, ONECLICK_REF, onSuiMainnet } from "./oneclick";
+import { ALREADY_PAUSED } from "./agent-account/types";
+import { checkSuiCrossQuote, isSuiOwnerCode, isSuiOwnerPayingCode, provenCrossRefund, sameAddressOn, SUI_NEEDS_MEMO, SUI_QUOTE_MARGIN_MS, suiOwnerCode } from "./sui-route";
+import { liveQuoteFromSui, ONECLICK_MAINNET_ONLY, onSuiMainnet } from "./oneclick";
 import { amountOutFor } from "./quotes";
 import { chainName } from "./tokens";
 import { checkNairaRate, formatNaira, nairaCeilingUnits, nairaQuote, nairaToUsdMicros, paysInNaira, rateWords, suiNairaRate } from "./naira-pay";
@@ -225,8 +226,13 @@ interface OwnerPay {
   attempts: number;
   /** pay_naira_owner: the naira order it pays (`to` is its deposit address), checked again right before sending (Linq is asked too). */
   naira?: { requestedAt: string; bankCode: string; accountNumber: string; linqOrderId: string | null };
-  /** pay_crosschain_owner: 1Click's quote it pays (`to` is its deposit address): its deadline, and who and what it delivers to. */
-  cross?: { deadline: string; recipient: string; assetId: string };
+  /**
+   * pay_crosschain_owner: 1Click's quote it pays (`to` is its deposit address): its deadline, who and what it delivers to,
+   * the week or month it marks, and whether the vault's mark on that period was proven to have come back.
+   */
+  cross?: { deadline: string; recipient: string; assetId: string; period: number; every: "week" | "month"; cameBack: boolean };
+  /** pay_order_owner: the week or month it marks on their standing order, checked again right before sending. */
+  order?: { period: number; every: "week" | "month" };
 }
 
 interface Pending {
@@ -574,7 +580,7 @@ async function payCalls(db: PrismaClient, tx: Transaction, vault: TransactionArg
   vaultCall(tx, "owner_pay_order", [vault, tx.object.clock(), key, person(tx, item.payeeId), tx.pure.u64(period), tx.pure.address(to), tx.pure.u64(amount)]);
   // A later period paid (the agent paid on, this one was missed): the owner may still pay this one.
   const note = order.paid && order.lastPeriod > period ? ` The wallet already shows a later ${every} paid; this pays this ${every} too.` : "";
-  return { ...base, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
+  return { ...base, order: { period, every }, summary: `${what} for ${periodWords(every, item.payPeriod!)} from your Bursr wallet.${note} ${FEE_WORDS}` };
 }
 
 /**
@@ -756,21 +762,21 @@ async function nairaPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
 const OWNER_CROSS_MAX_PCT = 10n;
 
 /**
- * Bursr's record that this period's earlier payment to them through 1Click came back (lib/pay.ts alreadyPaidForPeriod
- * reads the same): a refunded payment for that person and period, this item's own 1Click reference, or the mark it
- * was given the first time either was seen here (a claim clears the item's references, so the mark is what lasts).
+ * Proof that this period's earlier payment to them through 1Click came back (lib/sui-route.ts provenCrossRefund: 1Click
+ * said REFUNDED, or INCOMPLETE_DEPOSIT with what it sent back, recorded by lib/pay.ts refreshOne): on a refunded
+ * payment for that person and period, on this item's own references after its last 1Click payment, or the mark an
+ * earlier approval of this item left once it held the payment (a claim clears the item's references). FAILED, or a
+ * 1Click payment with no word of a refund, is never proof. Read only: the mark is written with the claim.
  */
 async function crossCameBack(db: PrismaClient, item: ItemRow): Promise<boolean> {
   if (crossCameBackMarked(item.quote)) return true;
-  const own = (JSON.parse(item.references) as string[]).some((r) => r.startsWith(ONECLICK_REF));
-  const refunded =
-    own ||
-    (item.payPeriod
-      ? (await db.planItem.count({ where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: "refunded", references: { contains: ONECLICK_REF } } })) > 0
-      : false);
-  if (!refunded) return false;
-  await db.planItem.updateMany({ where: { id: item.id, quote: item.quote }, data: { quote: withCrossCameBack(item.quote) } });
-  return true;
+  if (provenCrossRefund(JSON.parse(item.references) as string[])) return true;
+  if (!item.payPeriod) return false;
+  const refunded = await db.planItem.findMany({
+    where: { id: { not: item.id }, payeeId: item.payeeId, payPeriod: item.payPeriod, payStatus: "refunded" },
+    select: { references: true },
+  });
+  return refunded.some((r) => provenCrossRefund(JSON.parse(r.references) as string[]));
 }
 
 /**
@@ -805,7 +811,8 @@ async function crossPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   if (!order) throw new Error(`Your wallet doesn't have ${item.payeeName}'s regular pay yet. Confirm your changes first, then pay it.`);
   if (order.kind !== (every === "week" ? 0 : 1)) throw new Error(`${item.payeeName}'s regular pay on your wallet isn't paid by the ${every} any more. Confirm your changes first.`);
   // The vault shows exactly this period paid: only when that payment came back (refunded through 1Click) is it paid again.
-  if (order.paid && order.lastPeriod === period && !(await crossCameBack(db, item))) throw new Error(`Already paid for that ${every}.`);
+  const cameBack = order.paid && order.lastPeriod === period ? await crossCameBack(db, item) : false;
+  if (order.paid && order.lastPeriod === period && !cameBack) throw new Error(`Already paid for that ${every}.`);
 
   const usdc = suiUsdcToken();
   const amountOut = amountOutFor(BigInt(item.amountUsd), payout.token);
@@ -819,7 +826,12 @@ async function crossPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
   const verdict = checkSuiCrossQuote({ quote, payout, amountOut, max: bound, capUnits: bound, refundTo: vaultId, now });
   if (!verdict.ok) {
     if (verdict.kind === "over_max" || verdict.kind === "over_cap") {
-      throw new Error(`With the exchange fee this costs ${usdText(quote.amountIn)}, more than ${OWNER_CROSS_MAX_PCT}% over their pay, so nothing was sent. Try again later.`);
+      // Plainly not possible here (no "pay anyway"): Bursr never signs a price this far over their pay.
+      const pct = ((quote.amountIn - pay) * 100n + pay - 1n) / pay;
+      throw new Error(
+        `Paying them on their chain now costs ${usdText(quote.amountIn)}, ${pct}% more than their pay, because of the network's fee. ` +
+          `Bursr pays at most ${OWNER_CROSS_MAX_PCT}% more, so nothing was sent. Pay them another way, then mark it paid.`,
+      );
     }
     throw new Error(verdict.kind === "expired" ? "The exchange service's price ran out before it could be paid. Press Pay it yourself again." : verdict.reason);
   }
@@ -858,7 +870,7 @@ async function crossPayCalls(db: PrismaClient, tx: Transaction, vault: Transacti
     parkedRetryAt: item.retryAt,
     attempts: item.attempts,
     to,
-    cross: { deadline: quote.deadline, recipient: live.recipient, assetId: live.assetId },
+    cross: { deadline: quote.deadline, recipient: live.recipient, assetId: live.assetId, period, every, cameBack },
     live,
     summary:
       `Pay ${item.payeeName} ${formatUsd(BigInt(item.amountUsd))} in ${where} for ${periodWords(every, item.payPeriod!)}, through NEAR Intents: ` +
@@ -1121,7 +1133,16 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
   let pay:
-    | (Awaited<ReturnType<typeof payCalls>> & { naira?: OwnerPay["naira"]; cross?: OwnerPay["cross"]; live?: OwnerLiveQuote; setup?: boolean; businessId?: string; credit?: bigint; fee?: SuiFeeRecord })
+    | (Omit<Awaited<ReturnType<typeof payCalls>>, "order"> & {
+        order?: OwnerPay["order"];
+        naira?: OwnerPay["naira"];
+        cross?: OwnerPay["cross"];
+        live?: OwnerLiveQuote;
+        setup?: boolean;
+        businessId?: string;
+        credit?: bigint;
+        fee?: SuiFeeRecord;
+      })
     | null = null;
   let cash: Awaited<ReturnType<typeof cashOutCalls>> | null = null;
 
@@ -1171,6 +1192,9 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
     } else if (kind === "agent_freeze" || kind === "agent_unfreeze") {
       // Only the pause changes: the limits and people stay as last signed.
       const frozen = kind === "agent_freeze";
+      // Pausing a wallet the network shows paused already would only spend Bursr's fee (a pause is never refused for
+      // the allowance, so it must not be repeatable for nothing).
+      if (frozen && (await readVault(vaultId)).frozen) throw new Error(ALREADY_PAUSED);
       vaultCall(tx, frozen ? "freeze_payments" : "unfreeze_payments", [vault]);
       summary = `${frozen ? "Pause all payments from your Bursr wallet" : "Turn payments from your Bursr wallet back on"}. ${FEE_WORDS}`;
       Object.assign(entry, { policy: { ...record.policy, frozen } });
@@ -1273,7 +1297,8 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
       // Bursr's fee in this approval, kept with its naira order: recorded as paid (and credited back if it's refunded) once it goes out.
       if (pay.fee) await saveOwnerFee(db, pay.itemId, payingCode, pay.attempts, pay.fee);
       // The 1Click quote this approval pays, saved on the item under the owner's key before anything is sent.
-      if (pay.live && !(await saveOwnerLive(db, pay.itemId, payingCode, pay.live))) {
+      // The proven refund that allowed paying a marked week again goes with it (written only now, under this claim).
+      if (pay.live && !(await saveOwnerLive(db, pay.itemId, payingCode, pay.live, pay.cross?.cameBack === true))) {
         await releaseOwnerPay(db, pay.itemId, payingCode, { unsentOnly: true });
         throw new Error(NOT_WAITING);
       }
@@ -1285,6 +1310,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
         attempts: pay.attempts,
         ...(pay.naira ? { naira: pay.naira } : {}),
         ...(pay.cross ? { cross: pay.cross } : {}),
+        ...(pay.order ? { order: pay.order } : {}),
       };
     }
   } catch (e) {
@@ -1491,11 +1517,34 @@ async function readyToPay(db: PrismaClient, pay: OwnerPay): Promise<true | Error
   } catch (e) {
     problem = e instanceof Error ? e : new Error(String(e));
   }
+  // Again at sending: no twin paid or on its way meanwhile, and the week or month not marked on the vault since.
+  if (!problem) problem = await stillUnpaid(db, item, pay);
   if (problem) {
     await releaseOwnerPay(db, pay.itemId, pay.payingCode, { unsentOnly: true });
     return problem;
   }
   return (await markOwnerPaySending(db, pay.itemId, pay.payingCode, pay.ref)) ? true : new Error(TIMED_OUT);
+}
+
+/**
+ * Right before the owner's payment is sent: no other payment of it (a twin) was paid or set on its way meanwhile, and
+ * for regular pay the vault doesn't show that week or month newly paid (a marked period is paid again only when it was
+ * proven to have come back, as when prepared). The error to show, or null.
+ */
+async function stillUnpaid(db: PrismaClient, item: ItemRow, pay: OwnerPay): Promise<Error | null> {
+  const marks = pay.cross ?? (pay.order ? { ...pay.order, cameBack: false } : null);
+  try {
+    await assertNoTwin(db, item, !!marks);
+    if (!marks) return null;
+    const record = await getAccountRecord(db);
+    const chain = record ? await readVault(record.agentId) : null;
+    if (!chain?.ordersTable) return new Error("Bursr couldn't read your wallet's standing orders, so nothing was sent. Try again in a moment.");
+    const order = (await readVaultOrderRecords(chain.ordersTable, [item.payeeId]))[item.payeeId];
+    if (order?.paid && order.lastPeriod === marks.period && !marks.cameBack) return new Error(`Already paid for that ${marks.every}.`);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e : new Error(String(e));
+  }
 }
 
 /**
@@ -1522,11 +1571,12 @@ async function linqStillOpen(db: PrismaClient, item: ItemRow, pay: OwnerPay): Pr
 }
 
 /** The owner's 1Click quote on the item, only while this approval holds it (compare-and-set). False when it couldn't be saved. */
-async function saveOwnerLive(db: PrismaClient, itemId: string, payingCode: string, live: OwnerLiveQuote): Promise<boolean> {
+async function saveOwnerLive(db: PrismaClient, itemId: string, payingCode: string, live: OwnerLiveQuote, cameBack: boolean): Promise<boolean> {
   for (let i = 0; i < 5; i++) {
     const row = await db.planItem.findUnique({ where: { id: itemId } });
     if (!row || row.payStatus !== "paying" || row.payCode !== payingCode) return false;
-    const { count } = await db.planItem.updateMany({ where: { id: itemId, payStatus: "paying", payCode: payingCode, quote: row.quote }, data: { quote: withOwnerLive(row.quote, live) } });
+    const quote = withOwnerLive(cameBack ? withCrossCameBack(row.quote) : row.quote, live);
+    const { count } = await db.planItem.updateMany({ where: { id: itemId, payStatus: "paying", payCode: payingCode, quote: row.quote }, data: { quote } });
     if (count === 1) return true;
   }
   return false;

@@ -44,6 +44,7 @@ import { localDay, localHour } from "../schedule";
 import type { PrismaClient } from "../generated/prisma/client";
 import type { ActionRequest } from "./evaluate";
 import { httpsUrl, SuiVaultAccount } from "./sui";
+import { AlreadyPausedError } from "./types";
 import { agentAccount } from "../agent-account";
 import { sealGrant } from "../grant-store";
 import { createTestDb } from "../test-db";
@@ -729,7 +730,14 @@ describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit 
 
   it("REFUNDED is refunded: the money comes back to the vault (the sweep pulls it in)", async () => {
     h.getStatus.mockResolvedValue(status("REFUNDED", { refundedAmount: "50650000" }));
-    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({ state: "refunded", reason: "It didn't reach them, and the money came back to your Bursr wallet.", deliveredTo });
+    // What 1Click says it sent back is the proof a re-pay needs (lib/sui-route.ts provenCrossRefund).
+    expect((await account().outcome(`1click:${DEPOSIT}`)).refund).toEqual({ status: "REFUNDED", amount: 50_650_000n });
+    expect(await account().outcome(`1click:${DEPOSIT}`)).toEqual({
+      state: "refunded",
+      reason: "It didn't reach them, and the money came back to your Bursr wallet.",
+      refund: { status: "REFUNDED", amount: 50_650_000n },
+      deliveredTo,
+    });
   });
 
   it("FAILED is failed, plainly", async () => {
@@ -739,6 +747,19 @@ describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit 
       reason: "The exchange service couldn't deliver it. Any money it sends back goes straight into your Bursr wallet.",
       deliveredTo,
     });
+  });
+
+  it("a refund is proof only with an amount above 0; FAILED never carries one", async () => {
+    for (const refundedAmount of [undefined, "0", "-1", "1.5", "abc"]) {
+      h.getStatus.mockResolvedValue(status("REFUNDED", refundedAmount === undefined ? {} : { refundedAmount }));
+      expect((await account().outcome(`1click:${DEPOSIT}`)).refund).toBeUndefined();
+    }
+    h.getStatus.mockResolvedValue(status("INCOMPLETE_DEPOSIT", { refundedAmount: "3000000" }));
+    expect((await account().outcome(`1click:${DEPOSIT}`)).refund).toEqual({ status: "INCOMPLETE_DEPOSIT", amount: 3_000_000n });
+    h.getStatus.mockResolvedValue(status("FAILED", { refundedAmount: "50650000" }));
+    const failed = await account().outcome(`1click:${DEPOSIT}`);
+    expect(failed.state).toBe("failed");
+    expect(failed.refund).toBeUndefined();
   });
 
   it("INCOMPLETE_DEPOSIT is refunded: 1Click sends a short deposit back to the vault", async () => {
@@ -768,6 +789,23 @@ describe("SuiVaultAccount.outcome for a payment through 1Click (1click:<deposit 
 
 describe("SuiVaultAccount.freezePayments: the agent pauses the wallet (it can never unpause)", () => {
   beforeEach(seedBusiness);
+  beforeEach(() => h.readVault.mockResolvedValue(fixtureVault()));
+
+  it("a wallet already paused isn't paused again (it would only spend Bursr's fee): AlreadyPausedError, nothing built or signed", async () => {
+    h.readVault.mockResolvedValue(fixtureVault({ frozen: true }));
+    const { client, calls } = fakeClient();
+    const sign = vi.spyOn(sponsorKey, "signTransaction");
+    try {
+      const err = await payingAccount({ client }).freezePayments().catch((e) => e);
+      expect(err).toBeInstanceOf(AlreadyPausedError);
+      expect(err.message).toBe("Payments are already paused.");
+      expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+      expect(sign).not.toHaveBeenCalled();
+      expect(await sponsorSpentToday(BIZ())).toBe(0n);
+    } finally {
+      sign.mockRestore();
+    }
+  });
 
   it("sends vault::freeze_payments(vault) with the agent as sender and Bursr's sponsor paying the fee", async () => {
     const { client, calls } = fakeClient();
@@ -1042,6 +1080,7 @@ describe("SuiVaultAccount: a chain-check refusal is never booked as sent", () =>
   });
 
   it("the emergency freeze refuses the same way: throws, nothing sent, no fee counted", async () => {
+    h.readVault.mockResolvedValue(fixtureVault());
     const node = switchingNode(sponsorKey, MAINNET);
     try {
       await expect(payingAccount({ client: node.client }).freezePayments()).rejects.toBeInstanceOf(SuiWrongChain);

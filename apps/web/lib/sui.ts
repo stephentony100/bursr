@@ -141,7 +141,7 @@ interface SponsorRules extends SponsorOption {
    * limit; held until recordSponsorSpend. `exempt` (pausing payments only: callers force onlyCalls to freeze_payments)
    * checks and holds nothing, but its spend is still recorded through the returned hold.
    */
-  feeBudget?: { db: PrismaClient; pot: FeePot; exempt?: true };
+  feeBudget?: { db: PrismaClient; pot: FeePot; exempt?: "always" | "daily" };
 }
 
 async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
@@ -624,7 +624,13 @@ async function buildAndSponsor(
   // The fee comes out of the business's daily allowance for this pot and the sponsor's ceiling: held now, so two
   // transactions can't both take the last of it. Pausing payments is exempt (nothing held, its spend still recorded).
   if (feeBudget?.exempt && !(onlyCalls?.length === 1 && onlyCalls[0] === FREEZE_CALL)) throw new Error("Only pausing payments is exempt from the fee allowance.");
-  const hold = feeBudget ? await (feeBudget.exempt ? exemptHold(feeBudget.db, feeBudget.pot, new Date()) : budgetCheck(feeBudget.db, feeBudget.pot, estimate, new Date())) : undefined;
+  const hold = !feeBudget
+    ? undefined
+    : feeBudget.exempt === "always"
+      ? await exemptHold(feeBudget.db, feeBudget.pot, new Date())
+      : feeBudget.exempt === "daily"
+        ? await dailyExemptHold(feeBudget.db, feeBudget.pot, estimate, new Date())
+        : await budgetCheck(feeBudget.db, feeBudget.pot, estimate, new Date());
   try {
     const { signature } = await sponsor.signTransaction(bytes);
     const digest = await Transaction.from(bytes).getDigest();
@@ -668,12 +674,15 @@ export async function buildSponsored(tx: Transaction, sender: string, db: Prisma
 }
 
 /**
- * The owner pausing payments: only vault::freeze_payments on USDC, never refused for an allowance or the sponsor's
- * ceiling (a safety action); what it cost still counts in the owner's pot when recorded with its hold.
+ * The owner pausing payments: only vault::freeze_payments on USDC, never refused for the owner's allowance (a safety
+ * action). The first SUI_FREEZES_EXEMPT_A_DAY of a business's (UTC) day skip the sponsor's ceiling too; after them a
+ * pause is held against the ceiling like any approval (SuiSponsorBusy past it), so pausing can't drain the sponsor.
+ * What it cost still counts in the owner's pot when recorded with its hold. (lib/sui-owner.ts refuses a pause of a
+ * wallet already paused.)
  */
 export async function buildOwnerFreezeSponsored(tx: Transaction, sender: string, db: PrismaClient, options: SponsorOption = {}): Promise<SuiSponsored & { hold: SuiFeeHold }> {
   const sponsor = sponsorFor(sender, options);
-  return withHold(await buildAndSponsor(tx, sender, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "owner", exempt: true } }));
+  return withHold(await buildAndSponsor(tx, sender, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "owner", exempt: "daily" } }));
 }
 
 function withHold(built: SuiSponsored): SuiSponsored & { hold: SuiFeeHold } {
@@ -703,7 +712,8 @@ export async function buildAgentSponsored(
 
 /**
  * The agent's emergency stop: only vault::freeze_payments on USDC, never refused for its allowance or the sponsor's
- * ceiling (a safety action); what it cost still counts in the agent's pot when recorded with its hold.
+ * ceiling (a safety action); what it cost still counts in the agent's pot when recorded with its hold. It can't repeat
+ * for nothing: lib/agent-account/sui.ts freezePayments refuses a wallet already paused before building.
  */
 export async function buildAgentFreezeSponsored(
   tx: Transaction,
@@ -712,7 +722,7 @@ export async function buildAgentFreezeSponsored(
   options: SponsorOption = {},
 ): Promise<SuiSponsored & { hold: SuiFeeHold }> {
   const sponsor = sponsorFor(agentAddress, options);
-  return withHold(await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "fees", exempt: true } }));
+  return withHold(await buildAndSponsor(tx, agentAddress, { client: options.client, sponsor, onlyCalls: [FREEZE_CALL], feeBudget: { db, pot: "fees", exempt: "always" } }));
 }
 
 /**
@@ -1841,8 +1851,8 @@ function heldFor(key: string): bigint {
   return sum;
 }
 
-function addHold(businessId: string, pot: FeePot, day: string, globalDay: string, mist: bigint): SuiFeeHold {
-  const keys = [holdKey(businessId, pot, day), globalHoldKey(globalDay)];
+function addHold(businessId: string, pot: FeePot, day: string, globalDay: string, mist: bigint, { inPot = true }: { inPot?: boolean } = {}): SuiFeeHold {
+  const keys = inPot ? [holdKey(businessId, pot, day), globalHoldKey(globalDay)] : [globalHoldKey(globalDay)];
   const hold: SuiFeeHold = {
     businessId,
     day,
@@ -1888,6 +1898,43 @@ async function budgetCheck(db: PrismaClient, pot: FeePot, estimateMist: bigint, 
       const ceiling = dailySponsorCeiling();
       if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
       return addHold(businessId, pot, day, globalDay, estimateMist);
+    });
+  });
+}
+
+/** How many of a business's pauses a (UTC) day skip the sponsor's ceiling; later ones are held against it. */
+export const SUI_FREEZES_EXEMPT_A_DAY = 3;
+/** Per business (lib/tenant.ts), per UTC day: how many pauses were let past the ceiling. */
+const FREEZE_EXEMPT_KEY = "sui_freeze_exempt:";
+
+/**
+ * The owner's pause: never checked against the business's pot. The first SUI_FREEZES_EXEMPT_A_DAY of the UTC day skip
+ * the ceiling as well (counted with a compare-and-set); any later one is held against the ceiling only.
+ */
+async function dailyExemptHold(db: PrismaClient, pot: FeePot, estimateMist: bigint, now: Date): Promise<SuiFeeHold> {
+  const { businessId, day } = await feeDay(db, now);
+  const globalDay = utcDay(now);
+  const key = `${FREEZE_EXEMPT_KEY}${globalDay}`;
+  return withFeeLock(businessId, async () => {
+    for (let i = 0; i < 50; i++) {
+      const row = await db.setting.findUnique({ where: { key } });
+      const used = row && /^\d+$/.test(row.value) ? Number(row.value) : 0;
+      if (used >= SUI_FREEZES_EXEMPT_A_DAY) break;
+      const value = String(used + 1);
+      if (!row) {
+        try {
+          await db.setting.create({ data: { key, value } });
+        } catch {
+          continue; // made meanwhile: read it again
+        }
+      } else if ((await db.setting.updateMany({ where: { key, value: row.value }, data: { value } })).count !== 1) continue;
+      return { businessId, day, globalDay, mist: 0n, pot, exempt: true as const, release() {} };
+    }
+    return withFeeLock(GLOBAL, async () => {
+      const all = (await readGlobalSpent(db, globalDay)) + heldFor(globalHoldKey(globalDay));
+      const ceiling = dailySponsorCeiling();
+      if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
+      return addHold(businessId, pot, day, globalDay, estimateMist, { inPot: false });
     });
   });
 }

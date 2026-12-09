@@ -934,6 +934,35 @@ describe("Bursr's daily network-fee allowance for the owner's approvals", () => 
   });
 });
 
+describe("pausing can't be used to drain Bursr's fees", () => {
+  afterEach(() => {
+    delete process.env.SUI_DAILY_SPONSOR_CEILING;
+    delete process.env.SUI_DAILY_OWNER_FEE_BUDGET;
+  });
+
+  it("a wallet already paused isn't paused again: refused before anything is built", async () => {
+    await withVault();
+    await confirm("agent_freeze");
+    expect(h.chain.frozen).toBe(true);
+    await expect(prepareSuiOwnerTx(t.db, owner, "agent_freeze")).rejects.toThrow("Payments are already paused.");
+  });
+
+  it("three pauses a day skip Bursr's ceiling; a fourth is held against it like any approval (never the owner's own allowance)", async () => {
+    await withVault();
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = "1000";
+    process.env.SUI_DAILY_SPONSOR_CEILING = "1000";
+    for (let i = 0; i < 3; i++) {
+      await confirm("agent_freeze");
+      await confirm("agent_unfreeze").catch(() => undefined); // over the owner's allowance: the vault stays paused
+      h.chain.frozen = false; // the owner turned it back on (some other day's allowance)
+    }
+    await expect(prepareSuiOwnerTx(t.db, owner, "agent_freeze")).rejects.toThrow("Bursr is busy. Try again later.");
+    // Within the ceiling, a fourth goes through even past the owner's own allowance.
+    process.env.SUI_DAILY_SPONSOR_CEILING = "5000000000";
+    await expect(prepareSuiOwnerTx(t.db, owner, "agent_freeze")).resolves.toMatchObject({ kind: "agent_freeze" });
+  });
+});
+
 describe("one new wallet a day per sign-in", () => {
   it("a sign-in that already created a wallet today is told so before signing anything", async () => {
     await claimWalletCreation(t.db, OWNER, "an-earlier-setup");
@@ -1123,6 +1152,15 @@ describe("pay it yourself", () => {
 
     // Marked as being paid by the owner, so the agent's loop skips it.
     expect(await row(item.id)).toMatchObject({ payStatus: "paying", payCode: expect.stringMatching(/^owner_paying:past\|/), references: "[]" });
+  });
+
+  it("pay_order_owner: the vault showing that week paid by the time it is sent sends nothing", async () => {
+    const item = await parked();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_order_owner", { itemId: item.id });
+    h.chain.orders[ids.ada] = { kind: 0, max: 200_000_000n, paid: true, lastPeriod: week(LAST_WEEK) };
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow("Already paid for that week.");
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
   });
 
   it("a used key (5) while the network builds it: an earlier approval went through, so it's recorded as paid, once", async () => {
@@ -2452,8 +2490,9 @@ describe("pay it yourself on another chain (a week that came back through 1Click
         payCode: "owner:past",
         payReason: CAME_BACK,
         attempts: 1,
-        // Its own earlier try through 1Click (refunded, then tried again: lib/pay.ts alreadyPaidForPeriod parked it).
-        references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`, "tx:refund"]),
+        // Its own earlier try through 1Click, which 1Click said was REFUNDED with an amount (lib/pay.ts refreshOne), then
+        // tried again: lib/pay.ts alreadyPaidForPeriod parked it.
+        references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`, "refund:REFUNDED:50650000"]),
         ...over,
       },
     });
@@ -2531,7 +2570,7 @@ describe("pay it yourself on another chain (a week that came back through 1Click
       [quote({ depositMemo: "42" }), /can't pay/],
       [quote({ depositAddress: "not-a-sui-address" }), /can't pay/],
       [quote({ deadline: new Date(WED.getTime() + 60_000).toISOString() }), /ran out/],
-      [quote({ amountIn: 56_000_000n }), /more than 10% over their pay/],
+      [quote({ amountIn: 56_000_000n }), /now costs \$56\.00, 12% more than their pay, because of the network's fee\. Bursr pays at most 10% more, so nothing was sent\./],
       [{ ok: false, reason: "No price quote: 503" }, /couldn't give a price just now/],
     ];
     for (const [answer, words] of cases) {
@@ -2547,9 +2586,9 @@ describe("pay it yourself on another chain (a week that came back through 1Click
     // No 1Click try on this item and nothing refunded for the week: refused.
     const plain = await cameBack({ references: "[]", payReason: "This week has passed, so the agent can't pay it. Pay it yourself." });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: plain.id })).rejects.toThrow("Already paid for that week.");
-    // A refunded payment for that week (another item, a twin that came back) is the record: it never blocks.
+    // A refunded payment for that week with no amount 1Click said it sent back is no proof.
     const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
-    await t.db.planItem.create({
+    const twin = await t.db.planItem.create({
       data: {
         planId: plan.id,
         kind: "wages",
@@ -2564,7 +2603,40 @@ describe("pay it yourself on another chain (a week that came back through 1Click
         references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`]),
       },
     });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: plain.id })).rejects.toThrow("Already paid for that week.");
+    // With 1Click's REFUNDED and its amount, it is the record: the refunded twin never blocks.
+    await t.db.planItem.update({ where: { id: twin.id }, data: { references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`, "refund:REFUNDED:50650000"]) } });
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: plain.id })).resolves.toMatchObject({ kind: "pay_crosschain_owner" });
+  });
+
+  it("FAILED is never proof: its own 1Click payment that failed (no refund recorded) can't be paid again", async () => {
+    const failed = await cameBack({ references: JSON.stringify([`${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`]) });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: failed.id })).rejects.toThrow("Already paid for that week.");
+    // Nor a refund recorded before its last 1Click payment.
+    await t.db.planItem.delete({ where: { id: failed.id } });
+    const older = await cameBack({ references: JSON.stringify(["refund:REFUNDED:5", `${DIGEST}@9`, `1click:0x${"ab".repeat(32)}`]) });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: older.id })).rejects.toThrow("Already paid for that week.");
+    expect(oc.liveQuote).not.toHaveBeenCalled();
+  });
+
+  it("the came-back mark is written only with the claim, never by an approval that didn't get that far", async () => {
+    const item = await cameBack();
+    oc.liveQuote.mockResolvedValueOnce({ ok: false, reason: "No price quote: 503" });
+    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow();
+    expect((await row(item.id)).quote ?? "").not.toContain("crossCameBack");
+  });
+
+  it("right before sending: a twin paid meanwhile, or the vault showing the week newly paid, sends nothing", async () => {
+    const item = await cameBack();
+    const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
+    const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
+    const twin = await t.db.planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: tunde, payeeName: "Tunde", forWhat: "Weekly pay", amountUsd: usd(50), payout: JSON.stringify(onTron()), placement: "in", payPeriod: THIS_WEEK, payStatus: "sent", references: "[]" },
+    });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) })).rejects.toThrow("Already paid for that week.");
+    expect(h.executeSigned).not.toHaveBeenCalled();
+    expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past" });
+    await t.db.planItem.delete({ where: { id: twin.id } });
   });
 
   it("the record that it came back outlives a cancelled approval (a claim clears the item's references)", async () => {

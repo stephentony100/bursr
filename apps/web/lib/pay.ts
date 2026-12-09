@@ -1,7 +1,8 @@
 import { isLiveBackend } from "./agent-account/types";
 import { hasUsdcTrustline } from "./stellar";
 import { agentAccount, type ActionOutcome, type AgentAccount } from "./agent-account";
-import type { Outcome } from "./agent-account/types";
+import { AlreadyPausedError, type Outcome } from "./agent-account/types";
+import { explorerLink } from "./chains";
 import { readEnv } from "./env";
 import { isOnPayoutHold, samePayout, type Payee, type Payout, type Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
@@ -27,9 +28,13 @@ import {
   suiOwnerCode,
   suiPastReason,
   suiRoute,
+  provenCrossRefund,
+  REFUND_REF,
+  refundRef,
   type SuiOwnerKind,
   type SuiRoute,
 } from "./sui-route";
+import { ownerPayKey, savedOwnerLive } from "./sui-owner-pay";
 import { maybeSignedSuiState, signedSuiState, suiPayees } from "./sui-state";
 import { isRateLimited, LinqError } from "./linq";
 import { formatNaira, nairaRateCardText, nairaToUsdMicros } from "./naira-pay";
@@ -298,8 +303,15 @@ export async function settleLandedTry(
   // deposit address. That key can only have been used if its quote was saved first (payItem saves before paying).
   const crossKey = stepKey(item.id, row.attempts, CROSS_CHAIN_STEP);
   const live = savedLiveQuote(row.quote, crossKey);
-  const steps: { key: string; live: LiveSuiQuote | null; naira?: LinqOrderSaved | null }[] = [{ key: stepKey(item.id, row.attempts, "withdraw"), live: null }];
+  const steps: { key: string; live: PaidQuote | null; naira?: LinqOrderSaved | null }[] = [{ key: stepKey(item.id, row.attempts, "withdraw"), live: null }];
   if (live) steps.push({ key: crossKey, live });
+  // The owner's own payment of it ("Pay it yourself", lib/sui-owner.ts), asked when the owner presses "Try again": a
+  // payment the owner paid (and that later failed on its way) is never paid a second time by the agent.
+  if (always) {
+    const ownerKey = ownerPayKey(item.id, row.attempts);
+    const ownerLive = savedOwnerLive(row.quote, ownerKey);
+    steps.push({ key: ownerKey, live: ownerLive ? { amountIn: BigInt(ownerLive.amountIn), raw: ownerLive.raw as LiveSuiQuote["raw"], depositAddress: ownerLive.depositAddress } : null });
+  }
   // Regular naira pay: the payment to the naira order's deposit address. Its key can only have been used if its order
   // was saved first (payNaira saves before paying).
   const nairaKey = stepKey(item.id, row.attempts, NAIRA_STEP);
@@ -349,12 +361,15 @@ export async function holdSuiItem(
  * An earlier try that looked unclear went through: recorded as sent, and followed like any other (refreshLivePayments).
  * Through 1Click, `references` ends with its deposit address, so the delivery is followed, not just the vault's payment.
  */
+/** What markPaidEarlier needs of a quote that was paid: its price, the whole answer, and where it was paid. */
+type PaidQuote = Pick<LiveSuiQuote, "amountIn" | "raw" | "depositAddress">;
+
 async function markPaidEarlier(
   db: PrismaClient,
   item: ItemWords & Pick<PlanItemView, "payout">,
   references: string[],
   now: Date,
-  live: LiveSuiQuote | null = null,
+  live: PaidQuote | null = null,
   naira: (Pick<LinqOrderSaved, "id" | "ngnKobo"> & { usdcUnits: string | null }) | null = null,
   account: AgentAccount | null = null,
 ): Promise<"sent"> {
@@ -1114,13 +1129,27 @@ async function alreadyPaidForPeriod(
     // counts that week as paid, so the agent can't pay it again. The owner can: "Pay it yourself" gets a fresh, checked
     // quote and pays it with owner_pay_order, which takes a marked period from the owner (lib/sui-owner.ts
     // pay_crosschain_owner; for naira, pay_naira_owner).
-    const cameBack = item.payPeriod
-      ? await db.planItem.findFirst({
-          where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id, references: { contains: ONECLICK_REF } }, { id: item.id, references: { contains: LINQ_REF } }] },
-          select: { id: true },
+    // Through 1Click, only a proven refund counts (lib/sui-route.ts provenCrossRefund: REFUNDED, or INCOMPLETE_DEPOSIT with
+    // what it sent back); FAILED, or a 1Click payment with no word of a refund, never does.
+    const tried = item.payPeriod
+      ? await db.planItem.findMany({
+          where: { payeeId: item.payeeId, payPeriod: item.payPeriod, OR: [{ payStatus: "refunded" }, { id: item.id }] },
+          select: { id: true, payStatus: true, references: true },
         })
-      : null;
-    if (cameBack) {
+      : [];
+    const refsOf = (r: { references: string }) => JSON.parse(r.references) as string[];
+    const crossBack = tried.some((r) => provenCrossRefund(refsOf(r)));
+    const nairaBack = tried.some((r) => (r.payStatus === "refunded" || r.id === item.id) && refsOf(r).some((x) => x.startsWith(LINQ_REF)));
+    const crossUnproven = !crossBack && tried.some((r) => refsOf(r).some((x) => x.startsWith(ONECLICK_REF)));
+    if (crossUnproven) {
+      return waitForOwner(
+        db,
+        item,
+        "past",
+        `This ${period}'s payment went to the exchange service, and it hasn't confirmed the money came back, so it isn't paid again. Check with the person, or mark it paid another way.`,
+      );
+    }
+    if (crossBack || nairaBack) {
       return waitForOwner(
         db,
         item,
@@ -1194,7 +1223,7 @@ export async function refreshLivePayments(db: PrismaClient, account: AgentAccoun
 /** Where one sent payment stands now, recorded on it (refreshLivePayments). Throws when the account can't be read. */
 async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<ReturnType<PrismaClient["planItem"]["findMany"]>>[number]) {
   const refs = JSON.parse(i.references) as string[];
-  const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith(TX_REF) && !r.startsWith(TX_URL_REF));
+  const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith(TX_REF) && !r.startsWith(TX_URL_REF) && !r.startsWith(REFUND_REF));
   const last = ids.at(-1);
   if (!last) return;
   let o: Outcome;
@@ -1230,6 +1259,10 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
   }
   // A naira payout that came back: Bursr's fee on it becomes credit on the next payout (once).
   if (next === "refunded" && last.startsWith(LINQ_REF) && (await creditSuiPayoutFee(db, i))) payReason = `${payReason ?? ""} ${FEE_CREDITED}`.trim();
+  // Through 1Click, what it says it sent back is kept as the proof a re-pay of this week needs (lib/sui-route.ts
+  // provenCrossRefund). Only REFUNDED, or INCOMPLETE_DEPOSIT with an amount sent back: FAILED never is.
+  const chain = (JSON.parse(i.payout) as Payout | null)?.token.chain;
+  const proof = next === "refunded" && last.startsWith(ONECLICK_REF) && o.refund ? [refundRef(o.refund.status, o.refund.amount)] : [];
   await db.planItem.update({
     where: { id: i.id },
     data: {
@@ -1237,17 +1270,21 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
       payReason,
       networkFee,
       amountReceived: o.amountOut !== undefined ? o.amountOut.toString() : i.amountReceived,
-      references: JSON.stringify(withTxRefs(refs, o)),
+      references: JSON.stringify([...withTxRefs(refs, o, chain), ...proof]),
     },
   });
 }
 
-/** The payee-side transaction as references: `tx:<hash>`, and its explorer link `txurl:<https url>` when 1Click gave one. */
+/**
+ * The payee-side transaction as references: `tx:<hash>`, and its explorer link `txurl:<url>` when 1Click gave one that
+ * is https on that chain's own explorer (lib/chains.ts CHAIN_EXPLORERS): never an arbitrary host.
+ */
 const TX_REF = "tx:";
 export const TX_URL_REF = "txurl:";
-function withTxRefs(refs: string[], o: Pick<Outcome, "txHash" | "txUrl">): string[] {
+function withTxRefs(refs: string[], o: Pick<Outcome, "txHash" | "txUrl">, chain: string | undefined): string[] {
   if (!o.txHash) return refs;
-  return [...refs, `${TX_REF}${o.txHash}`, ...(o.txUrl && o.txUrl.startsWith("https://") ? [`${TX_URL_REF}${o.txUrl}`] : [])];
+  const url = chain ? explorerLink(o.txUrl, chain) : null;
+  return [...refs, `${TX_REF}${o.txHash}`, ...(url ? [`${TX_URL_REF}${url}`] : [])];
 }
 
 /** PlanItem.payCode of a payment 1Click delivered somewhere other than the saved details (lib/agent/engine.ts says it its own way). */
@@ -1261,7 +1298,7 @@ export const DELIVERY_MISMATCH = "delivery_mismatch";
 async function stopForDeliveryMismatch(
   db: PrismaClient,
   account: AgentAccount,
-  item: { id: string; payeeName: string; forWhat: string },
+  item: { id: string; payeeName: string; forWhat: string; payout: string },
   refs: string[],
   o: Outcome,
 ): Promise<void> {
@@ -1272,7 +1309,7 @@ async function stopForDeliveryMismatch(
       payCode: DELIVERY_MISMATCH,
       payReason: `The exchange service sent this to different details than the ones saved for ${item.payeeName}. I paused all payments.`,
       retryAt: null,
-      references: JSON.stringify(withTxRefs(refs, o)),
+      references: JSON.stringify(withTxRefs(refs, o, (JSON.parse(item.payout) as Payout | null)?.token.chain)),
     },
   });
   let walletFrozen = false;
@@ -1281,7 +1318,9 @@ async function stopForDeliveryMismatch(
       await account.freezePayments();
       walletFrozen = true;
     } catch (e) {
-      console.error("[bursar] the agent couldn't pause the wallet:", e instanceof Error ? e.message : String(e));
+      // Paused already (the owner, or an earlier stop): nothing more to do on the wallet.
+      if (e instanceof AlreadyPausedError) walletFrozen = true;
+      else console.error("[bursar] the agent couldn't pause the wallet:", e instanceof Error ? e.message : String(e));
     }
   }
   const business = await getBusiness(db);

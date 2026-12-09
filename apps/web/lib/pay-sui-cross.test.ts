@@ -35,6 +35,10 @@ import { getBusiness } from "./store";
 import { createTestDb } from "./test-db";
 import { rules, usd, USDT_TRON } from "./test-fixtures";
 import { runAgent } from "./agent/engine";
+import { telegramOwnerSession } from "./owner";
+import { retryPayment } from "./owner-actions";
+import { ownerPayKey } from "./sui-owner-pay";
+import { suiPaymentKey } from "./sui-vault";
 
 const t = createTestDb();
 afterAll(() => t.close());
@@ -188,18 +192,28 @@ describe("payItem, Sui edition: someone on another chain (mainnet)", () => {
 
     it("this payment's own earlier try went through 1Click and came back: the owner is told why, plainly", async () => {
       const item = await tundeItem();
-      // Its first try was refunded; the owner asked to try again (lib/owner-actions.ts retryPayment keeps its references).
-      await t.db.planItem.update({ where: { id: item.id }, data: { attempts: 1, references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`]) } });
+      // Its first try was refunded (1Click said REFUNDED with an amount); the owner asked to try again (retryPayment keeps its references).
+      await t.db.planItem.update({ where: { id: item.id }, data: { attempts: 1, references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "refund:REFUNDED:50650000"]) } });
       expect(await payItem(t.db, periodPaid().account, await view(item.id), noQuote, WED)).toBe("waiting");
       expect(await row(item.id)).toMatchObject({ payStatus: "waiting", payCode: "owner:past", payReason: REFUNDED_WEEK });
     });
 
     it("another payment for the same week came back refunded: the same words", async () => {
       const refunded = await tundeItem();
-      await t.db.planItem.update({ where: { id: refunded.id }, data: { payStatus: "refunded", references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`]) } });
+      await t.db.planItem.update({ where: { id: refunded.id }, data: { payStatus: "refunded", references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "refund:REFUNDED:50650000"]) } });
       const item = await tundeItem();
       expect(await payItem(t.db, periodPaid().account, item, noQuote, WED)).toBe("waiting");
       expect(await row(item.id)).toMatchObject({ payCode: "owner:past", payReason: REFUNDED_WEEK });
+    });
+
+    it("a 1Click payment with no proof it came back (FAILED, or REFUNDED with no amount) is never said to have come back", async () => {
+      const UNPROVEN = "This week's payment went to the exchange service, and it hasn't confirmed the money came back, so it isn't paid again. Check with the person, or mark it paid another way.";
+      for (const refs of [[`${DIGEST}@812`, `1click:${DEPOSIT}`], [`${DIGEST}@812`, `1click:${DEPOSIT}`, "refund:REFUNDED:0"], ["refund:REFUNDED:5", `${DIGEST}@812`, `1click:${DEPOSIT}`]]) {
+        const item = await tundeItem();
+        await t.db.planItem.update({ where: { id: item.id }, data: { attempts: 1, references: JSON.stringify(refs) } });
+        expect(await payItem(t.db, periodPaid().account, await view(item.id), noQuote, WED)).toBe("waiting");
+        expect(await row(item.id)).toMatchObject({ payCode: "owner:past", payReason: UNPROVEN });
+      }
     });
   });
 
@@ -421,6 +435,33 @@ describe("following a payment through 1Click (refreshLivePayments)", () => {
     expect(outcome.mock.calls.map((c) => c[0])).toEqual([`${DIGEST}@812`, `1click:${DEPOSIT}`]);
   });
 
+  it("REFUNDED with an amount: refunded, with 1Click's word of what came back kept as the proof a re-pay needs", async () => {
+    const item = await sentItem();
+    const { account, outcome } = fakeAccount();
+    outcome.mockImplementation(answers({ state: "done", txHash: DIGEST }, { state: "refunded", reason: "back", refund: { status: "REFUNDED", amount: 50_650_000n }, deliveredTo: there }));
+    await refreshLivePayments(t.db, account);
+    expect(await row(item.id)).toMatchObject({ payStatus: "refunded", references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "refund:REFUNDED:50650000"]) });
+  });
+
+  it("FAILED, or a refund with no amount: no proof is kept", async () => {
+    for (const o of [{ state: "failed", reason: "no" }, { state: "refunded", reason: "back" }] as Outcome[]) {
+      const item = await sentItem();
+      const { account, outcome } = fakeAccount();
+      outcome.mockImplementation(answers({ state: "done", txHash: DIGEST }, { ...o, deliveredTo: there }));
+      await refreshLivePayments(t.db, account);
+      expect((await row(item.id)).references).not.toContain("refund:");
+      h.liveQuote.mockResolvedValue(liveQuote({ depositAddress: DEPOSIT_2 }));
+    }
+  });
+
+  it("a destination link on another host than the chain's explorer is never kept", async () => {
+    const item = await sentItem();
+    const { account, outcome } = fakeAccount();
+    outcome.mockImplementation(answers({ state: "done", txHash: DIGEST }, { state: "done", txHash: "tronhash", txUrl: "https://tronscan.org.evil.example/x", amountOut: 50_000_000n, deliveredTo: there }));
+    await refreshLivePayments(t.db, account);
+    expect(await row(item.id)).toMatchObject({ references: JSON.stringify([`${DIGEST}@812`, `1click:${DEPOSIT}`, "tx:tronhash"]) });
+  });
+
   it("a destination link that isn't https is never kept", async () => {
     const item = await sentItem();
     const { account, outcome } = fakeAccount();
@@ -517,5 +558,26 @@ describe("the agent's run after a delivery to the wrong details", () => {
     expect(fake.execute).not.toHaveBeenCalled();
     expect((await t.db.planItem.findFirstOrThrow({ where: { payeeId: "p_ben" } })).payStatus).toBe("planned");
     expect(await t.db.auditEvent.count({ where: { kind: "payment_failed" } })).toBe(0);
+  });
+});
+
+describe("the owner paid it on another chain, it FAILED, then they press Try again", () => {
+  it("the owner's key is asked too: it was used, so it is never paid a second time (marked sent under that key, not planned)", async () => {
+    const owner = telegramOwnerSession(`sui:${OWNER}`);
+    const item = await tundeItem();
+    const ownerRef = `already-paid:${Buffer.from(suiPaymentKey(ownerPayKey(item.id, 0))).toString("hex")}`;
+    await t.db.planItem.update({
+      where: { id: item.id },
+      data: { payStatus: "failed", payReason: "The exchange service couldn't deliver it.", references: JSON.stringify([DIGEST, `1click:${DEPOSIT}`]) },
+    });
+    const { account, alreadyPaid, execute } = fakeAccount();
+    alreadyPaid.mockImplementation(async (key) => (key === ownerPayKey(item.id, 0) ? ownerRef : null));
+    await retryPayment(t.db, owner, item.id, undefined, { account });
+    expect(alreadyPaid).toHaveBeenCalledWith(ownerPayKey(item.id, 0));
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", attempts: 0, references: JSON.stringify([ownerRef]) });
+    expect(execute).not.toHaveBeenCalled();
+    // The agent never pays it: it isn't planned or waiting.
+    expect(await payItem(t.db, account, await view(item.id), noQuote, WED)).toBe("sent");
+    expect(execute).not.toHaveBeenCalled();
   });
 });

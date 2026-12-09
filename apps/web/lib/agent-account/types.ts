@@ -21,14 +21,25 @@ export type ActionOutcome =
   | { status: "accepted"; correlationId: string; simulated: boolean };
 
 /** Where an accepted action ended up. */
+/** The wallet is paused already: pausing it again would only spend a network fee (Sui). */
+export const ALREADY_PAUSED = "Payments are already paused.";
+export class AlreadyPausedError extends Error {
+  constructor() {
+    super(ALREADY_PAUSED);
+    this.name = "AlreadyPausedError";
+  }
+}
+
 export interface Outcome {
   state: "pending" | "done" | "failed" | "refunded";
   /** Delivered amount (smallest units), only when done. */
   amountOut?: bigint;
   /** Transaction on the payee's chain (or the NEAR tx), when known. */
   txHash?: string;
-  /** A link to that transaction on its chain's explorer, as the service reported it: https only (Sui, through 1Click). */
+  /** A link to that transaction on its chain's explorer, as the service reported it (Sui, through 1Click; lib/pay.ts keeps it only on its chain's explorer). */
   txUrl?: string;
+  /** Sui, through 1Click: what 1Click says it sent back to the vault (REFUNDED, or INCOMPLETE_DEPOSIT), only when more than 0. */
+  refund?: { status: "REFUNDED" | "INCOMPLETE_DEPOSIT"; amount: bigint };
   reason?: string;
   /**
    * Sui, through 1Click: where the swap delivers, as 1Click reports the original request (status quoteResponse). lib/pay.ts

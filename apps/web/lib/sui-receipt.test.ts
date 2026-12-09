@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { suiReceipt } from "./sui-receipt";
+import { explorerLink } from "./chains";
 
 // A fake network: just enough to check the explorer link it's given, without
 // touching env or the real suiNetwork().
@@ -62,6 +63,22 @@ describe("suiReceipt", () => {
         destination: { hash: DEST_HASH },
       });
     }
+  });
+
+  it("never links a host that isn't a known block explorer, even over https", () => {
+    for (const bad of ["https://evil.example/tx/abc", "https://tronscan.org.evil.example/x", "https://user@tronscan.org/x", "https://tronscan.org:8443/x"]) {
+      expect(suiReceipt([`${DIGEST}@11`, "1click:0xdeposit", `tx:${DEST_HASH}`, `txurl:${bad}`], net).destination).toEqual({ hash: DEST_HASH });
+    }
+    expect(suiReceipt([`${DIGEST}@11`, "1click:0xdeposit", `tx:${DEST_HASH}`, "txurl:https://basescan.org/tx/0xabc"], net).destination).toEqual({ hash: DEST_HASH, url: "https://basescan.org/tx/0xabc" });
+  });
+
+  it("explorerLink: https on that chain's own explorer only", () => {
+    expect(explorerLink("https://tronscan.org/#/transaction/x", "tron")).toBe("https://tronscan.org/#/transaction/x");
+    expect(explorerLink("https://basescan.org/tx/0x1", "tron")).toBeNull();
+    expect(explorerLink("https://solscan.io/tx/abc", "sol")).toBe("https://solscan.io/tx/abc");
+    expect(explorerLink("http://solscan.io/tx/abc", "sol")).toBeNull();
+    expect(explorerLink("javascript:alert(1)", "sol")).toBeNull();
+    expect(explorerLink("https://tronscan.org/x", "unknown-chain")).toBeNull();
   });
 
   it("a txurl: ref is never read as a Sui digest", () => {

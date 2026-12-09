@@ -3,7 +3,7 @@ import { normaliseAddress, type Payee, type Payout, type PayoutToken } from "./d
 import { formatUsd, rescale, USD_DECIMALS } from "./money";
 import { isNairaPayout } from "./naira-payee";
 import { nairaRateCardText, nairaToUsdMicros } from "./naira-pay";
-import { SUI_USDC_ONECLICK, type LiveSuiQuote } from "./oneclick";
+import { ONECLICK_REF, SUI_USDC_ONECLICK, type LiveSuiQuote } from "./oneclick";
 import type { PlanItemView } from "./plans";
 import type { SuiNetworkName } from "./sui-network";
 import type { SuiChainState, SuiMaybeSigned } from "./sui-state";
@@ -196,6 +196,27 @@ export interface SuiCrossQuoteInput {
 }
 
 export type SuiCrossQuoteVerdict = { ok: true } | { ok: false; kind: "mismatch" | "over_max" | "over_cap" | "expired"; reason: string };
+
+/**
+ * Proof that a payment through 1Click came back to the vault: `refund:<status>:<amount>` on the item's references, written
+ * by lib/pay.ts refreshOne from 1Click's status, only for REFUNDED, or INCOMPLETE_DEPOSIT once 1Click reports what it
+ * sent back (`swapDetails.refundedAmount` > 0). FAILED is never proof.
+ */
+export const REFUND_REF = "refund:";
+export const refundRef = (status: "REFUNDED" | "INCOMPLETE_DEPOSIT", amount: bigint) => `${REFUND_REF}${status}:${amount}`;
+
+/** The item's last payment through 1Click came back: after its last `1click:` reference, a proven refund (refundRef). */
+export function provenCrossRefund(references: readonly string[]): boolean {
+  let last = -1;
+  references.forEach((r, i) => {
+    if (r.startsWith(ONECLICK_REF)) last = i;
+  });
+  if (last < 0) return false;
+  return references.slice(last + 1).some((r) => {
+    const m = /^refund:(REFUNDED|INCOMPLETE_DEPOSIT):(\d{1,30})$/.exec(r);
+    return !!m && BigInt(m[2]) > 0n;
+  });
+}
 
 /** A quote is used only while its deposit address has at least this long left to take the vault's payment. */
 export const SUI_QUOTE_MARGIN_MS = 2 * 60_000;
