@@ -784,19 +784,34 @@ describe("SuiVaultAccount.shieldArrivals", () => {
   const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
 
   it("reports what the sweep pulled in", async () => {
-    h.sweepIntoVault.mockResolvedValue({ swept: 2, amount: 3_000_000n, more: false });
+    h.sweepIntoVault.mockResolvedValue({ swept: 2, amount: 3_000_000n, more: false, fromBalance: 0n });
     expect(await account().shieldArrivals()).toEqual([{ asset: USDC().assetId, amount: 3_000_000n }]);
+  });
+
+  it("counts money that arrived in the wallet's address balance (a NEAR Intents delivery or refund, sent with send_funds, no coin)", async () => {
+    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 2_000_000n, more: false, fromBalance: 2_000_000n });
+    expect(await account().shieldArrivals()).toEqual([{ asset: USDC().assetId, amount: 2_000_000n }]);
+  });
+
+  it("counts coins and address-balance money pulled in together as one arrival", async () => {
+    h.sweepIntoVault.mockResolvedValue({ swept: 1, amount: 4_500_000n, more: false, fromBalance: 3_000_000n });
+    expect(await account().shieldArrivals()).toEqual([{ asset: USDC().assetId, amount: 4_500_000n }]);
+  });
+
+  it("reports nothing when the address balance wasn't settled yet (the sweep stops quietly)", async () => {
+    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false, fromBalance: 0n, notSettled: true });
+    expect(await account().shieldArrivals()).toEqual([]);
   });
 
   it("gives the sweep the business's database, so its fee counts against that business", async () => {
     const db = { marker: "the business's db" } as never;
-    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false });
+    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false, fromBalance: 0n });
     await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1, db }).shieldArrivals();
     expect(h.sweepIntoVault).toHaveBeenCalledWith(VAULT_ID, { db });
   });
 
-  it("reports nothing swept when the sweep found no coins", async () => {
-    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false });
+  it("reports nothing swept when the sweep found nothing", async () => {
+    h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false, fromBalance: 0n });
     expect(await account().shieldArrivals()).toEqual([]);
   });
 

@@ -43,7 +43,8 @@ import type { AccountStatus, ActionOutcome, AgentAccount, Outcome } from "./type
 // the network fee, only through buildAgentSponsored, which allows nothing else
 // and charges the business's daily fee allowance. The vault enforces every
 // limit; this file turns its answers into plain words. USDC sent straight to
-// the vault's address is pulled in on every agent run (shieldArrivals), the
+// the vault's address, as a coin or into its address balance (how NEAR Intents
+// delivers and refunds), is pulled in on every agent run (shieldArrivals), the
 // same as the NEAR and Stellar editions.
 //
 // Correlation ids: `<digest>@<maxEpoch>` for a payment that was sent (or may
@@ -432,9 +433,10 @@ export class SuiVaultAccount implements AgentAccount {
   }
 
   /**
-   * Pulls USDC sent to the vault's address into its balance. Never throws
-   * into the engine: a sweep failure is logged and treated as nothing swept,
-   * the same as the other live backends.
+   * Pulls USDC sent to the vault's address (coins, and its address balance:
+   * 1Click refunds and deliveries arrive that way) into its balance; the amount
+   * reported counts both. Never throws into the engine: a sweep failure is
+   * logged and treated as nothing swept, the same as the other live backends.
    */
   async shieldArrivals(): Promise<{ asset: string; amount: bigint }[]> {
     const usdc = suiUsdcToken();

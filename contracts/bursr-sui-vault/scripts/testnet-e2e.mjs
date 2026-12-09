@@ -10,6 +10,12 @@
 // views (window_start, weekly_cap_left, order_paid_through_day, order) read
 // with --dev-inspect, which spends nothing and signs nothing.
 //
+// And money sent to the vault's address balance (Milestone 5, 9 Dec 2026): the
+// owner sends SUI to the vault's id with balance::send_funds (no coin, the way
+// NEAR Intents delivers), anyone takes it in with receive_funds, asking for
+// more than is settled aborts in sui::funds_accumulator (code 5), the agent's
+// recover_funds is refused (vault code 1) and the owner's goes through.
+//
 // The CLI's active address is the OWNER. The AGENT is a second CLI address
 // with the alias `bursr-test-agent` (made here if missing). Keys stay in the
 // CLI's own keystore: this script never reads, prints or writes one.
@@ -38,6 +44,9 @@ const TOO_BIG = 40_000_000;
 const ORDER = 20_000_000;
 const REFUND = 10_000_000;
 const STRAY = 1_000_000;
+const FUNDS = 10_000_000; // 0.01 SUI sent to the vault's address balance with send_funds
+const STRAY_FUNDS = 1_000_000; // sent the same way, then recovered by the owner
+const SETTLE_TRIES = 10; // send_funds settles at a checkpoint boundary: retry a withdrawal this often, 2 s apart
 const AGENT_MIN_GAS = 20_000_000;
 const DEPOSIT2 = 50_000_000; // the one-transaction vault's deposit: covers an owner payment and an agent attempt
 const ONE_TX_PERSON = 'e2e-one-tx';
@@ -123,6 +132,48 @@ function txAborts(args, module, code) {
   const a = abortOf(r.stderr + r.stdout);
   if (!a) throw new Error(`expected ${module} code ${code}, got: ${firstLine(r.stderr || r.stdout)}`);
   if (a.module !== module || a.code !== code) throw new Error(`expected ${module} code ${code}, got ${a.module} code ${a.code}`);
+}
+
+/** Is this the framework's "less is settled in the address balance than asked for" (sui::funds_accumulator code 5)? */
+function fundsShort(out) {
+  const a = abortOf(out);
+  if (a) return a.module === 'funds_accumulator' && a.code === 5;
+  return /insufficient\s*funds\s*for\s*withdraw/i.test(out);
+}
+
+/**
+ * Runs a transaction that withdraws from an address balance and must succeed. send_funds settles at a checkpoint
+ * boundary, so while it is refused as "not that much settled yet" (funds_accumulator code 5) it is tried again.
+ */
+function txWhenSettled(args) {
+  for (let i = 1; ; i++) {
+    const r = sui([...args, '--json']);
+    let out = r.stderr + r.stdout;
+    if (r.ok) {
+      const res = json(r.stdout);
+      if (res?.effects?.status?.status === 'success') return res;
+      out = String(res?.effects?.status?.error ?? '');
+    }
+    if (!fundsShort(out) || i >= SETTLE_TRIES) {
+      const a = abortOf(out);
+      throw new Error(a ? `aborted in ${a.module} with code ${a.code}` : firstLine(out));
+    }
+    sleepMs(2000);
+  }
+}
+
+/** Runs a transaction that must be refused for asking more than the address balance holds. */
+function txFundsShort(args) {
+  const r = sui([...args, '--json']);
+  let out = r.stderr + r.stdout;
+  if (r.ok) {
+    const res = json(r.stdout);
+    if (res?.effects?.status?.status === 'success') throw new Error('expected funds_accumulator code 5, but it went through');
+    out = String(res?.effects?.status?.error ?? '');
+  }
+  if (fundsShort(out)) return abortOf(out) ? 'sui::funds_accumulator code 5' : 'insufficient funds for withdraw';
+  const a = abortOf(out);
+  throw new Error(`expected funds_accumulator code 5, got ${a ? `${a.module} code ${a.code}` : firstLine(out)}`);
 }
 
 const call = (pkg, fn, args) => ['client', 'call', '--package', pkg, '--module', 'vault', '--function', fn, '--type-args', SUI_TYPE, '--args', ...args.map(String)];
@@ -564,7 +615,64 @@ function main() {
       });
     }
 
-    const left = refundChecked ? before + REFUND : before;
+    // --- Milestone 5: money sent to the vault's address balance (send_funds), as NEAR Intents delivers ---
+    // balance::send_funds to the vault's id: no coin is created; the money waits in the vault object's address balance.
+    const sendFunds = (amount) =>
+      tx(['client', 'ptb', '--gas-coin', `@${biggestCoin(OWNER)}`, '--split-coins', 'gas', `[${amount}]`, '--assign', 'c', '--move-call', '0x2::coin::into_balance', T, 'c.0', '--assign', 'b', '--move-call', '0x2::balance::send_funds', T, 'b', `@${VAULT}`]);
+    const inVault = refundChecked ? before + REFUND : before;
+    step(`Owner sends ${sui_(FUNDS)} to the vault's address balance with balance::send_funds (no coin), as NEAR Intents delivers`, () => {
+      const res = sendFunds(FUNDS);
+      const coin = (res.objectChanges ?? []).find((c) => c.type === 'created' && c.owner?.AddressOwner === VAULT);
+      if (coin) throw new Error(`a coin was sent to the vault instead: ${coin.objectId}`);
+      expectBalance(VAULT, inVault);
+      return 'vault balance unchanged until it is taken in';
+    });
+    step(`Agent (anyone) takes it in with receive_funds, once it has settled`, () => {
+      useAddress(AGENT);
+      let res;
+      try {
+        res = txWhenSettled(call(PKG, 'receive_funds', [VAULT, FUNDS]));
+      } finally {
+        useAddress(OWNER);
+      }
+      expectBalance(VAULT, inVault + FUNDS);
+      const ev = eventsOf(res, 'FundsReceived');
+      if (ev && ev.length > 0 && ev[0]) {
+        if (ev.length !== 1 || numOf(ev[0].amount) !== BigInt(FUNDS) || addrNorm(ev[0].vault) !== addrNorm(VAULT)) throw new Error(`FundsReceived: ${JSON.stringify(ev)}`);
+      } else skip('The FundsReceived event of receive_funds');
+      return `balance ${sui_(inVault)} -> ${sui_(inVault + FUNDS)}`;
+    });
+    step("Taking in more than the vault's address balance holds: refused by the framework", () => {
+      return txFundsShort(call(PKG, 'receive_funds', [VAULT, 1]));
+    });
+    step('Taking in zero: refused (vault code 4, bad amount)', () => {
+      txAborts(call(PKG, 'receive_funds', [VAULT, 0]), 'vault', 4);
+    });
+    step(`Owner sends another ${sui_(STRAY_FUNDS)} to the vault's address balance`, () => {
+      sendFunds(STRAY_FUNDS);
+    });
+    const recoverFunds = (to) => ['client', 'call', '--package', PKG, '--module', 'vault', '--function', 'recover_funds', '--type-args', SUI_TYPE, SUI_TYPE, '--args', VAULT, String(STRAY_FUNDS), to];
+    step('Agent cannot pass it on with recover_funds (vault code 1, not an owner)', () => {
+      useAddress(AGENT);
+      try {
+        txAborts(recoverFunds(AGENT), 'vault', 1);
+      } finally {
+        useAddress(OWNER);
+      }
+    });
+    step("Owner passes it on to the owner with recover_funds, as a coin; the vault's balance is unchanged", () => {
+      const res = txWhenSettled(recoverFunds(OWNER));
+      const coin = (res.objectChanges ?? []).find((c) => c.type === 'created' && /::coin::Coin<0x0*2::sui::SUI>$/.test(c.objectType ?? '') && c.owner?.AddressOwner === OWNER);
+      if (!coin) throw new Error('no coin for the owner in the result');
+      expectBalance(VAULT, inVault + FUNDS);
+      const ev = eventsOf(res, 'FundsRecovered');
+      if (ev && ev.length > 0 && ev[0]) {
+        if (numOf(ev[0].amount) !== BigInt(STRAY_FUNDS) || addrNorm(ev[0].to) !== addrNorm(OWNER)) throw new Error(`FundsRecovered: ${JSON.stringify(ev)}`);
+      } else skip('The FundsRecovered event of recover_funds');
+      return coin.objectId;
+    });
+
+    const left = inVault + FUNDS;
     const outKey = `e2e-${stamp}-out`;
     step(`Owner withdraws the remaining ${sui_(left)} with key ${outKey}`, () => {
       tx(call(PKG, 'withdraw', [VAULT, outKey, OWNER, left]));

@@ -24,8 +24,9 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   balance but the sender's, gas paid from its address balance, with a fee
 //   limit from a simulation (+30%) and never above SUI_MAX_SPONSORED_GAS;
 // - it is never the sender of an owner call. The one exception is
-//   sweepIntoVault, which only calls vault::receive_refund (it can only add
-//   money to the vault) and draws nothing from any balance;
+//   sweepIntoVault, which only calls vault::receive_refund and
+//   vault::receive_funds on USDC (SUI_SWEEP_CALLS: both only add money to the
+//   vault, never recover_funds) and draws nothing from the sponsor's balance;
 // - the agent's own transactions go through one door, buildAgentSponsored,
 //   which always allows only vault::pay, pay_order and freeze_payments on USDC
 //   (SUI_AGENT_CALLS) and always charges the business's daily fee allowance
@@ -33,10 +34,13 @@ import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./su
 //   actions and sweeps count toward that allowance but are never refused by it.
 // Never log keys, signatures or transaction bytes.
 //
-// What the sweep can't pull in (a limit of the contract, whose receive_refund
-// takes a Coin<USDC> object): USDC sent with `send_funds` to the vault's
-// address balance rather than as a Coin, and coins other than USDC. Both stay
-// at the vault's address.
+// What the sweep pulls in: USDC sent to the vault's id as a Coin (vault::receive_refund),
+// and USDC sent to the vault's address balance with `balance::send_funds`
+// (vault::receive_funds), which is how NEAR Intents delivers and refunds on Sui,
+// how gasless wallet sends pay, and possibly how Linq refunds. What it can't:
+// coins and address balances other than USDC. Those stay at the vault's
+// address until an owner passes them on (vault::recover, vault::recover_funds),
+// which the sweep never calls.
 
 /**
  * The most network fee Bursr allows one sponsored transaction to burn: 0.5 SUI
@@ -61,8 +65,13 @@ export class SuiFeeTooHigh extends Error {
     this.name = "SuiFeeTooHigh";
   }
 }
-/** Most coins pulled in by one sweep; the rest wait for the next one. */
+/** Most receives in one sweep (each coin is one; the address balance, when pulled in, is one more); the rest wait for the next one. */
 export const SUI_SWEEP_MAX_COINS = 50;
+/**
+ * The only vault calls the sponsor signs for a sweep, on USDC only: both can only add money to the vault. Never
+ * recover_funds (owner only: it sends money out of the vault object's address balance).
+ */
+export const SUI_SWEEP_CALLS: readonly string[] = Object.freeze(["vault::receive_refund", "vault::receive_funds"]);
 /** Less than this ($0.01 in USDC units) waiting at the vault's address isn't worth a network fee to pull in. */
 export const SUI_SWEEP_MIN_UNITS = 10_000n;
 /** The only vault calls the sponsor signs for the agent (AGENTS.md rule 3): it pays, and it can pause. */
@@ -358,6 +367,7 @@ function refusedFor(error: SuiClientTypes.ExecutionError | null, digest: string,
     const refusal = refusalForSuiVaultError(abort.code);
     throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, digest, refusal.reason);
   }
+  if (fundsShort(error)) throw new SuiFundsShort(digest);
   const name = error && error.$kind !== "Unknown" ? JSON.stringify(error) : "";
   if (ceiling !== null && OUT_OF_GAS.test(`${error?.message ?? ""} ${name}`)) throw new SuiFeeTooHigh(ceiling);
   throw new Error("The network wouldn't accept this change. Nothing was sent.", { cause: new Error(error?.message ?? detail ?? "unknown error") });
@@ -713,6 +723,48 @@ function vaultAbort(error: SuiClientTypes.ExecutionError): { code: number; modul
   return suiAbortCode(error.message);
 }
 
+/**
+ * Less money was settled in the vault object's address balance than vault::receive_funds asked for: someone pulled it
+ * in first, or a deposit hasn't settled yet (send_funds settles at checkpoint boundaries). Only the sweep withdraws
+ * from an address balance this way; it reads the balance again and tries once more.
+ */
+export class SuiFundsShort extends Error {
+  constructor(
+    readonly digest: string,
+    /** Only when it ran on the network (not a simulation): the fee it still burned, or null if the network left it out. */
+    readonly gasUsed?: bigint | null,
+  ) {
+    super("The money sent to your wallet isn't ready to move in yet. Bursr will try again shortly.");
+    this.name = "SuiFundsShort";
+  }
+}
+
+const FRAMEWORK_PACKAGE = normalizeSuiAddress("0x2");
+/** sui::funds_accumulator's abort when a withdrawal asks for more than is settled (Sui v1.84.1, #28290). */
+const FUNDS_SHORT_CODE = 5;
+
+/**
+ * Whether a failure is a withdrawal from an address balance asking for more than is settled: a MoveAbort with code 5
+ * located in the Sui framework's own funds_accumulator module (0x2), never Bursr's vault (whose code 5 is
+ * EAlreadyPaid) nor a module of that name in any other package; or the network's own check for it
+ * (INSUFFICIENT_FUNDS_FOR_WITHDRAW), which the SDK passes on as Unknown with only its description.
+ */
+function fundsShort(error: SuiClientTypes.ExecutionError | null): boolean {
+  if (!error) return false;
+  if (error.$kind === "MoveAbort") {
+    const location = error.MoveAbort?.location;
+    if (!location?.package || location.module !== "funds_accumulator") return false;
+    let pkg: string;
+    try {
+      pkg = normalizeSuiAddress(location.package);
+    } catch {
+      return false;
+    }
+    return pkg === FRAMEWORK_PACKAGE && Number(error.MoveAbort.abortCode) === FUNDS_SHORT_CODE;
+  }
+  return error.$kind === "Unknown" && /insufficient\s*funds\s*for\s*withdraw/i.test(error.message ?? "");
+}
+
 const EXECUTE_INCLUDE = { effects: true, events: true, objectTypes: true } as const;
 
 /**
@@ -757,6 +809,7 @@ function outcome(result: AnyResult): SuiExecuted {
       const refusal = refusalForSuiVaultError(abort.code);
       throw new SuiVaultRefusal(abort.code, abort.module, refusal.retry, failed.digest, refusal.reason, gasUsed);
     }
+    if (fundsShort(error)) throw new SuiFundsShort(failed.digest, gasUsed);
     throw Object.assign(
       new Error("The network turned this down.", { cause: new Error(`${failed.digest}: ${error?.message ?? "unknown error"}`) }),
       { gasUsed },
@@ -857,22 +910,32 @@ interface SweepOption extends SponsorOption {
 }
 
 export interface SuiSweep {
+  /** Coins pulled in with vault::receive_refund. */
   swept: number;
+  /** Everything pulled in: the coins plus `fromBalance`. */
   amount: bigint;
   /** More coins are waiting than one sweep takes. */
   more: boolean;
+  /** Pulled in from the vault's address balance with vault::receive_funds (0 when none was). */
+  fromBalance: bigint;
   /** Less than SUI_SWEEP_MIN_UNITS was waiting, so nothing was pulled in (not worth a network fee). */
   skippedDust?: true;
   /** The sweep's own daily fee limit (SUI_DAILY_SWEEP_BUDGET) is used up: nothing was pulled in today. */
   skippedBudget?: true;
+  /** The address balance had less settled than it read, twice (pulled in by someone else, or not settled yet): nothing was pulled in this run. */
+  notSettled?: true;
 }
 
 const sweeps = new Map<string, Promise<SuiSweep>>();
+const U64_MAX = 2n ** 64n - 1n;
 
 /**
- * Bursr calls vault::receive_refund for every Coin<USDC> sent to the vault's
- * address (anyone may call it; it only adds money). Bursr is sender and gas
- * owner here, paying the fee. Up to SUI_SWEEP_MAX_COINS per run. One sweep per
+ * Pulls in USDC sent to the vault's id: vault::receive_refund for every
+ * Coin<USDC> there, and vault::receive_funds for USDC in the vault's address
+ * balance (`balance::send_funds`, how NEAR Intents and gasless sends pay).
+ * Anyone may call both; they only add money. Bursr is sender and gas owner
+ * here, paying the fee from the sweep's own daily limit. Up to
+ * SUI_SWEEP_MAX_COINS receives per run, in one transaction. One sweep per
  * vault at a time in this process: a second call joins the one running.
  */
 export function sweepIntoVault(vaultId: string, options: SweepOption = {}): Promise<SuiSweep> {
@@ -886,8 +949,26 @@ export function sweepIntoVault(vaultId: string, options: SweepOption = {}): Prom
 }
 
 async function sweepOnce(vaultId: string, options: SweepOption): Promise<SuiSweep> {
+  try {
+    return await sweepTry(vaultId, options);
+  } catch (err) {
+    if (!(err instanceof SuiFundsShort)) throw err;
+  }
+  // The address balance held less than it read (someone pulled it in first, or a deposit hadn't settled): read
+  // everything again and try once more, with the sweep's own limit still in force. If that fails the same way, the
+  // money waits for the next run; it isn't an error.
+  try {
+    return await sweepTry(vaultId, options);
+  } catch (err) {
+    if (err instanceof SuiFundsShort) return { swept: 0, amount: 0n, more: false, fromBalance: 0n, notSettled: true };
+    throw err;
+  }
+}
+
+async function sweepTry(vaultId: string, options: SweepOption): Promise<SuiSweep> {
   const client = options.client ?? suiClient();
   const { packageId, usdcType } = suiNetwork();
+  const nothing = { swept: 0, amount: 0n, more: false, fromBalance: 0n };
 
   // Read pages until the coins add up to the minimum (so dust in front can't hide a refund), at most SUI_SWEEP_MAX_PAGES.
   // listCoins is listOwnedObjects filtered to 0x2::coin::Coin<usdcType>, with each coin's balance typed.
@@ -921,15 +1002,31 @@ async function sweepOnce(vaultId: string, options: SweepOption): Promise<SuiSwee
     cursor = page.cursor ?? null;
     if (total >= SUI_SWEEP_MIN_UNITS || !hasNextPage) break;
   }
-  if (found.size === 0) return { swept: 0, amount: 0n, more: false };
-  // Dust isn't worth a fee: it waits until more arrives. But if every page read was dust and more is waiting,
-  // pull in the largest anyway so each run makes progress; the sweep's own daily limit bounds what that costs.
-  if (total < SUI_SWEEP_MIN_UNITS && !hasNextPage) return { swept: 0, amount: 0n, more: false, skippedDust: true };
 
-  // The largest coins first, up to SUI_SWEEP_MAX_COINS in one transaction; the rest wait for the next sweep.
-  const coins = [...found.values()].sort((a, b) => (a.balance === b.balance ? 0 : a.balance > b.balance ? -1 : 1)).slice(0, SUI_SWEEP_MAX_COINS);
-  const amount = coins.reduce((sum, c) => sum + c.balance, 0n);
-  const more = hasNextPage || found.size > coins.length;
+  // USDC sent with send_funds sits in the vault object's address balance, not as coins. The read shows only what has
+  // settled (send_funds settles at checkpoint boundaries), so it is read here, as late as possible before building.
+  let raw: unknown;
+  try {
+    raw = (await client.getBalance({ owner: vaultId, coinType: usdcType, signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).balance.addressBalance;
+  } catch (err) {
+    throw new Error("Bursr couldn't check for money sent to your wallet. Try again in a moment.", { cause: err });
+  }
+  if (typeof raw !== "string" || !/^\d{1,20}$/.test(raw) || BigInt(raw) > U64_MAX) {
+    throw new Error("The money sent to your wallet has a balance Bursr can't read.");
+  }
+  const waiting = BigInt(raw);
+  // Dust isn't worth a fee: each kind waits until more arrives. But if every page of coins read was dust and more is
+  // waiting, pull in the largest anyway so each run makes progress; the sweep's own daily limit bounds what that costs.
+  const fromBalance = waiting >= SUI_SWEEP_MIN_UNITS ? waiting : 0n;
+  const takeCoins = found.size > 0 && (total >= SUI_SWEEP_MIN_UNITS || hasNextPage);
+  if (!takeCoins && fromBalance === 0n) return found.size === 0 && waiting === 0n ? nothing : { ...nothing, skippedDust: true };
+
+  // The largest coins first, up to SUI_SWEEP_MAX_COINS receives in one transaction (one fewer coin when the address
+  // balance is pulled in too); the rest wait for the next sweep.
+  const room = fromBalance > 0n ? SUI_SWEEP_MAX_COINS - 1 : SUI_SWEEP_MAX_COINS;
+  const coins = takeCoins ? [...found.values()].sort((a, b) => (a.balance === b.balance ? 0 : a.balance > b.balance ? -1 : 1)).slice(0, room) : [];
+  const amount = coins.reduce((sum, c) => sum + c.balance, 0n) + fromBalance;
+  const more = takeCoins && (hasNextPage || found.size > coins.length);
 
   const vault = await getVaultObject(vaultId, client, usdcType);
   if (vault.owner.$kind !== "Shared") throw new Error("That address isn't a Bursr wallet.");
@@ -945,18 +1042,25 @@ async function sweepOnce(vaultId: string, options: SweepOption): Promise<SuiSwee
       arguments: [vaultArg, tx.receivingRef({ objectId: coin.objectId, version: coin.version, digest: coin.digest })],
     });
   }
+  if (fromBalance > 0n) {
+    tx.moveCall({
+      target: `${packageId}::vault::receive_funds`,
+      typeArguments: [usdcType],
+      arguments: [vaultArg, tx.pure.u64(fromBalance)],
+    });
+  }
 
   let built: SuiSponsored;
   try {
     built = await buildAndSponsor(tx, sponsor.toSuiAddress(), {
       client,
       sponsor,
-      onlyCalls: ["vault::receive_refund"],
+      onlyCalls: SUI_SWEEP_CALLS,
       feeBudget: options.db ? { db: options.db, pot: "sweep" } : undefined,
     });
   } catch (err) {
-    // Past the sweep's own daily limit: the coins wait until tomorrow. The agent's allowance is untouched.
-    if (err instanceof SuiFeeBudgetUsedUp) return { swept: 0, amount: 0n, more: false, skippedBudget: true };
+    // Past the sweep's own daily limit: the money waits until tomorrow. The agent's allowance is untouched.
+    if (err instanceof SuiFeeBudgetUsedUp) return { ...nothing, skippedBudget: true };
     throw err;
   }
   const { bytes, sponsorSignature, hold } = built;
@@ -967,10 +1071,10 @@ async function sweepOnce(vaultId: string, options: SweepOption): Promise<SuiSwee
     sent = err;
     throw err;
   } finally {
-    // Counts in the sweep's own pot; a lost count never fails the sweep.
+    // Counts in the sweep's own pot (also a try that ran and failed); a lost count never fails the sweep.
     if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
   }
-  return { swept: coins.length, amount, more };
+  return { swept: coins.length, amount, more, fromBalance };
 }
 
 async function countSweepFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold | undefined) {

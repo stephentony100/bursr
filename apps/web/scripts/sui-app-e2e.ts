@@ -5,7 +5,8 @@
 // Bursr's sponsor pays every network fee.
 //
 // The owner's flows (M3): create the wallet, raise a limit, pause and unpause,
-// pull in USDC sent to its address, take money out. The agent paying (M4): Ada
+// pull in USDC sent to its address (as a coin, and, since M5, into its address
+// balance with balance::send_funds, the way NEAR Intents delivers), take money out. The agent paying (M4): Ada
 // directly (vault::pay), Ben's week by standing order (vault::pay_order), a
 // second payment for the same week refused by the vault (code 14), an unlisted
 // address handed to the owner, the owner paying a missed week
@@ -28,9 +29,10 @@
 // SUI_NETWORK=testnet; it may also set SUI_GRPC_URL, SUI_VAULT_PACKAGE_ID,
 // SUI_VAULT_ORIGINAL_PACKAGE_ID and SUI_MAX_SPONSORED_GAS. Nothing from it is
 // ever printed. The sponsor needs at least 0.6 test SUI in its address balance,
-// and 1 test USDC (1_000_000 units) for the agent's payments: 200_000 to Ada,
-// 300_000 for Ben's week, 300_000 for the week the owner pays, and the
-// remaining 200_000 is taken out to the (throwaway) owner's address at the end.
+// and 1.01 test USDC: 1 USDC (1_000_000 units) sent as a coin for the agent's
+// payments (200_000 to Ada, 300_000 for Ben's week, 300_000 for the week the
+// owner pays), 0.01 USDC (10_000 units) sent into the wallet's address balance,
+// and what is left (210_000) is taken out to the (throwaway) owner's address at the end.
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -44,6 +46,7 @@ const SUI_TYPE = "0x2::sui::SUI";
 const MIST = 1_000_000_000n;
 const SPONSOR_MIN = 600_000_000n; // 0.6 SUI
 const SEND_USDC = 1_000_000n; // 1 USDC (6 decimals): what the agent pays from
+const FUNDS_USDC = 10_000n; // 0.01 USDC sent into the wallet's address balance with send_funds (the sweep's minimum)
 const ADA_PAY = 200_000n; // $0.20, USDC units (and micro-dollars: both have 6 decimals)
 const BEN_PAY = 300_000n; // $0.30 a week
 const usd = (n: number) => (BigInt(n) * 1_000_000n).toString(); // micro-dollars
@@ -88,7 +91,7 @@ function loadEnv() {
 
 loadEnv();
 
-const { readVault, readVaultOrders, readVaultOrderRecords, sponsorKeypair, sponsorSpentToday, suiClient, executeSigned } = await import("../lib/sui");
+const { readVault, readVaultOrders, readVaultOrderRecords, sponsorKeypair, sponsorSpentToday, sweepSpentToday, suiClient, executeSigned } = await import("../lib/sui");
 const { prepareSuiOwnerTx, submitSuiOwnerTx } = await import("../lib/sui-owner");
 const { suiNetwork, suiUsdcToken } = await import("../lib/sui-network");
 const { agentAccount } = await import("../lib/agent-account");
@@ -326,6 +329,44 @@ async function main() {
       const status = await account.status();
       check(status.balances[USDC.assetId] === v3.balance, "the agent account reports the same balance");
       ok(`shieldArrivals: balance ${before} -> ${v3.balance} (USDC units)`, net.explorer("object", VAULT));
+
+      // 7b. USDC sent into the wallet's address balance with balance::send_funds (no coin is created), the way NEAR
+      //     Intents delivers and refunds on Sui. shieldArrivals pulls it in with vault::receive_funds, once it has
+      //     settled (send_funds settles at a checkpoint boundary; the sweep reads only settled money).
+      if ((await suiBalance(SPONSOR, USDC.assetId)).total < FUNDS_USDC) {
+        note(`The sponsor has less than 0.01 test USDC left, so the address-balance check is skipped. Get some for ${SPONSOR} at https://faucet.circle.com (Sui testnet).`);
+      } else {
+        const ftx = new Transaction();
+        ftx.setSender(SPONSOR);
+        ftx.setGasPayment([]); // from the sponsor's address balance
+        ftx.moveCall({
+          target: "0x2::balance::send_funds",
+          typeArguments: [USDC.assetId],
+          arguments: [ftx.balance({ type: USDC.assetId, balance: FUNDS_USDC, useGasCoin: false }), ftx.pure.address(VAULT)],
+        });
+        const fbytes = await ftx.build({ client: suiClient() });
+        const fsent = await executeSigned(fbytes, [(await sponsor.signTransaction(fbytes)).signature]);
+        check(!fsent.created.some((o) => /::coin::Coin</.test(o.type ?? "")), "send_funds created no coin");
+        ok(`The sponsor sent 0.01 USDC (${FUNDS_USDC} units) into the wallet's address balance with balance::send_funds`, txLink(fsent.digest));
+        let waiting = 0n;
+        for (let i = 0; i < 8 && waiting < FUNDS_USDC; i++) {
+          if (i > 0) await sleep(1500);
+          waiting = (await suiBalance(VAULT, USDC.assetId)).address;
+        }
+        check(waiting >= FUNDS_USDC, `the 0.01 USDC settled in the wallet's address balance (it shows ${waiting})`);
+        const vBefore = (await readVault(VAULT)).balance;
+        const sweepFeeBefore = await sweepSpentToday(t.db);
+        let pulled: { asset: string; amount: bigint }[] = [];
+        for (let i = 0; i < 8 && pulled.length === 0; i++) {
+          if (i > 0) await sleep(2500);
+          pulled = await account.shieldArrivals();
+        }
+        check(pulled.length === 1 && pulled[0].asset === USDC.assetId && pulled[0].amount >= FUNDS_USDC, "shieldArrivals pulled in the address balance");
+        const v4 = await vaultWhen(VAULT, (v) => v.balance >= vBefore + FUNDS_USDC, "the wallet's balance went up by 0.01 USDC");
+        check((await suiBalance(VAULT, USDC.assetId)).address < FUNDS_USDC, "the wallet's address balance was emptied into its balance");
+        check((await sweepSpentToday(t.db)) > sweepFeeBefore, "the fee was counted in the sweep's own daily limit");
+        ok(`shieldArrivals (receive_funds): balance ${vBefore} -> ${v4.balance} (USDC units), fee in the sweep's own limit`, net.explorer("object", VAULT));
+      }
     }
 
     // 8. The agent pays (M4), through lib/pay.ts payItem with the live SuiVaultAccount from agentAccount(db).
@@ -579,7 +620,7 @@ async function main() {
     console.log(`Ada      ${net.explorer("account", ADA)}`);
     console.log(`Ben      ${net.explorer("account", BEN)}`);
     console.log(`Sponsor  ${sui(start.total)} -> ${sui(end.total)}: spent ${sui(start.total - end.total)} on network fees`);
-    console.log(`Sponsor  ${startUsdc.total} -> ${endUsdc.total} USDC units: used ${startUsdc.total - endUsdc.total} (${ADA_PAY} to Ada, ${2n * BEN_PAY} to Ben, the rest taken out to the throwaway owner)`);
+    console.log(`Sponsor  ${startUsdc.total} -> ${endUsdc.total} USDC units: used ${startUsdc.total - endUsdc.total} (${ADA_PAY} to Ada, ${2n * BEN_PAY} to Ben, the rest, with the 0.01 sent into the address balance, taken out to the throwaway owner)`);
     console.log("All checks passed on Sui testnet.");
   } finally {
     // 11. The throwaway database goes.
