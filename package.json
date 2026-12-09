@@ -31,7 +31,9 @@
     "sui:app:e2e": "npm run sui:app:e2e -w apps/web --",
     "vault:sui:build": "node contracts/bursr-sui-vault/scripts/sui-move.mjs build",
     "vault:sui:test": "node contracts/bursr-sui-vault/scripts/sui-move.mjs test",
-    "vault:sui:e2e": "node contracts/bursr-sui-vault/scripts/testnet-e2e.mjs"
+    "vault:sui:e2e": "node contracts/bursr-sui-vault/scripts/testnet-e2e.mjs",
+    "vault:sui:publish:mainnet": "node contracts/bursr-sui-vault/scripts/mainnet-publish.mjs",
+    "vault:sui:publish:mainnet:dry": "node contracts/bursr-sui-vault/scripts/mainnet-publish.mjs --dry-run"
   },
   "allowScripts": {
     "@prisma/engines": true,

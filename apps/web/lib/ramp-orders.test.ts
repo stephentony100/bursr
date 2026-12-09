@@ -40,11 +40,18 @@ describe("which naira provider this build uses", () => {
     for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
   };
 
-  it("Sui mainnet with LINQ_MODE=live: Linq, for Sui orders", () => {
-    live("sui", { SUI_NETWORK: "mainnet", LINQ_MODE: "live" });
+  it("Sui mainnet with the mainnet switch and LINQ_MODE=live: Linq, for Sui orders", () => {
+    live("sui", { SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", LINQ_MODE: "live" });
     const p = rampProvider();
     expect(p?.name).toBe("linq");
     expect(p?.chain).toBe("sui");
+  });
+
+  it("Sui mainnet without the mainnet switch: never Linq (no real money), and never practice", () => {
+    live("sui", { SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "0", LINQ_MODE: "live" });
+    expect(rampProvider()).toBeNull();
+    live("sui", { SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", LINQ_MODE: "practice" });
+    expect(rampProvider()).toBeNull();
   });
 
   it("Sui mainnet without Linq's keys or not live: none (practice is testnet only)", () => {

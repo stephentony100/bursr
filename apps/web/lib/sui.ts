@@ -9,7 +9,7 @@ import type { PrismaClient } from "./generated/prisma/client";
 import { localDay } from "./schedule";
 import { getBusiness } from "./store";
 import { SUI_NAIRA_IN } from "./sui-naira";
-import { suiNairaPractice, suiNetwork } from "./sui-network";
+import { suiNairaPractice, suiNetwork, verifySuiChain } from "./sui-network";
 import { refusalForSuiVaultError, suiAbortCode, type SuiAbortModule } from "./sui-vault";
 
 // The one module that talks to the Sui network (gRPC fullnode; the public
@@ -578,6 +578,8 @@ async function buildAndSponsor(
   { client = suiClient(), sponsor = sponsorKeypair(), onlyCalls, feeBudget }: SponsorRules,
 ): Promise<SuiSponsored> {
   if (!isValidSuiAddress(sender)) throw new Error("That sender isn't a Sui address.");
+  // Nothing is built or signed until the node proves it is this build's network (owner, agent and sweep alike).
+  await verifySuiChain(client);
   const sponsorAddress = sponsor.toSuiAddress();
   tx.setSender(normalizeSuiAddress(sender));
   tx.setGasOwner(sponsorAddress);
@@ -878,6 +880,8 @@ export async function executeSigned(
   { client = suiClient() }: ClientOption = {},
 ): Promise<SuiExecuted> {
   if (signatures.length === 0) throw new Error("Bursr can't send this without your approval.");
+  // Never sent to a node that isn't this build's network (lib/sui-network.ts verifySuiChain; remembered once passed).
+  await verifySuiChain(client);
   let result;
   try {
     result = await client.executeTransaction({
@@ -1523,6 +1527,8 @@ export async function preparePracticeTopUp(db: PrismaClient, orderId: string, va
   if (limit) throw new SuiPracticeLimit(limit);
 
   const client = options.client ?? suiClient();
+  // The node must be Sui testnet's itself, not only the settings (lib/sui-network.ts verifySuiChain).
+  await verifySuiChain(client, "testnet");
   const sponsor = options.sponsor ?? sponsorKeypair();
   const sponsorAddress = normalizeSuiAddress(sponsor.toSuiAddress());
   const vault = normalizeSuiAddress(vaultId);

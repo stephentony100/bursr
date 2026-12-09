@@ -5,6 +5,7 @@ import { formatUsd, USD_DECIMALS } from "./money";
 import { isNairaPayout } from "./naira-payee";
 import type { PayoutQuote } from "./quotes";
 import { PRACTICE_KOBO_PER_USD } from "./ramp";
+import { suiMainnetOn } from "./sui-network";
 
 // Sui edition: pay fixed in naira (spec §4, option A). A person paid in naira
 // to a bank has their regular pay set in naira ("₦80,000 every Friday",
@@ -212,7 +213,7 @@ export function nairaQuote(ngnKobo: bigint, koboPerUsd: bigint, usdcDecimals: nu
  */
 export async function suiNairaRate(db?: RateStore, now = new Date()): Promise<bigint> {
   const env = readEnv();
-  const linq = env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui" && env.SUI_NETWORK === "mainnet" && env.LINQ_MODE === "live";
+  const linq = env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui" && suiMainnetOn(env) && env.LINQ_MODE === "live";
   if (!linq) return PRACTICE_KOBO_PER_USD;
   let koboPerUsd: bigint;
   try {

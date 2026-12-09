@@ -40,7 +40,7 @@ import {
   refreshSuiNairaIns,
   type PracticeNairaInNetwork,
 } from "./sui-naira-in";
-import { suiNetwork, suiUsdcToken } from "./sui-network";
+import { SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
 import { finishSuiPracticeNairaIn, startSuiNairaIn } from "./sui-owner";
 import { practiceLinqOutcome, practiceLinqStatus, suiNairaPractice, suiPracticeLinqAddress } from "./sui-practice";
 import { suiStarterRules } from "./starter-rules";
@@ -523,6 +523,32 @@ describe("practice caps: the sponsor's test USDC can't be drained", () => {
     const untouchable = new Proxy({}, { get: () => () => Promise.reject(new Error("the network must not be asked")) }) as never;
     await expect(preparePracticeTopUp(t.db, "o1", VAULT, 1_000_000n, { client: untouchable })).rejects.toThrow(PRACTICE_TESTNET_ONLY);
   });
+
+  it("refused on real mainnet too, with the mainnet switch on (suiNetwork really reports mainnet, nothing faked)", async () => {
+    vi.stubEnv("SUI_NETWORK", "mainnet");
+    vi.stubEnv("SUI_ALLOW_MAINNET", "1");
+    vi.stubEnv("SUI_VAULT_PACKAGE_ID", `0x${"ab".repeat(32)}`);
+    expect(suiNetwork().network).toBe("mainnet");
+    expect(suiNairaPractice()).toBe(false);
+    const untouchable = new Proxy({}, { get: () => () => Promise.reject(new Error("the network must not be asked")) }) as never;
+    await expect(preparePracticeTopUp(t.db, "o1", VAULT, 1_000_000n, { client: untouchable })).rejects.toThrow(PRACTICE_TESTNET_ONLY);
+  });
+
+  it("refused when the node isn't Sui testnet's, before anything is built or signed (the chain check)", async () => {
+    const asked: string[] = [];
+    const mainnetNode = new Proxy(
+      {},
+      {
+        get: (_t, key) => {
+          asked.push(String(key));
+          return key === "getChainIdentifier" ? async () => ({ chainIdentifier: SUI_CHAIN_IDS.mainnet }) : () => Promise.reject(new Error("the network must not be asked"));
+        },
+      },
+    ) as never;
+    const err = await preparePracticeTopUp(t.db, "o1", VAULT, 1_000_000n, { client: mainnetNode, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiWrongChain);
+    expect(asked).toEqual(["getChainIdentifier"]);
+  });
 });
 
 describe("what the sponsor signs for a practice top-up (checkPracticeTopUp)", () => {
@@ -641,6 +667,15 @@ describe("what the sponsor signs for a practice top-up (checkPracticeTopUp)", ()
   it("never on mainnet: the network guard itself refuses", () => {
     const data = topUp();
     h.mainnet = true;
+    expect(why(() => checkPracticeTopUp(data, sponsor, VAULT, UNITS))).toBe(`Bursr won't sign this practice top-up: ${PRACTICE_TESTNET_ONLY}`);
+  });
+
+  it("never on real mainnet with the switch on either", () => {
+    const data = topUp();
+    vi.stubEnv("SUI_NETWORK", "mainnet");
+    vi.stubEnv("SUI_ALLOW_MAINNET", "1");
+    vi.stubEnv("SUI_VAULT_PACKAGE_ID", `0x${"ab".repeat(32)}`);
+    expect(suiNetwork().network).toBe("mainnet");
     expect(why(() => checkPracticeTopUp(data, sponsor, VAULT, UNITS))).toBe(`Bursr won't sign this practice top-up: ${PRACTICE_TESTNET_ONLY}`);
   });
 });

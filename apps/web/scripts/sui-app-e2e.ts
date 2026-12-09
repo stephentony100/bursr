@@ -78,6 +78,8 @@ function loadEnv() {
     BURSAR_MODE: "live",
     BURSR_CHAIN: "sui",
     BURSAR_AGENT: "off",
+    // Testnet only: the mainnet switch stays off whatever the shell says (and every send checks the node's chain id).
+    SUI_ALLOW_MAINNET: "0",
     // Naira practice on testnet (never Linq), and no Bursr fee on it, whatever another .env says.
     LINQ_MODE: "practice",
     BURSR_SUI_EARNINGS_ADDRESS: "",

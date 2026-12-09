@@ -208,7 +208,10 @@ export interface LiveSuiQuote {
 
 export type LiveSuiQuoteResult = { ok: true; quote: LiveSuiQuote } | { ok: false; reason: string };
 
-/** suiNetwork() refuses mainnet today (it throws), so this is false on every network this build can run on. */
+/**
+ * True when this build's Sui network is mainnet: SUI_NETWORK=mainnet with the mainnet switch on (SUI_ALLOW_MAINNET=1).
+ * Checked by name; without the switch suiNetwork() refuses mainnet, and that refusal reads as false here.
+ */
 export function onSuiMainnet(): boolean {
   try {
     return suiNetwork().network === "mainnet";

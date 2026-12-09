@@ -43,3 +43,19 @@ describe("payout tokens in the Sui edition", () => {
     expect(names).not.toContain("NGN@naira");
   });
 });
+
+describe("payout tokens with a real mainnet value (the mainnet switch)", () => {
+  it("SUI_NETWORK=mainnet without the switch: refused, never a mainnet list", async () => {
+    Object.assign(process.env, { SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "0", SUI_VAULT_PACKAGE_ID: "0x" + "ab".repeat(32) });
+    h.network = "mainnet";
+    await expect(payoutTokens()).rejects.toThrow("The Sui edition runs on testnet only for now.");
+  });
+
+  it("with the switch on: mainnet USDC on Sui first, then other chains", async () => {
+    Object.assign(process.env, { SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: "0x" + "ab".repeat(32) });
+    h.network = "mainnet";
+    const tokens = await payoutTokens();
+    expect(tokens[0].assetId).toBe("0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC");
+    expect(tokens.length).toBeGreaterThan(1);
+  });
+});

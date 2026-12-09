@@ -46,7 +46,7 @@ import {
   sweepIntoVault,
   checkBeforeSigning,
 } from "./sui";
-import { suiNetwork, suiUsdcToken } from "./sui-network";
+import { resetSuiNetworkCache, SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
 import type { Rules } from "./domain";
 import { localDay } from "./schedule";
 import { scoped } from "./tenant";
@@ -130,6 +130,8 @@ function fakeClient(
     /** The vault's USDC address balance, one per getBalance read in turn (the last one repeats); "0" when not given. */
     addressBalance?: string | string[];
     getBalanceThrows?: Error;
+    /** The chain identifier the node reports (getChainIdentifier); Sui testnet's when not given. */
+    chain?: string;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -149,6 +151,11 @@ function fakeClient(
     },
   };
   const client = {
+    // Sui testnet's chain identifier (lib/sui-network.ts SUI_CHAIN_IDS): every send checks it first.
+    getChainIdentifier: async () => {
+      calls.push({ method: "getChainIdentifier", args: null });
+      return { chainIdentifier: opts.chain ?? "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" };
+    },
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         calls.push({ method: "resolve", args: null });
@@ -532,7 +539,7 @@ describe("executeSigned", () => {
     expect(exec.transaction).toBe(bytes);
     expect(exec.signatures).toEqual(["OWNER_SIG", "SPONSOR_SIG"]);
     expect(exec.include).toMatchObject({ effects: true, events: true, objectTypes: true });
-    expect(calls.map((c) => c.method)).toEqual(["executeTransaction", "waitForTransaction"]);
+    expect(calls.map((c) => c.method)).toEqual(["getChainIdentifier", "executeTransaction", "waitForTransaction"]);
     expect(out.digest).toBe("DIGEST1");
     expect(out.created).toEqual([{ objectId: "0x" + "11".repeat(32), type: "0xpkg::vault::Vault<0x2::sui::SUI>" }]);
     expect(out.events[0].type).toBe("0xpkg::vault::Created");
@@ -1682,5 +1689,63 @@ describe("daily network-fee limit per business", () => {
     await recordSponsorSpend(A(), 4_000_000n, { now: NOW }); // the owner's approval, past the limit
     expect(await sponsorSpentToday(A(), { now: NOW })).toBe(203_000_000n);
     await expect(sponsorBudgetCheck(A(), 1n, { now: NOW })).rejects.toBeInstanceOf(SuiFeeBudgetUsedUp);
+  });
+});
+
+describe("the chain check before every send (lib/sui-network.ts verifySuiChain)", () => {
+  beforeEach(seedBusinesses);
+  const MAINNET_NODE = SUI_CHAIN_IDS.mainnet;
+  const sent = (calls: Call[]) => calls.filter((c) => c.method !== "getChainIdentifier");
+
+  it("a testnet build refuses an owner transaction on a mainnet node, before building or signing", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client, calls } = fakeClient({ chain: MAINNET_NODE });
+    const err = await buildSponsored(ownerTx(), OWNER, { client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiWrongChain);
+    expect(sent(calls)).toEqual([]);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("refuses the agent's payment the same way, holding no allowance", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const sign = vi.spyOn(sponsor, "signTransaction");
+    const { client, calls } = fakeClient({ chain: MAINNET_NODE });
+    const err = await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client, sponsor }).catch((e) => e);
+    expect(err).toBeInstanceOf(SuiWrongChain);
+    expect(sent(calls)).toEqual([]);
+    expect(sign).not.toHaveBeenCalled();
+    await expect(sponsorBudgetCheck(A(), dailyFeeBudget(), { now: new Date() })).resolves.toBeDefined();
+  });
+
+  it("refuses a sweep: nothing is sent", async () => {
+    const sponsor = Ed25519Keypair.generate();
+    const { client, calls } = fakeClient({ chain: MAINNET_NODE, addressBalance: "1000000", vaultObject: usdcVault() });
+    await expect(sweepIntoVault(VAULT_ID, { client, sponsor })).rejects.toBeInstanceOf(SuiWrongChain);
+    expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
+  });
+
+  it("executeSigned never sends to a node of the wrong network", async () => {
+    const { client, calls } = fakeClient({ chain: MAINNET_NODE });
+    await expect(executeSigned(new Uint8Array([1]), ["A", "B"], { client })).rejects.toBeInstanceOf(SuiWrongChain);
+    expect(sent(calls)).toEqual([]);
+  });
+
+  it("a mainnet build (switch on) refuses a testnet node, and goes ahead on mainnet's own", async () => {
+    await withEnvAsync({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: "0x" + "ab".repeat(32) }, async () => {
+      const testnetNode = fakeClient();
+      await expect(executeSigned(new Uint8Array([1]), ["A", "B"], { client: testnetNode.client })).rejects.toBeInstanceOf(SuiWrongChain);
+      expect(sent(testnetNode.calls)).toEqual([]);
+      const mainnetNode = fakeClient({ chain: MAINNET_NODE });
+      expect((await executeSigned(new Uint8Array([1]), ["A", "B"], { client: mainnetNode.client })).digest).toBe("DIGEST1");
+    });
+  });
+
+  it("asks the node once per client, then remembers the pass", async () => {
+    resetSuiNetworkCache();
+    const { client, calls } = fakeClient();
+    await executeSigned(new Uint8Array([1]), ["A", "B"], { client });
+    await executeSigned(new Uint8Array([1]), ["A", "B"], { client });
+    expect(calls.filter((c) => c.method === "getChainIdentifier")).toHaveLength(1);
   });
 });

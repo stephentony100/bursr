@@ -13,7 +13,7 @@ vi.mock("./sui-network", async (importOriginal) => {
   };
 });
 
-import { getStatus, liveQuoteFromSui, ONECLICK_MAINNET_ONLY, quoteStellarToSui, QuoteRequestSchema, STELLAR_USDC_ONECLICK, SUI_USDC_ONECLICK } from "./oneclick";
+import { getStatus, liveQuoteFromSui, ONECLICK_MAINNET_ONLY, onSuiMainnet, quoteStellarToSui, QuoteRequestSchema, STELLAR_USDC_ONECLICK, SUI_USDC_ONECLICK } from "./oneclick";
 import { suiNetwork } from "./sui-network";
 import { USDT_TRON } from "./test-fixtures";
 
@@ -230,5 +230,33 @@ describe("quoteStellarToSui (naira in for a Sui wallet)", () => {
     expect(await quoteStellarToSui({ dry: false, amountIn: 1n, recipient: VAULT, refundTo: FEE }, NOW)).toMatchObject({ ok: false });
     fetchMock.mockResolvedValueOnce(reply({ message: "Quoting for this pair is not available" }, 400));
     expect(await quoteStellarToSui({ dry: false, amountIn: 1n, recipient: VAULT, refundTo: FEE }, NOW)).toEqual({ ok: false, reason: "No price quote: Quoting for this pair is not available" });
+  });
+});
+
+describe("the mainnet guard with a real mainnet value (the mainnet switch)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const mainnetEnv = (flag: string) => {
+    vi.stubEnv("SUI_NETWORK", "mainnet");
+    vi.stubEnv("SUI_ALLOW_MAINNET", flag);
+    vi.stubEnv("SUI_VAULT_PACKAGE_ID", "0x" + "ab".repeat(32));
+    vi.stubEnv("ONECLICK_BASE_URL", "https://1click.example");
+  };
+
+  it("SUI_NETWORK=mainnet without the switch: the real network refuses, so no live quote and nothing asked of 1Click", async () => {
+    mainnetEnv("0");
+    h.network = "mainnet"; // even where a caller would want mainnet, the real suiNetwork() underneath refuses
+    expect(onSuiMainnet()).toBe(false);
+    expect(await liveQuoteFromSui({ payout, amountOut: 1_000_000n, refundTo: VAULT }, NOW)).toEqual({ ok: false, reason: ONECLICK_MAINNET_ONLY });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("with the switch on, mainnet is mainnet: the live quote is asked for", async () => {
+    mainnetEnv("1");
+    h.network = "mainnet";
+    expect(onSuiMainnet()).toBe(true);
+    fetchMock.mockRejectedValue(new Error("offline"));
+    const r = await liveQuoteFromSui({ payout, amountOut: 1_000_000n, refundTo: VAULT }, NOW);
+    expect(r.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalled();
   });
 });

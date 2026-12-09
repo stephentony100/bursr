@@ -186,6 +186,28 @@ describe("today's rate", () => {
     vi.stubEnv("LINQ_MODE", "live");
     expect(await suiNairaRate()).toBe(PRACTICE_KOBO_PER_USD); // Linq has no testnet
   });
+
+  it("Sui mainnet without the mainnet switch: the practice rate, Linq never asked", async () => {
+    const fetchMock = vi.fn(async () => Promise.reject(new Error("Linq must not be asked")));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      vi.stubEnv("BURSAR_MODE", "live");
+      vi.stubEnv("BURSR_CHAIN", "sui");
+      vi.stubEnv("SUI_NETWORK", "mainnet");
+      vi.stubEnv("SUI_ALLOW_MAINNET", "0");
+      vi.stubEnv("LINQ_MODE", "live");
+      vi.stubEnv("LINQ_BASE_URL", "https://linq.test");
+      vi.stubEnv("LINQ_API_KEY", "k");
+      expect(await suiNairaRate()).toBe(PRACTICE_KOBO_PER_USD);
+      expect(fetchMock).not.toHaveBeenCalled();
+      // With the switch on, Linq is asked (here it is unreachable, so the rate is refused, never guessed).
+      vi.stubEnv("SUI_ALLOW_MAINNET", "1");
+      await expect(suiNairaRate()).rejects.toThrow();
+      expect(fetchMock).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("naira figures with letters after them", () => {

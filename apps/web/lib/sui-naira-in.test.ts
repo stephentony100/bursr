@@ -149,9 +149,15 @@ describe("where naira in for a Sui wallet runs: mainnet only", () => {
     expect(suiNairaInLive()).toBe(false);
   });
 
-  it("today Sui mainnet is refused (suiNetwork throws until the mainnet switch), so nothing can run", async () => {
+  it("Sui mainnet only with the mainnet switch: off, onSuiMainnet is false and nothing can run; on, it is true", async () => {
     const real = await vi.importActual<typeof import("./oneclick")>("./oneclick");
     expect(real.onSuiMainnet()).toBe(false);
+    vi.stubEnv("SUI_NETWORK", "mainnet");
+    vi.stubEnv("SUI_VAULT_PACKAGE_ID", `0x${"ab".repeat(32)}`);
+    vi.stubEnv("SUI_ALLOW_MAINNET", "0");
+    expect(real.onSuiMainnet()).toBe(false);
+    vi.stubEnv("SUI_ALLOW_MAINNET", "1");
+    expect(real.onSuiMainnet()).toBe(true);
   });
 
   it("off mainnet the owner is told plainly and nothing is asked of Linq or 1Click", async () => {

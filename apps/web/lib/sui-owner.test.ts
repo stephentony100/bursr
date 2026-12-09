@@ -69,6 +69,8 @@ vi.mock("./sui", async (importOriginal) => {
   h.sponsor = sponsor;
   const CHAIN = "J5NrKxTvpnfPnMLKzinWsZeo3oHD9Nm36YoScEnZc74Y";
   const client = {
+    // Sui testnet's chain identifier (lib/sui-network.ts SUI_CHAIN_IDS): every send checks it first.
+    getChainIdentifier: async () => ({ chainIdentifier: "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" }),
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         const fail = h.resolveThrows;

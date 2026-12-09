@@ -216,8 +216,8 @@ const stellarToMicros = (units: bigint) => units / USD_TO_STELLAR_UNITS;
 
 /**
  * True only where naira in for a Sui wallet may move real money: Linq live, Stellar mainnet (Linq's onramp, the fee
- * account), Sui mainnet (the vault; 1Click has no testnet) and 1Click over https. suiNetwork() refuses mainnet until
- * the mainnet switch (M5 Task 7), so this is false on every network this build runs on today.
+ * account), Sui mainnet (the vault; 1Click has no testnet; only with the mainnet switch, SUI_ALLOW_MAINNET=1) and 1Click
+ * over https.
  */
 export function suiNairaInLive(): boolean {
   const env = readEnv();

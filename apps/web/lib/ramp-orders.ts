@@ -10,6 +10,7 @@ import { assertStellarOwner } from "./stellar-owner";
 import { refusalForVaultError, VAULT_MAX_BALANCE } from "./stellar-vault";
 import { getAccountRecord, getBusiness, listPayees } from "./store";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
+import { suiMainnetOn } from "./sui-network";
 import { suiNairaPractice, suiPracticeLinqAddress } from "./sui-practice";
 
 // Naira orders for the Stellar edition (lib/ramp.ts is the provider).
@@ -62,14 +63,15 @@ const suiPracticeRamp = makeSuiPracticeRamp(suiPracticeLinqAddress);
 
 /**
  * Which provider this build uses, or null when naira isn't available here. Linq is mainnet only; practice is testnet only.
- * Sui edition: Linq, making Sui orders, on Sui mainnet with LINQ_MODE=live. On Sui testnet (LINQ_MODE not live), the
- * Sui practice provider (lib/sui-practice.ts suiNairaPractice): paying people in naira, cash-out and naira in all work
- * with test money. The edition is read from env rather than isSuiEdition(), which refuses mainnet until the mainnet switch.
+ * Sui edition: Linq, making Sui orders, on Sui mainnet (with the mainnet switch, suiMainnetOn) and LINQ_MODE=live. On
+ * Sui testnet (LINQ_MODE not live), the Sui practice provider (lib/sui-practice.ts suiNairaPractice): paying people in
+ * naira, cash-out and naira in all work with test money. The edition is read from env rather than isSuiEdition(), which
+ * throws on mainnet without the switch.
  */
 export function rampProvider(): RampProvider | null {
   const env = readEnv();
   if (env.BURSAR_MODE === "live" && env.BURSR_CHAIN === "sui") {
-    if (env.LINQ_MODE === "live") return env.SUI_NETWORK === "mainnet" && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv(), "sui") : null;
+    if (env.LINQ_MODE === "live") return suiMainnetOn(env) && env.LINQ_BASE_URL && env.LINQ_API_KEY ? makeLinqRamp(linqFromEnv(), "sui") : null;
     return suiNairaPractice() ? suiPracticeRamp : null;
   }
   const net = stellarConfig().network.name;

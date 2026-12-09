@@ -114,15 +114,21 @@ const EnvSchema = z.object({
   // The uploaded vault wasm (public, not a secret). Each business deploys its own vault from it.
   STELLAR_VAULT_WASM_HASH: z.string().default("947b22793dfd1a660bd486f9b3aec2448f892d10f4950064e880b02d76b363d4"),
 
-  // --- Sui edition (testnet only this milestone) ---
+  // --- Sui edition (testnet by default; mainnet only with SUI_ALLOW_MAINNET=1) ---
   // testnet (default) or mainnet. URLs and the USDC type per network: lib/sui-network.ts.
   SUI_NETWORK: z.enum(["testnet", "mainnet"]).default("testnet"),
-  // Overrides; empty means the network's own default (https://fullnode.{network}.sui.io:443).
+  // The mainnet switch: "1" lets SUI_NETWORK=mainnet run (real money: only with the owner's explicit OK, AGENTS.md
+  // rule 2). Empty or "0" (the default) refuses mainnet. Every send also checks the node's chain id first.
+  SUI_ALLOW_MAINNET: optional
+    .refine((v) => v === undefined || v === "0" || v === "1", { message: "SUI_ALLOW_MAINNET must be 0 or 1." })
+    .transform((v) => v === "1"),
+  // Overrides; empty means the network's own default: https://fullnode.testnet.sui.io:443 on testnet,
+  // https://fullnode.mainnet.sui.io:443 on mainnet (lib/sui-network.ts SUI_GRPC_DEFAULTS).
   SUI_GRPC_URL: optional,
-  // The published vault package id. Empty on testnet reads contracts/bursr-sui-vault/testnet.json;
-  // mainnet has no published package yet, so it must be set there (or live Sui on mainnet refuses).
+  // The published vault package id. Empty reads contracts/bursr-sui-vault/testnet.json on testnet and
+  // contracts/bursr-sui-vault/mainnet.json on mainnet (written by npm run vault:sui:publish:mainnet, locked for good).
   SUI_VAULT_PACKAGE_ID: optional,
-  // The package id as first published: vault types keep this id across upgrades. Empty reads testnet.json
+  // The package id as first published: vault types keep this id across upgrades. Empty reads testnet.json or mainnet.json
   // (when SUI_VAULT_PACKAGE_ID is empty), otherwise the package id. Only the current package id is ever called.
   SUI_VAULT_ORIGINAL_PACKAGE_ID: optional,
   // Bursr's sponsor account (a `suiprivkey…` string): pays every network fee for owner and agent

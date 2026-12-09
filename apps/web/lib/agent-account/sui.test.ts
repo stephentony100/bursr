@@ -166,6 +166,8 @@ function fakeClient(opts: { simulated?: unknown; simulateThrows?: Error; execute
     Transaction: { digest, status: { success: true, error: null }, effects: { changedObjects: [], gasUsed: GAS_USED }, events: [], objectTypes: {} },
   });
   const client = {
+    // Sui testnet's chain identifier (lib/sui-network.ts SUI_CHAIN_IDS): every send checks it first.
+    getChainIdentifier: async () => ({ chainIdentifier: "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD" }),
     core: {
       resolveTransactionPlugin: () => async (data: any, _options: unknown, next: () => Promise<void>) => {
         // The real gRPC client simulates while it builds, and throws SimulationError when the vault would refuse.
