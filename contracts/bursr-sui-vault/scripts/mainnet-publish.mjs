@@ -10,6 +10,12 @@
 // contracts/bursr-sui-vault/mainnet.json (packageId, originalPackageId, immutable: true, makeImmutableDigest,
 // publishedAt, publisher), which the app reads on mainnet, and prints explorer links.
 //
+// `--record <digest>` writes mainnet.json for a one-transaction publish already on chain whose answer couldn't be
+// read: it checks over GraphQL that the transaction succeeded, was sent by the publisher, is exactly a Publish then
+// 0x2::package::make_immutable on its result, and left no UpgradeCap. Before any real send, the script refuses if
+// the publisher has published on mainnet before (its latest transactions, over GraphQL), so a rerun never publishes
+// twice; after a one-transaction send it confirms the publish on chain the same way before writing mainnet.json.
+//
 // `--two-step` is the fallback, only if the one-transaction publish can't be used: publish, then lock in the
 // next transaction, with mainnet.json written as immutable: false in between. Run again with a record like
 // that, the script only locks: it first checks over GraphQL whether the cap still exists (if it was already
@@ -41,19 +47,25 @@ import {
   checkEnv,
   checkFunds,
   checkLockReady,
+  checkNoPriorPublish,
   explorerLinks,
   LOCK_GAS_BUDGET,
   lockedFrom,
   mainnetRecord,
   makeImmutableArgs,
   notLockedHelp,
+  oneTransactionHelp,
+  oneTransactionPublishFrom,
   parseArgs,
+  priorPublishesQuery,
   priorState,
   ptbDryRunCost,
   ptbPublishArgs,
   publishCost,
   publishedAndLockedFrom,
   publishedFrom,
+  ptbTableFrom,
+  recordQuery,
   sui as suiText,
 } from './mainnet-publish-checks.mjs';
 
@@ -115,8 +127,9 @@ function json(out) {
 }
 
 /**
- * The whole run. Returns the exit code (0 done, 1 refused or failed). Never throws: a failure after the publish
- * was issued always ends with notLockedHelp's words.
+ * The whole run. Returns the exit code (0 done, 1 refused or failed). Never throws: a failure after a send was
+ * issued always ends with oneTransactionHelp's words (one transaction: do not run again, record it) or
+ * notLockedHelp's (two steps: lock the cap). Dry runs never write a file.
  */
 export async function main(deps = realDeps()) {
   const { cli, graphql, readFile, writeFile, log, now, sleep } = deps;
@@ -132,6 +145,15 @@ export async function main(deps = realDeps()) {
   /** Set once a publish or lock command is issued: what notLockedHelp needs. */
   let issued = null;
 
+  /** A one-transaction publish-and-lock on chain, checked over GraphQL (read-only); asked again while not indexed yet. */
+  const fromChain = async (digest, publisher) => {
+    for (let i = 1; ; i++) {
+      const data = await graphql(recordQuery(digest));
+      if (data?.transaction || i >= CAP_TRIES) return oneTransactionPublishFrom(data, publisher);
+      await sleep(3000);
+    }
+  };
+
   const lockWith = (record) => {
     log(`Locking: sui::package::make_immutable(${record.upgradeCapId})`);
     const r = cli(makeImmutableArgs(record.upgradeCapId, LOCK_GAS_BUDGET));
@@ -144,7 +166,7 @@ export async function main(deps = realDeps()) {
 
   try {
     const args = parseArgs(deps.argv);
-    if (args.error) refuse(`${args.error}\nUsage: mainnet-publish.mjs [--dry-run] [--confirm "publish to mainnet"] [--two-step]`);
+    if (args.error) refuse(`${args.error}\nUsage: mainnet-publish.mjs [--dry-run] [--confirm "publish to mainnet"] [--two-step] [--record <digest>]`);
     const confirmWhy = checkConfirm(args);
     if (confirmWhy) refuse(confirmWhy);
 
@@ -154,6 +176,23 @@ export async function main(deps = realDeps()) {
     if (envWhy) refuse(envWhy);
 
     const recordText = readFile(MAINNET_JSON);
+
+    // --- --record <digest>: a one-transaction publish already on chain, checked over GraphQL, then recorded ---
+    if (args.record) {
+      if (recordText) refuse('mainnet.json already exists: check it by hand rather than record over it.');
+      const publisher = text(['client', 'active-address']);
+      const pub = await fromChain(args.record, publisher);
+      const locked = mainnetRecord({ packageId: pub.packageId, publishDigest: pub.digest, publisher, publishedAt: now().toISOString(), makeImmutableDigest: pub.digest, oneTransaction: true });
+      if (args.dryRun) {
+        log(`Dry run: ${pub.digest} published ${pub.packageId} and destroyed its UpgradeCap in the same transaction; would write mainnet.json. Nothing was written.`);
+        return 0;
+      }
+      writeRecord(locked);
+      log(`Recorded: ${pub.packageId}, published and locked in ${pub.digest} (checked on mainnet).`);
+      for (const l of explorerLinks(locked)) log(l);
+      return 0;
+    }
+
     const prior = priorState(recordText ? JSON.parse(recordText) : null, readFile(PUBLISHED_TOML) ?? '');
     if (prior.refuse) refuse(prior.refuse);
 
@@ -186,6 +225,10 @@ export async function main(deps = realDeps()) {
       if (state.state === 'unknown') refuse(`the UpgradeCap ${record.upgradeCapId} isn't visible on mainnet yet. Try again in a minute.`);
       if (state.state === 'deleted') {
         const locked = mainnetRecord({ ...record, makeImmutableDigest: state.digest });
+        if (args.dryRun) {
+          log(`Dry run: the UpgradeCap was already destroyed (tx ${state.digest}); would set immutable: true in mainnet.json. Nothing was written.`);
+          return 0;
+        }
         writeRecord(locked);
         log(`The UpgradeCap was already destroyed (tx ${state.digest}): mainnet.json now says immutable: true.`);
         for (const l of explorerLinks(locked)) log(l);
@@ -203,6 +246,11 @@ export async function main(deps = realDeps()) {
       for (const l of explorerLinks(locked)) log(l);
       return 0;
     }
+
+    // --- never publish twice: the publisher must have no publish on mainnet yet (read-only) ---
+    const priorWhy = checkNoPriorPublish(await graphql(priorPublishesQuery(publisher)));
+    if (priorWhy && !args.dryRun) refuse(priorWhy);
+    if (priorWhy) log(`A real run would refuse: ${priorWhy}`);
 
     // --- dry run: built for the active env (mainnet, checked above); signs nothing, spends nothing ---
     let cost;
@@ -232,10 +280,20 @@ export async function main(deps = realDeps()) {
 
     if (!args.twoStep) {
       // One transaction: published and locked together, or neither.
-      issued = { publisher, oneTransaction: true };
+      issued = { publisher, oneTransaction: true, digest: null };
       const r = cli(ptbPublishArgs(PKG_DIR, { gasBudget: cost.budget }));
       if (!r.ok) throw new Error(`the publish-and-lock failed: ${lastLines(r)}`);
-      const pub = publishedAndLockedFrom(json(r.stdout));
+      // The answer as JSON, else as the printed table (in case --json isn't honoured); then confirmed on chain.
+      let parsed = null;
+      try {
+        parsed = json(r.stdout);
+      } catch {
+        parsed = null;
+      }
+      const seen = parsed ? publishedAndLockedFrom(parsed) : ptbTableFrom(r.stdout);
+      issued.digest = seen.digest;
+      const pub = await fromChain(seen.digest, publisher);
+      if (pub.packageId.toLowerCase() !== seen.packageId.toLowerCase()) throw new Error(`The CLI said package ${seen.packageId}, mainnet says ${pub.packageId}.`);
       issued.packageId = pub.packageId;
       const locked = mainnetRecord({ packageId: pub.packageId, publishDigest: pub.digest, publisher, publishedAt: now().toISOString(), makeImmutableDigest: pub.digest, oneTransaction: true });
       writeRecord(locked);
@@ -266,7 +324,8 @@ export async function main(deps = realDeps()) {
       return 1;
     }
     log(`FAILED: ${err?.message ?? err}`);
-    if (issued) for (const l of notLockedHelp(issued)) log(l);
+    if (issued?.oneTransaction) for (const l of oneTransactionHelp(issued)) log(l);
+    else if (issued) for (const l of notLockedHelp(issued)) log(l);
     return 1;
   }
 }

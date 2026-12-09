@@ -25,14 +25,23 @@ export const LOCK_GAS_BUDGET = 50_000_000n;
 export const PUBLISH_MARGIN_PERCENT = 20n;
 
 const ID = /^0x[0-9a-fA-F]{64}$/;
+/** A transaction digest: 32 bytes, base58. */
+const DIGEST = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-/** Reads the command line: `--dry-run`, `--confirm <words>`, `--two-step` (the fallback). Anything else is refused. */
+/**
+ * Reads the command line: `--dry-run`, `--confirm <words>`, `--two-step` (the fallback), `--record <digest>` (write
+ * mainnet.json from a one-transaction publish already on chain). Anything else is refused.
+ */
 export function parseArgs(argv) {
-  const out = { dryRun: false, confirm: null, twoStep: false, error: null };
+  const out = { dryRun: false, confirm: null, twoStep: false, record: null, error: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') out.dryRun = true;
     else if (a === '--two-step') out.twoStep = true;
+    else if (a === '--record') {
+      if (i + 1 >= argv.length || !DIGEST.test(argv[i + 1])) return { ...out, error: 'Give the publish transaction digest after --record.' };
+      out.record = argv[++i];
+    }
     else if (a === '--confirm') {
       if (i + 1 >= argv.length) return { ...out, error: 'Give the confirmation after --confirm, in quotes.' };
       out.confirm = argv[++i];
@@ -42,9 +51,9 @@ export function parseArgs(argv) {
   return out;
 }
 
-/** A real run needs the exact confirmation; a dry run needs none. */
-export function checkConfirm({ dryRun, confirm }) {
-  if (dryRun) return null;
+/** A real run needs the exact confirmation; a dry run needs none, nor does --record (it sends nothing). */
+export function checkConfirm({ dryRun, confirm, record = null }) {
+  if (dryRun || record) return null;
   if (confirm === CONFIRM_PHRASE) return null;
   return `Publishing to Sui mainnet spends real SUI and can't be undone. To go ahead, run it with --confirm "${CONFIRM_PHRASE}" exactly.`;
 }
@@ -235,9 +244,27 @@ export function ptbDryRunCost(out) {
   return { computation, storage, rebate, net: computation + storage - rebate, budget };
 }
 
-/** What the one-transaction publish did: one package, and no UpgradeCap left anywhere (make_immutable took it). */
+/**
+ * What the one-transaction publish did, from `--json`: one package, and no UpgradeCap left anywhere (make_immutable took
+ * it). When the answer carries the transaction's commands, they must be Publish, then make_immutable on Result 0.
+ */
 export function publishedAndLockedFrom(res) {
   if (res?.effects?.status?.status !== 'success') throw new Error(`The publish-and-lock failed: ${res?.effects?.status?.error ?? 'no status'}`);
+  const commands = res.transaction?.data?.transaction?.transactions;
+  if (Array.isArray(commands)) {
+    const call = commands[1]?.MoveCall;
+    const ok =
+      commands.length === 2 &&
+      commands[0]?.Publish !== undefined &&
+      call &&
+      norm(call.package) === norm('0x2') &&
+      call.module === 'package' &&
+      call.function === 'make_immutable' &&
+      Array.isArray(call.arguments) &&
+      call.arguments.length === 1 &&
+      call.arguments[0]?.Result === 0;
+    if (!ok) throw new Error("The transaction isn't a Publish followed by make_immutable on its result.");
+  }
   const changes = res.objectChanges ?? [];
   const pubs = changes.filter((c) => c.type === 'published');
   const caps = changes.filter((c) => c.type !== 'deleted' && /^0x0*2::package::UpgradeCap$/.test(String(c.objectType)));
@@ -247,6 +274,103 @@ export function publishedAndLockedFrom(res) {
   const digest = res.digest ?? res.effects.transactionDigest;
   if (!ID.test(String(packageId)) || !digest) throw new Error('The publish result has no readable ids.');
   return { packageId, digest };
+}
+
+/**
+ * The same, from the CLI's printed table (if `--json` isn't honoured, as with `--dry-run`): status Success, the
+ * commands Publish then make_immutable(Result 0), one package id, no UpgradeCap, and the transaction digest.
+ */
+export function ptbTableFrom(out) {
+  const text = String(out ?? '');
+  const effects = text.slice(Math.max(0, text.indexOf('Transaction Effects')));
+  if (!/Transaction Effects/.test(text) || !/Status:\s*Success/.test(effects)) throw new Error("The CLI's answer doesn't show a successful transaction.");
+  const digest = effects.match(/Digest:\s*([1-9A-HJ-NP-Za-km-z]{32,44})/)?.[1];
+  const commands = /0\s+Publish:[\s\S]*1\s+MoveCall:[\s\S]*Function:\s*make_immutable[\s\S]*Module:\s*package[\s\S]*Package:\s*0x0*2\b[\s\S]*Arguments:[\s\S]*Result 0/.test(text);
+  if (!commands || /\b2\s+[A-Z][A-Za-z]+:/.test(text.slice(0, text.indexOf('Transaction Effects')))) throw new Error("The transaction isn't a Publish followed by make_immutable on its result.");
+  if (/UpgradeCap/.test(text)) throw new Error('The answer shows an UpgradeCap: the package may NOT be locked.');
+  const packages = [...new Set([...text.matchAll(/PackageID:\s*(0x[0-9a-fA-F]{64})/g)].map((m) => m[1]))];
+  if (packages.length !== 1 || !digest) throw new Error("The CLI's answer has no single package id and digest.");
+  return { packageId: packages[0], digest };
+}
+
+// --- recording a one-transaction publish already on chain, and never publishing twice ---------------------------------
+
+/** GraphQL (read-only): a transaction's sender, commands and created objects. */
+export function recordQuery(digest) {
+  if (!DIGEST.test(String(digest))) throw new Error(`Not a transaction digest: ${digest}`);
+  return `{ chainIdentifier transaction(digest: "${digest}") { digest sender { address } kind { __typename ... on ProgrammableTransaction { commands { nodes { __typename ... on MoveCallCommand { function { fullyQualifiedName } arguments { __typename ... on TxResult { cmd ix } } } } } } } effects { status objectChanges { nodes { address idCreated idDeleted outputState { asMovePackage { address } asMoveObject { contents { type { repr } } } } } } } } }`;
+}
+
+/**
+ * A one-transaction publish-and-lock on mainnet, checked from recordQuery's answer: SUCCESS; sent by the publisher;
+ * exactly a Publish then a MoveCall to 0x2::package::make_immutable on Result 0; one package created (its id from
+ * the effects); no UpgradeCap left. Returns { packageId, digest }, or throws why not.
+ */
+export function oneTransactionPublishFrom(data, publisher) {
+  if (data?.chainIdentifier !== MAINNET_CHAIN.base58) throw new Error(`The GraphQL server isn't mainnet's (chain ${data?.chainIdentifier}).`);
+  const tx = data?.transaction;
+  if (!tx) throw new Error("Mainnet doesn't have that transaction (yet). Check the digest, or try again in a minute.");
+  if (tx.effects?.status !== 'SUCCESS') throw new Error(`That transaction didn't succeed (${tx.effects?.status}).`);
+  if (norm(tx.sender?.address) !== norm(publisher)) throw new Error(`That transaction was sent by ${tx.sender?.address}, not by the publisher ${publisher}.`);
+  const cmds = tx.kind?.__typename === 'ProgrammableTransaction' ? tx.kind.commands?.nodes ?? [] : [];
+  const call = cmds[1];
+  const fq = String(call?.function?.fullyQualifiedName ?? '');
+  const args = call?.arguments ?? [];
+  const lockOnResult0 =
+    cmds.length === 2 &&
+    cmds[0]?.__typename === 'PublishCommand' &&
+    call?.__typename === 'MoveCallCommand' &&
+    /^0x0*2::package::make_immutable$/.test(fq) &&
+    args.length === 1 &&
+    args[0]?.__typename === 'TxResult' &&
+    args[0].cmd === 0 &&
+    (args[0].ix == null || args[0].ix === 0);
+  if (!lockOnResult0) throw new Error("That transaction isn't a Publish followed by make_immutable on its result.");
+  const created = (tx.effects.objectChanges?.nodes ?? []).filter((c) => c.idCreated);
+  const packages = created.map((c) => c.outputState?.asMovePackage?.address).filter(Boolean);
+  if (packages.length !== 1 || !ID.test(String(packages[0]))) throw new Error(`Expected one package created, got ${packages.length}.`);
+  const caps = created.filter((c) => !c.idDeleted && /::package::UpgradeCap$/.test(String(c.outputState?.asMoveObject?.contents?.type?.repr ?? '')));
+  if (caps.length) throw new Error(`An UpgradeCap survived that transaction (${caps[0].address}): the package is NOT locked.`);
+  return { packageId: packages[0], digest: tx.digest };
+}
+
+/** How many of the publisher's latest transactions are checked for an earlier publish. */
+export const PRIOR_PUBLISH_WINDOW = 50;
+
+/** GraphQL (read-only): the publisher's latest transactions and their command kinds. */
+export function priorPublishesQuery(publisher) {
+  if (!ID.test(String(publisher))) throw new Error(`Not an address: ${publisher}`);
+  return `{ chainIdentifier transactions(last: ${PRIOR_PUBLISH_WINDOW}, filter: { sentAddress: "${publisher}" }) { pageInfo { hasPreviousPage } nodes { digest kind { __typename ... on ProgrammableTransaction { commands { nodes { __typename } } } } } } }`;
+}
+
+/**
+ * Refuses (words) if the publisher has published anything on mainnet already (so a rerun never publishes twice), or
+ * if it has more transactions than can be checked; null when it has never published.
+ */
+export function checkNoPriorPublish(data) {
+  if (data?.chainIdentifier !== MAINNET_CHAIN.base58) return `The GraphQL server isn't mainnet's (chain ${data?.chainIdentifier}).`;
+  const page = data?.transactions;
+  if (!page) return "Couldn't read the publisher's transactions on mainnet.";
+  const published = (page.nodes ?? []).filter((n) => (n.kind?.commands?.nodes ?? []).some((c) => c.__typename === 'PublishCommand')).map((n) => n.digest);
+  if (published.length) {
+    return `The publisher already published on mainnet (${published.join(', ')}). Never publish twice: if that was this vault, record it with npm run vault:sui:publish:mainnet -- --record ${published[0]}`;
+  }
+  if (page.pageInfo?.hasPreviousPage) return `The publisher has more than ${PRIOR_PUBLISH_WINDOW} transactions, too many to check for an earlier publish. Use a fresh publisher address.`;
+  return null;
+}
+
+/** The words after a one-transaction send whose result Bursr couldn't confirm. */
+export function oneTransactionHelp({ publisher, digest = null }) {
+  return [
+    '',
+    '!!! MAY BE PUBLISHED: Do NOT run this again !!!',
+    'The publish-and-lock was sent as ONE transaction. The package may already be published and locked.',
+    `Find the publish in the publisher's history: https://suiscan.xyz/mainnet/account/${publisher}`,
+    `Then run: npm run vault:sui:publish:mainnet -- --record ${digest ?? '<digest>'}`,
+    'That checks the transaction on mainnet (a Publish then make_immutable, no UpgradeCap left) before writing mainnet.json.',
+    'If the history shows no publish, nothing was published: it is then safe to run the publish again.',
+    '',
+  ];
 }
 
 // --- after a failure, and the lock-only mode -----------------------------------------------------------------------
