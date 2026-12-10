@@ -1,0 +1,12 @@
+{
+  "network": "mainnet",
+  "packageId": "0x35f1557a7c3a41452ff12d0ca0e6ffd72eb98a52e91d1051d40b8d497387a990",
+  "originalPackageId": "0x35f1557a7c3a41452ff12d0ca0e6ffd72eb98a52e91d1051d40b8d497387a990",
+  "immutable": true,
+  "makeImmutableDigest": "45prHfpXmKXgC4iKPPoATLLJLZJuL9SQQ3j2LhCHmnfw",
+  "oneTransaction": true,
+  "publishDigest": "45prHfpXmKXgC4iKPPoATLLJLZJuL9SQQ3j2LhCHmnfw",
+  "upgradeCapId": null,
+  "publishedAt": "2026-12-10T13:25:05.975Z",
+  "publisher": "0xe9c4c44713983927d0fb9c02a0df1bfc791ebe9c4ea7f39a70028c05131aabf5"
+}

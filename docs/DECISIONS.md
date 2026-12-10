@@ -524,3 +524,8 @@ Record each decision with date, reason and the doc line relied on.
 - [x] Telegram: token only in `.env`; chat linked by one-time code; web approvals remain the default for judges
 - [x] Final name: Bursr (11 Nov 2026)
 - [x] M3: does Agent API `withdraw` to a NEAR account handle USDC storage registration? **No** (9 Nov 2026): a public withdrawal of USDC to `stephentony.near` (`storage_balance_of` = null on the USDC contract) was refused with 409 `invalid_address` ("The recipient is not a valid address for this chain, or the provider refused it"). Bursr now checks `storage_balance_of` before paying a NEAR payee (`lib/near-storage.ts`) and says what to do; nothing is swapped or sent
+
+### 10 Dec 2026: Bursr vault published and locked on Sui mainnet
+- With the owner's explicit OK (after discussing immutable vs upgradable: locked, as decided 4 Dec), the vault was published and its UpgradeCap destroyed in ONE transaction: package `0x35f1557a7c3a41452ff12d0ca0e6ffd72eb98a52e91d1051d40b8d497387a990`, tx `45prHfpXmKXgC4iKPPoATLLJLZJuL9SQQ3j2LhCHmnfw` (https://suiscan.xyz/mainnet/tx/45prHfpXmKXgC4iKPPoATLLJLZJuL9SQQ3j2LhCHmnfw). Checked read-only afterwards: package owner Immutable, commands `Publish | 0x2::package::make_immutable`, no UpgradeCap left. Cost 1.1098 SUI.
+- Publisher `0xe9c4c44713983927d0fb9c02a0df1bfc791ebe9c4ea7f39a70028c05131aabf5`; Bursr's mainnet sponsor `0x3855eb39a49000062c5e652577679b9d1701cec540890f0cc244fc0511836433` (keys only in the git-ignored `.env.sui-mainnet`). The mainnet CLI config is separate (`SUI_CONFIG_DIR`), so testnet scripts are unaffected.
+- Contract changes from now on mean a new package and a move of each wallet (to be built as a one-approval move when ever needed); all app changes stay free.
