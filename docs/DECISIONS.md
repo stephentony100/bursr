@@ -391,7 +391,7 @@ Record each decision with date, reason and the doc line relied on.
     - Every 1Click quote is checked (recipient, assets, `EXACT_INPUT`, refund to the fee account, memo, signature, time left) and saved with its signature.
     - A send whose outcome is unclear is never re-sent while Horizon lags (`stellarTxLanding`).
     - Holds have time limits: 6 hours for proof of funds, 3 failed sends, and 2 hours past the quote's deadline. Each comes with plain words.
-    - Blocked today: without `ONECLICK_API_KEY`, dry quotes from Stellar answer "Quoting for this pair is not available" (8 Dec 2026).
+    - On 8 Dec 2026, dry quotes from Stellar answered "Quoting for this pair is not available". **Resolved 10 Dec 2026:** dry quotes Stellar USDC → Sui USDC now succeed, with or without `ONECLICK_API_KEY`: $5 → 4.978492 (0.43%), $20 → 19.973962 (0.13%), $100 → 99.949805 (0.05%), about 42 s. The refund address must be a Stellar account that holds a USDC trustline; the 8 Dec failure was likely due to the request, not a missing key. The key gave the same price on dry quotes; it is kept for live quotes (partner fee schedule).
   - **Practice (Task 6),** Sui testnet with `LINQ_MODE=practice`:
     - A stand-in provider makes Linq-shaped orders that go through the same checks.
     - The vault really pays test USDC to the stand-in for payouts and cash-outs; the bank side is simulated.
@@ -472,7 +472,7 @@ Record each decision with date, reason and the doc line relied on.
 
 - 9 Dec 2026: **Mainnet checklist** (Sui edition; one list, merging the ledger's items; each real-money step only with the owner's OK at the time).
   - [ ] Publish with `npm run vault:sui:publish:mainnet -- --confirm "publish to mainnet"`: one transaction publishes and destroys the `UpgradeCap` (`make_immutable`); commit `mainnet.json` (and `Published.toml`, `Move.lock` if the CLI changed them).
-  - [ ] Get `ONECLICK_API_KEY` (partners.near-intents.org), then retry a Stellar → Sui dry quote (it said "pair not available" without a key).
+  - [x] Get `ONECLICK_API_KEY` (partners.near-intents.org) and retry a Stellar → Sui dry quote: done 10 Dec 2026, quotes succeed. Set the key in the mainnet deployment's env (never committed). The refund address (Bursr's Stellar fee account) must hold a USDC trustline.
   - [ ] Confirm 1Click's Stellar deposit memo type (`Memo.text` or `Memo.id`), in writing or with a minimum live deposit.
   - [ ] Confirm Linq's onramp status carries `txHash`.
   - [ ] Confirm 1Click refunds carry `originChainTxHashes` (a refund without it is held after 6 hours).
