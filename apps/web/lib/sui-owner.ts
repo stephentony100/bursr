@@ -143,8 +143,12 @@ import { trustSignedPayees } from "./trust";
 //   within the sponsor's ceiling across every business (lib/sui.ts): held when
 //   the approval is prepared, recorded when it is sent, released when it never
 //   is. Past the allowance the owner is told to try again tomorrow, past the
-//   ceiling that Bursr is busy. Pausing payments (agent_freeze) is never
-//   refused, but still counted.
+//   owners' share of the ceiling (60%, the rest kept for agent payments) that
+//   Bursr is busy. Pausing payments (agent_freeze) is never refused for the
+//   allowance (the first 3 a UTC day skip the ceiling too), but still counted.
+// - At most MAX_PENDING_APPROVALS (3) approvals wait for the passkey per
+//   business, one per kind: a new one of a kind replaces the older one and
+//   frees what it held (withApprovalSlot).
 // - A sign-in (passkey address) creates at most one wallet a UTC day: checked
 //   when setup is prepared, claimed with a compare-and-set right before it is
 //   sent, and given back if it certainly created nothing.
@@ -238,6 +242,8 @@ interface OwnerPay {
 interface Pending {
   kind: SuiOwnerKind;
   ownerId: string;
+  /** The business it is for: at most MAX_PENDING_APPROVALS wait per business (withApprovalSlot). */
+  businessId: string;
   bytes: Uint8Array;
   digest: string;
   sponsorSignature: string;
@@ -1095,8 +1101,9 @@ export async function prepareSuiOwnerTx(
   kind: SuiOwnerKind,
   opts: { amount?: bigint; itemId?: string; orderId?: string } = {},
 ): Promise<PreparedSuiTx> {
-  const { address } = await assertSuiOwner(db, owner);
-  if (kind !== "vault_create") return prepareOwnerTx(db, owner, address, kind, opts);
+  const { business, address } = await assertSuiOwner(db, owner);
+  forgetExpired();
+  if (kind !== "vault_create") return withApprovalSlot(db, business.id, kind, () => prepareOwnerTx(db, owner, address, kind, opts, business.id));
   // One setup at a time per owner: a second press while one is being prepared is refused.
   if (preparingSetup.has(owner.accountId)) throw new Error("Your Bursr wallet is already being set up. Please wait a moment.");
   preparingSetup.add(owner.accountId);
@@ -1107,7 +1114,7 @@ export async function prepareSuiOwnerTx(
         throw new Error("Your Bursr wallet is already being set up. Please wait a moment.");
       }
     }
-    const prepared = await prepareOwnerTx(db, owner, address, kind, opts);
+    const prepared = await withApprovalSlot(db, business.id, kind, () => prepareOwnerTx(db, owner, address, kind, opts, business.id));
     // Only the newest setup approval stays usable, so two can never both be sent.
     for (const [id, e] of pending) if (e.kind === "vault_create" && e.ownerId === owner.accountId && id !== prepared.correlationId) dropPending(id);
     return prepared;
@@ -1116,7 +1123,68 @@ export async function prepareSuiOwnerTx(
   }
 }
 
-async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: string, kind: SuiOwnerKind, opts: { amount?: bigint; itemId?: string; orderId?: string }): Promise<PreparedSuiTx> {
+/** The most approvals a business can have waiting for the passkey at once, across kinds (and one of each kind). */
+export const MAX_PENDING_APPROVALS = 3;
+export const TOO_MANY_APPROVALS = "Finish or cancel your other approvals first.";
+const ON_ITS_WAY = "An approval like this one is already on its way. Wait a moment, then try again.";
+// Prepares running now, per business (counted with the approvals waiting, so prepares at once can't pass the limit).
+const preparing = new Map<string, number>();
+
+/**
+ * Each approval waiting for the passkey holds its network fee against the owner's allowance and Bursr's ceiling across
+ * every business (lib/sui.ts), so a business may have only MAX_PENDING_APPROVALS waiting, one per kind. A new prepare
+ * of a kind replaces the older one of that kind: it is dropped (its fee hold freed, the payment or cash-out it claimed
+ * given back) before the new one is built; of two of a kind prepared at once, the one finished last stays. One already on
+ * its way can't be replaced. Past the limit: TOO_MANY_APPROVALS. The check and the count are made before any await, so
+ * prepares at once can't pass it together.
+ */
+async function withApprovalSlot(db: PrismaClient, businessId: string, kind: SuiOwnerKind, prepare: () => Promise<PreparedSuiTx>): Promise<PreparedSuiTx> {
+  const sameKind = () => [...pending].filter(([, e]) => e.businessId === businessId && !e.sent && e.kind === kind);
+  const waiting = [...pending].filter(([, e]) => e.businessId === businessId && !e.sent);
+  const same = sameKind();
+  if (same.some(([, e]) => e.inFlight)) throw new Error(ON_ITS_WAY);
+  if (waiting.length - same.length + (preparing.get(businessId) ?? 0) >= MAX_PENDING_APPROVALS) throw new Error(TOO_MANY_APPROVALS);
+  preparing.set(businessId, (preparing.get(businessId) ?? 0) + 1);
+  try {
+    await replace(db, same);
+    const prepared = await prepare();
+    // Two of a kind prepared at once: the one finished last stays, the other is given up.
+    await replace(db, sameKind().filter(([id, e]) => id !== prepared.correlationId && !e.inFlight));
+    return prepared;
+  } finally {
+    const left = (preparing.get(businessId) ?? 1) - 1;
+    if (left > 0) preparing.set(businessId, left);
+    else preparing.delete(businessId);
+  }
+}
+
+/** Drops these approvals at once (a submit from then on finds them timed out), then gives back what each held. */
+async function replace(db: PrismaClient, entries: [string, Pending][]) {
+  for (const [id] of entries) pending.delete(id);
+  for (const [, e] of entries) await giveUpUnsent(db, e);
+}
+
+/** An approval that will never be sent (cancelled or replaced): its fee hold is freed, and the payment or cash-out it claimed goes back. */
+async function giveUpUnsent(db: PrismaClient, entry: Pending) {
+  entry.hold?.release();
+  if (entry.pay) await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode, { unsentOnly: true });
+  if (entry.cashOut) await releaseSuiCashOut(db, entry.cashOut.orderId, entry.cashOut.claimRef);
+}
+
+/** Tests only: forgets every prepared approval, freeing what each held. */
+export function forgetApprovalsForTests(): void {
+  for (const id of [...pending.keys()]) dropPending(id);
+  preparing.clear();
+}
+
+async function prepareOwnerTx(
+  db: PrismaClient,
+  owner: OwnerSession,
+  address: string,
+  kind: SuiOwnerKind,
+  opts: { amount?: bigint; itemId?: string; orderId?: string },
+  businessId: string,
+): Promise<PreparedSuiTx> {
   const passkey = await db.suiPasskey.findUnique({ where: { address } });
   if (!passkey) throw new Error("Approving needs your passkey. Sign in with your passkey first.");
   const { rpId } = passkeyConfig();
@@ -1129,7 +1197,7 @@ async function prepareOwnerTx(db: PrismaClient, owner: OwnerSession, address: st
   const record = await getAccountRecord(db);
   const correlationId = randomBytes(16).toString("hex");
   const tx = new Transaction();
-  const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId };
+  const entry: Omit<Pending, "bytes" | "digest" | "sponsorSignature" | "expiresAt"> = { kind, ownerId: owner.accountId, businessId };
   let summary: string;
   let tooBig = TOO_MANY_CHANGES;
   let pay:
@@ -1729,8 +1797,7 @@ export async function cancelSuiOwnerTx(db: PrismaClient, owner: OwnerSession, co
   if (!entry || entry.ownerId !== owner.accountId) return;
   if (entry.inFlight || entry.sent) throw new Error("This confirmation is already on its way.");
   dropPending(correlationId);
-  if (entry.pay) await releaseOwnerPay(db, entry.pay.itemId, entry.pay.payingCode, { unsentOnly: true });
-  if (entry.cashOut) await releaseSuiCashOut(db, entry.cashOut.orderId, entry.cashOut.claimRef);
+  await giveUpUnsent(db, entry);
 }
 
 /**

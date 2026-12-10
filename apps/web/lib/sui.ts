@@ -1674,11 +1674,15 @@ async function countSweepFee(db: PrismaClient, mist: bigint, hold: SuiFeeHold | 
 //   SUI_DAILY_SWEEP_BUDGET). Anyone can send coins there, so the sweep's spend never touches the
 //   agent's allowance: nobody can use up payday by sending dust;
 // - the ceiling (SUI_DAILY_SPONSOR_CEILING): everything the sponsor pays, all pots and all businesses together,
-//   counted in one shared setting with a compare-and-set. Past it the agent waits until tomorrow, the owner is
-//   told Bursr is busy, and sweeps and practice top-ups wait.
-// Pausing payments (the owner's agent_freeze, the agent's emergency freeze) is a safety action: it is never
-// refused by any of them, and what it cost is still counted. Its exemption is bound to a transaction that only
-// calls vault::freeze_payments (buildOwnerFreezeSponsored, buildAgentFreezeSponsored).
+//   counted in one shared setting with a compare-and-set. Owner approvals, sweeps and practice top-ups together
+//   (spent and held) may use only SUI_SPONSOR_NON_AGENT_PERCENT of it (60%): the rest is kept for agent payments,
+//   so approvals prepared and never signed can't hold up anyone's payday. Agent payments are refused only at the
+//   whole ceiling. Past their share the owner is told Bursr is busy and sweeps and practice top-ups wait; past the
+//   ceiling the agent waits a little (lib/agent-account/sui.ts: 15-30 minutes, as unsigned approvals lapse).
+// The agent's emergency freeze is a safety action: never refused by any of them, what it cost still counted. The
+// owner's pause is never refused for the owner's pot; the first SUI_FREEZES_EXEMPT_A_DAY a (UTC) day skip the
+// ceiling too, later ones are held in the owner's share like any approval. Each exemption is bound to a transaction
+// that only calls vault::freeze_payments (buildOwnerFreezeSponsored, buildAgentFreezeSponsored).
 
 /** What Bursr's sponsor pays in network fees for one business's agent in a day by default: 0.2 SUI. */
 export const SUI_DAILY_FEE_BUDGET = 200_000_000n;
@@ -1688,13 +1692,21 @@ export const SUI_DAILY_OWNER_FEE_BUDGET = 500_000_000n;
 export const SUI_DAILY_SWEEP_BUDGET = 50_000_000n;
 /** The most Bursr's sponsor pays in a UTC day across every business, by default: 5 SUI. */
 export const SUI_DAILY_SPONSOR_CEILING = 5_000_000_000n;
+/**
+ * Of that ceiling, the most (percent) owner approvals, sweeps and practice top-ups may use together, spent and held, by
+ * default: 60. The rest is kept for agent payments. SUI_SPONSOR_NON_AGENT_PERCENT in .env (1-100) can change it.
+ */
+export const SUI_SPONSOR_NON_AGENT_PERCENT = 60;
 export const SUI_FEE_BUDGET_USED_UP = "Bursr's daily network-fee allowance for your wallet is used up. Payments continue tomorrow.";
 export const SUI_OWNER_FEE_USED_UP = "Bursr's network-fee allowance for your wallet is used up for today. Try again tomorrow.";
 /** The owner's words past the sponsor's daily ceiling. */
 export const SUI_SPONSOR_BUSY = "Bursr is busy. Try again later.";
-/** The agent's words past the sponsor's daily ceiling (it waits until the next UTC day). */
-export const SUI_SPONSOR_BUSY_AGENT = "Bursr is busy today. Payments continue tomorrow.";
-/** The shared setting (lib/tenant.ts GLOBAL_SETTINGS) counting the sponsor's spend today: JSON { day (UTC), mist }. */
+/** The agent's words past the sponsor's daily ceiling (it tries again in 15-30 minutes, as unsigned approvals lapse). */
+export const SUI_SPONSOR_BUSY_AGENT = "Bursr is busy just now. I'll try again in under half an hour.";
+/**
+ * The shared setting (lib/tenant.ts GLOBAL_SETTINGS) counting the sponsor's spend today: JSON { day (UTC), mist, others }
+ * (others: the part of mist that wasn't agent payments).
+ */
 export const SUI_SPONSOR_SPENT_KEY = "sui_sponsor_spent_today";
 export type FeePot = "fees" | "sweep" | "owner";
 /** Setting keys (kept per business: lib/tenant.ts), one per local day and pot: `<prefix>YYYY-MM-DD`, MIST as a decimal string. */
@@ -1724,6 +1736,17 @@ export function dailySweepBudget(): bigint {
 /** The sponsor's daily ceiling across every business: SUI_DAILY_SPONSOR_CEILING from .env when it is a whole number of MIST above 0, else 5 SUI. */
 export function dailySponsorCeiling(): bigint {
   return mistFromEnv(readEnv().SUI_DAILY_SPONSOR_CEILING, SUI_DAILY_SPONSOR_CEILING);
+}
+
+/** The non-agent share of the ceiling in force: SUI_SPONSOR_NON_AGENT_PERCENT from .env when a whole number 1-100, else 60. */
+export function sponsorNonAgentPercent(): number {
+  const raw = readEnv().SUI_SPONSOR_NON_AGENT_PERCENT;
+  return raw && /^\d{1,3}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 100 ? Number(raw) : SUI_SPONSOR_NON_AGENT_PERCENT;
+}
+
+/** The most owner approvals, sweeps and practice top-ups may use of today's ceiling together, in MIST. */
+export function sponsorNonAgentShare(): bigint {
+  return (dailySponsorCeiling() * BigInt(sponsorNonAgentPercent())) / 100n;
 }
 
 const budgetOf = (pot: FeePot) => (pot === "fees" ? dailyFeeBudget() : pot === "owner" ? dailyOwnerFeeBudget() : dailySweepBudget());
@@ -1803,29 +1826,44 @@ async function readSpent(db: PrismaClient, pot: FeePot, day: string): Promise<bi
   return row && /^\d+$/.test(row.value) ? BigInt(row.value) : 0n;
 }
 
-/** The ceiling's count as stored: { day, mist }, or nothing readable. */
-function readGlobal(value: string | undefined): { day: string; mist: bigint } | null {
+/** The ceiling's count as stored: { day, mist, others } (others: the non-agent part of mist), or nothing readable. */
+function readGlobal(value: string | undefined): { day: string; mist: bigint; others: bigint } | null {
   if (!value) return null;
   try {
-    const v = JSON.parse(value) as { day?: unknown; mist?: unknown };
-    return typeof v.day === "string" && typeof v.mist === "string" && /^\d+$/.test(v.mist) ? { day: v.day, mist: BigInt(v.mist) } : null;
+    const v = JSON.parse(value) as { day?: unknown; mist?: unknown; others?: unknown };
+    if (typeof v.day !== "string" || typeof v.mist !== "string" || !/^\d+$/.test(v.mist)) return null;
+    const others = typeof v.others === "string" && /^\d+$/.test(v.others) ? BigInt(v.others) : 0n;
+    return { day: v.day, mist: BigInt(v.mist), others };
   } catch {
     return null;
   }
 }
 
-async function readGlobalSpent(db: PrismaClient, day: string): Promise<bigint> {
+/** What the sponsor spent on `day` (UTC) across every business: all of it, and the part that wasn't agent payments. */
+async function readGlobalCounts(db: PrismaClient, day: string): Promise<{ all: bigint; others: bigint }> {
   const g = readGlobal((await db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } }))?.value);
-  return g && g.day === day ? g.mist : 0n;
+  return g && g.day === day ? { all: g.mist, others: g.others } : { all: 0n, others: 0n };
 }
 
-/** Adds `mist` to the ceiling's count for `day` (UTC) with a compare-and-set. A day already past is left as it is. */
-async function addGlobalSpent(db: PrismaClient, day: string, mist: bigint): Promise<void> {
+async function readGlobalSpent(db: PrismaClient, day: string): Promise<bigint> {
+  return (await readGlobalCounts(db, day)).all;
+}
+
+/**
+ * Adds `mist` to the ceiling's count for `day` (UTC) with a compare-and-set, and to its non-agent part unless it was an
+ * agent payment (`pot` "fees"). A day already past is left as it is.
+ */
+async function addGlobalSpent(db: PrismaClient, day: string, mist: bigint, pot: FeePot): Promise<void> {
   for (let i = 0; i < 50; i++) {
     const row = await db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } });
     const g = readGlobal(row?.value);
     if (g && g.day > day) return; // a later day is counted now: an earlier day's spend no longer matters
-    const value = JSON.stringify({ day, mist: ((g && g.day === day ? g.mist : 0n) + mist).toString() });
+    const same = g && g.day === day ? g : null;
+    const value = JSON.stringify({
+      day,
+      mist: ((same?.mist ?? 0n) + mist).toString(),
+      others: ((same?.others ?? 0n) + (pot === "fees" ? 0n : mist)).toString(),
+    });
     if (!row) {
       try {
         await db.setting.create({ data: { key: SUI_SPONSOR_SPENT_KEY, value } });
@@ -1845,10 +1883,26 @@ export function releaseFeeHoldsForTests(): void {
   feeHolds.clear();
 }
 
-function heldFor(key: string): bigint {
+function heldFor(key: string, { othersOnly = false }: { othersOnly?: boolean } = {}): bigint {
   let sum = 0n;
-  for (const h of feeHolds.get(key) ?? []) sum += h.mist;
+  for (const h of feeHolds.get(key) ?? []) if (!othersOnly || h.pot !== "fees") sum += h.mist;
   return sum;
+}
+
+/**
+ * The sponsor's ceiling for one more transaction in `pot`, run inside the ceiling's lock: refuses with SuiSponsorBusy
+ * when today's spend everywhere plus what is held plus `estimateMist` would pass the ceiling, or, for anything but an
+ * agent payment, when the same counted over owner approvals, sweeps and practice top-ups would pass their share.
+ */
+async function ceilingCheck(db: PrismaClient, globalDay: string, pot: FeePot, estimateMist: bigint): Promise<void> {
+  const counts = await readGlobalCounts(db, globalDay);
+  const all = counts.all + heldFor(globalHoldKey(globalDay));
+  const ceiling = dailySponsorCeiling();
+  if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
+  if (pot === "fees") return;
+  const others = counts.others + heldFor(globalHoldKey(globalDay), { othersOnly: true });
+  const share = sponsorNonAgentShare();
+  if (others + estimateMist > share) throw new SuiSponsorBusy(others, share, pot);
 }
 
 function addHold(businessId: string, pot: FeePot, day: string, globalDay: string, mist: bigint, { inPot = true }: { inPot?: boolean } = {}): SuiFeeHold {
@@ -1894,9 +1948,7 @@ async function budgetCheck(db: PrismaClient, pot: FeePot, estimateMist: bigint, 
     if (spent + estimateMist > budget) throw new SuiFeeBudgetUsedUp(spent, budget, pot);
     // The ceiling's lock is only ever taken inside a business's, never the other way round.
     return withFeeLock(GLOBAL, async () => {
-      const all = (await readGlobalSpent(db, globalDay)) + heldFor(globalHoldKey(globalDay));
-      const ceiling = dailySponsorCeiling();
-      if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
+      await ceilingCheck(db, globalDay, pot, estimateMist);
       return addHold(businessId, pot, day, globalDay, estimateMist);
     });
   });
@@ -1909,7 +1961,8 @@ const FREEZE_EXEMPT_KEY = "sui_freeze_exempt:";
 
 /**
  * The owner's pause: never checked against the business's pot. The first SUI_FREEZES_EXEMPT_A_DAY of the UTC day skip
- * the ceiling as well (counted with a compare-and-set); any later one is held against the ceiling only.
+ * the ceiling as well (counted with a compare-and-set); any later one is held against the ceiling (and the owner,
+ * sweep and practice share of it) only.
  */
 async function dailyExemptHold(db: PrismaClient, pot: FeePot, estimateMist: bigint, now: Date): Promise<SuiFeeHold> {
   const { businessId, day } = await feeDay(db, now);
@@ -1931,9 +1984,7 @@ async function dailyExemptHold(db: PrismaClient, pot: FeePot, estimateMist: bigi
       return { businessId, day, globalDay, mist: 0n, pot, exempt: true as const, release() {} };
     }
     return withFeeLock(GLOBAL, async () => {
-      const all = (await readGlobalSpent(db, globalDay)) + heldFor(globalHoldKey(globalDay));
-      const ceiling = dailySponsorCeiling();
-      if (all + estimateMist > ceiling) throw new SuiSponsorBusy(all, ceiling, pot);
+      await ceilingCheck(db, globalDay, pot, estimateMist);
       return addHold(businessId, pot, day, globalDay, estimateMist, { inPot: false });
     });
   });
@@ -1963,7 +2014,7 @@ export async function sweepSpentToday(db: PrismaClient, { now = new Date() }: { 
   return readSpent(db, "sweep", day);
 }
 
-/** What the sponsor has paid today (UTC) across every business, in MIST: what the ceiling counts. */
+/** What the sponsor has paid today (UTC) across every business, in MIST: what the ceiling counts (agent payments and the rest). */
 export async function sponsorSpentEverywhereToday(db: PrismaClient, { now = new Date() }: { now?: Date } = {}): Promise<bigint> {
   return readGlobalSpent(db, utcDay(now));
 }
@@ -2005,7 +2056,7 @@ export async function recordSponsorSpend(
       const key = `${SPENT_KEY[into]}${day}`;
       const value = ((await readSpent(db, into, day)) + mist).toString();
       await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
-      await withFeeLock(GLOBAL, () => addGlobalSpent(db, globalDay, mist));
+      await withFeeLock(GLOBAL, () => addGlobalSpent(db, globalDay, mist, into));
     }
     // Only once recorded: if a write failed, the hold keeps counting until it frees itself.
     hold?.release();

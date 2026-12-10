@@ -11,7 +11,7 @@ import { NAIRA_BANK } from "./naira-payee";
 import { telegramOwnerSession } from "./owner";
 import { claimWalletCreation, releaseFeeHoldsForTests, SuiOutcomeUnknown, SuiVaultRefusal, walletCreatedToday } from "./sui";
 import { suiNetwork, suiUsdcToken } from "./sui-network";
-import { cancelSuiOwnerTx, checkSuiSetup, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, type PreparedSuiTx } from "./sui-owner";
+import { cancelSuiOwnerTx, checkSuiSetup, forgetApprovalsForTests, MAX_PENDING_APPROVALS, prepareSuiOwnerTx, startSuiNairaOut, submitSuiOwnerTx, TOO_MANY_APPROVALS, type PreparedSuiTx } from "./sui-owner";
 import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts, suiCashOutView } from "./sui-cash-out";
 import { suiCashOutWords } from "../components/sui-outcome";
 import { makeSuiPracticeRamp } from "./ramp";
@@ -260,6 +260,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  forgetApprovalsForTests();
   releaseFeeHoldsForTests();
 });
 afterAll(() => t.close());
@@ -883,7 +884,7 @@ describe("Bursr's daily network-fee allowance for the owner's approvals", () => 
     h.chain.balance = 50_000_000n;
     process.env.SUI_DAILY_OWNER_FEE_BUDGET = String((await spent()) + 5_000_000n); // room for one 3.9M approval, not two
     const first = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
-    await expect(prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n })).rejects.toThrow("Try again tomorrow.");
+    await expect(prepareSuiOwnerTx(t.db, owner, "agent_unfreeze")).rejects.toThrow("Try again tomorrow.");
     await cancelSuiOwnerTx(t.db, owner, first.correlationId);
     const second = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
     // Sent: what it burned is recorded and the rest of its hold is free.
@@ -891,6 +892,58 @@ describe("Bursr's daily network-fee allowance for the owner's approvals", () => 
     const before = await spent();
     await submitSuiOwnerTx(t.db, owner, { correlationId: second.correlationId, signature: await sign(second) });
     expect((await spent()) - before).toBe(1_000_000n);
+  });
+
+  it("a new approval of the same kind replaces the older one and frees its hold: approvals never pile up", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    process.env.SUI_DAILY_OWNER_FEE_BUDGET = String((await spent()) + 5_000_000n); // room for one 3.9M approval, not two
+    const first = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    // Pressed again: the first approval's hold is freed before the new one is checked, so the new one fits.
+    const second = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 2_000_000n });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: first.correlationId, signature: await sign(first) })).rejects.toThrow(/ran out of time/);
+    h.executeSigned.mockResolvedValueOnce({ ...done(digestOf(second)), gasUsed: 1_000_000n });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: second.correlationId, signature: await sign(second) })).resolves.toMatchObject({ state: "done" });
+    expect(h.executeSigned).toHaveBeenCalledTimes(1);
+  });
+
+  it("at most 3 approvals wait at once per business, one of each kind; past that: finish or cancel the others first", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    expect(MAX_PENDING_APPROVALS).toBe(3);
+    expect(TOO_MANY_APPROVALS).toBe("Finish or cancel your other approvals first.");
+    const w = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 1_000_000n });
+    await prepareSuiOwnerTx(t.db, owner, "agent_freeze");
+    await prepareSuiOwnerTx(t.db, owner, "agent_unfreeze");
+    const before = await spent();
+    // A fourth kind is refused before anything is built or held.
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(TOO_MANY_APPROVALS);
+    // The same kind again replaces, so it is allowed.
+    const w2 = await prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: 2_000_000n });
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow(TOO_MANY_APPROVALS);
+    // Cancelling one frees its place.
+    await cancelSuiOwnerTx(t.db, owner, w2.correlationId);
+    await expect(prepareSuiOwnerTx(t.db, owner, "rules_update")).rejects.toThrow("Nothing to confirm.");
+    expect(await spent()).toBe(before);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: w.correlationId, signature: await sign(w) })).rejects.toThrow(/ran out of time/);
+  });
+
+  it("prepares at once can't pass the limit together, and only one of a kind is left", async () => {
+    await withVault();
+    h.chain.balance = 50_000_000n;
+    const results = await Promise.allSettled(Array.from({ length: 5 }, (_, i) => prepareSuiOwnerTx(t.db, owner, "withdraw", { amount: BigInt(i + 1) * 1_000_000n })));
+    const made = results.filter((r): r is PromiseFulfilledResult<PreparedSuiTx> => r.status === "fulfilled").map((r) => r.value);
+    expect(made.length).toBeLessThanOrEqual(MAX_PENDING_APPROVALS);
+    expect(results.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason.message === TOO_MANY_APPROVALS)).toBe(true);
+    // Of the ones prepared, only the last one finished can still be sent.
+    let usable = 0;
+    for (const p of made) {
+      h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
+      const r = await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) }).catch((e: Error) => e);
+      if (!(r instanceof Error)) usable++;
+      else expect(r.message).toMatch(/ran out of time/);
+    }
+    expect(usable).toBe(1);
   });
 
   it("a refusal on the network records what it burned and frees the rest of its hold", async () => {
@@ -1926,20 +1979,23 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     expect(vecU8(built.pure(built.calls[0].args[1]))).toEqual(suiPaymentKey(`${item.id}:owner:1`));
   });
 
-  it("the setup fee is claimed with the approval, given back when it is cancelled, and never charged by two payments", async () => {
+  it("the setup fee is claimed with the approval, given back when it is cancelled or replaced, and never charged by two payments", async () => {
     const a = await oneOff();
     const b = await oneOff();
     const pa = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: a.id });
     expect(pa.summary).toMatch(/one-time \$0\.50 setup/);
     expect((await setupSetting())?.value).toBe(a.id);
-    // While a's approval holds it, b's approval carries none.
+    // A second "Pay it yourself" replaces the first (one approval of a kind at a time): a's approval is gone, its claim
+    // on the payment and on the setup fee given back, so only b's approval carries the setup fee.
     const pb = await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id });
-    expect(pb.summary).not.toMatch(/setup/);
-    expect(decode(pb).calls.length).toBe(2);
-    expect(u64(decode(pb).pure(decode(pb).calls[1].args[3]))).toBe(150_000n);
-    // a is cancelled: the setup fee is free again.
-    await cancelSuiOwnerTx(t.db, owner, pa.correlationId);
+    expect(pb.summary).toMatch(/one-time \$0\.50 setup/);
+    expect((await setupSetting())?.value).toBe(b.id);
+    expect(await t.db.planItem.findUnique({ where: { id: a.id } })).toMatchObject({ payStatus: "waiting" });
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: pa.correlationId, signature: await sign(pa) })).rejects.toThrow(/ran out of time/);
+    // b is cancelled: the setup fee is free again.
+    await cancelSuiOwnerTx(t.db, owner, pb.correlationId);
     expect(await setupSetting()).toBeNull();
+    expect(h.executeSigned).not.toHaveBeenCalled();
   });
 
   it("a payment that carried the setup fee and came back refunded gives it up: the next one that goes through carries it", async () => {
@@ -2209,9 +2265,10 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
 
   it("a replay is guarded: the same approval is never sent twice, and a sent cash-out can't be approved again", async () => {
     const view = await start();
+    const first = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
+    // A second press replaces the first approval, which can then never be sent.
     const p = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id });
-    // A second approval while the first holds it is refused.
-    await expect(prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: view.id })).rejects.toThrow(/already waiting for your approval/);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: first.correlationId, signature: await sign(first) })).rejects.toThrow(/ran out of time/);
     h.executeSigned.mockResolvedValueOnce(done(digestOf(p)));
     const signature = await sign(p);
     await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature });
@@ -2647,10 +2704,11 @@ describe("pay it yourself on another chain (a week that came back through 1Click
     await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).resolves.toMatchObject({ kind: "pay_crosschain_owner" });
   });
 
-  it("a sent or delivered twin for that week blocks it; a second approval while one is open is refused", async () => {
+  it("a sent or delivered twin for that week blocks it; a second approval replaces the one open", async () => {
     const item = await cameBack();
+    const first = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
     const p = await prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id });
-    await expect(prepareSuiOwnerTx(t.db, owner, "pay_crosschain_owner", { itemId: item.id })).rejects.toThrow(/already being paid/);
+    await expect(submitSuiOwnerTx(t.db, owner, { correlationId: first.correlationId, signature: await sign(first) })).rejects.toThrow(/ran out of time/);
     await cancelSuiOwnerTx(t.db, owner, p.correlationId);
     const plan = await t.db.plan.create({ data: { capLeftUsd: "0", status: "done" } });
     await t.db.planItem.create({

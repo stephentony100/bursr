@@ -140,12 +140,16 @@ const EnvSchema = z.object({
   // Past it, the agent waits until the next day. The agent's emergency pause is never refused by it (still counted).
   SUI_DAILY_FEE_BUDGET: optional,
   // The network fees Bursr pays for one business's own approvals (passkey) in a day, in MIST, apart from the agent's.
-  // Empty means 0.5 SUI (500000000). Past it, the owner is told to try again tomorrow; pausing payments is never refused.
+  // Empty means 0.5 SUI (500000000). Past it, the owner is told to try again tomorrow; pausing payments is never refused
+  // for it.
   SUI_DAILY_OWNER_FEE_BUDGET: optional,
   // The most network fee Bursr's sponsor pays in a UTC day across every business (owner, agent, sweeps and practice),
-  // in MIST. Empty means 5 SUI (5000000000). Past it the agent waits until tomorrow, owners are told Bursr is busy,
-  // sweeps wait; pausing payments is never refused.
+  // in MIST. Empty means 5 SUI (5000000000). Past it the agent tries again in 15-30 minutes, owners are told Bursr is
+  // busy, sweeps wait. Only the agent's emergency pause and each business's first 3 pauses a UTC day skip it.
   SUI_DAILY_SPONSOR_CEILING: optional,
+  // Of that ceiling, the most (percent, 1-100) owner approvals, sweeps and practice top-ups may use together, spent and
+  // held: the rest is kept for agent payments. Empty means 60.
+  SUI_SPONSOR_NON_AGENT_PERCENT: optional,
   // The network fees Bursr pays in a day, per business, to pull in coins sent to its vault's address, in MIST.
   // Kept apart from the agent's allowance so nobody can use that up by sending dust. Empty means 0.05 SUI (50000000).
   SUI_DAILY_SWEEP_BUDGET: optional,

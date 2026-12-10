@@ -96,6 +96,12 @@ const refused = (code: Refusal["code"], layer: Refusal["layer"], message: string
   refusal: retryAt ? { code, layer, message, retryAt } : { code, layer, message },
 });
 const keyUnusable = (): ActionOutcome => refused("policy_action_denied", "policy", KEY_UNUSABLE);
+/** How soon the agent tries again past the sponsor's ceiling: 15 minutes, plus up to 15 more spread at random. */
+export const SPONSOR_BUSY_RETRY_MIN_MS = 15 * 60 * 1000;
+export const SPONSOR_BUSY_RETRY_SPREAD_MS = 15 * 60 * 1000;
+export function sponsorBusyRetryAt(now = new Date(), random = Math.random): Date {
+  return new Date(now.getTime() + SPONSOR_BUSY_RETRY_MIN_MS + Math.floor(random() * SPONSOR_BUSY_RETRY_SPREAD_MS));
+}
 const accepted = (correlationId: string): ActionOutcome => ({ status: "accepted", correlationId, simulated: false });
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
@@ -297,11 +303,13 @@ export class SuiVaultAccount implements AgentAccount {
     return refused("network_fee_allowance_used_up", "request", SUI_FEE_BUDGET_USED_UP, retryAt);
   }
 
-  /** Bursr's sponsor is past its daily ceiling across every business: nothing was sent; try again when the next UTC day starts. */
+  /**
+   * Bursr's sponsor is past its daily ceiling across every business: nothing was sent. Tried again in 15-30 minutes
+   * (spread, so businesses don't all come back at once), not tomorrow: what fills the ceiling may be approvals held
+   * but never signed, which lapse within minutes.
+   */
   private sponsorBusy(): ActionOutcome {
-    const now = new Date();
-    const retryAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 1));
-    return refused("network_fee_allowance_used_up", "request", SUI_SPONSOR_BUSY_AGENT, retryAt);
+    return refused("network_fee_allowance_used_up", "request", SUI_SPONSOR_BUSY_AGENT, sponsorBusyRetryAt());
   }
 
   /** What sending cost the sponsor, counted against the business's allowance. Never throws: a lost count must not turn a payment into "not paid". */

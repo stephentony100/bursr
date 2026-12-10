@@ -64,6 +64,9 @@ import {
   SUI_FREEZES_EXEMPT_A_DAY,
   sweepIntoVault,
   checkBeforeSigning,
+  sponsorNonAgentPercent,
+  sponsorNonAgentShare,
+  SUI_SPONSOR_NON_AGENT_PERCENT,
 } from "./sui";
 import { resetSuiNetworkCache, setMainnetDeployForTests, SUI_CHAIN_IDS, suiNetwork, suiUsdcToken, SuiWrongChain } from "./sui-network";
 import type { Rules } from "./domain";
@@ -1886,10 +1889,10 @@ describe("pausing payments is never refused for a fee allowance", () => {
     expect(fourth.hold).toMatchObject({ mist: 3_900_000n, pot: "owner" });
     expect(fourth.hold.exempt).toBeUndefined();
     await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: String((await sponsorSpentEverywhereToday(A())) + 3_900_000n) }, async () => {
-      // The fourth's hold fills the ceiling: nothing else fits until it is recorded or released.
-      await expect(ownerBudgetCheck(B(), 1n)).rejects.toBeInstanceOf(SuiSponsorBusy);
+      // The fourth's hold fills the ceiling: nothing else fits, not even an agent payment, until it is recorded or released.
+      await expect(sponsorBudgetCheck(B(), 1n)).rejects.toBeInstanceOf(SuiSponsorBusy);
       fourth.hold.release();
-      (await ownerBudgetCheck(B(), 1n)).release();
+      (await sponsorBudgetCheck(B(), 1n)).release();
     });
   });
 
@@ -1936,7 +1939,8 @@ describe("Bursr's sponsor: one daily ceiling across every business", () => {
     expect(await sponsorSpentEverywhereToday(A(), { now: NOW })).toBe(7_000_000n);
     expect(await sponsorSpentEverywhereToday(B(), { now: NOW })).toBe(7_000_000n);
     // Not kept per business (lib/tenant.ts): one row for all.
-    expect((await feeDb.db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } }))?.value).toBe(JSON.stringify({ day: "2026-11-15", mist: "7000000" }));
+    // `others`: the part that wasn't agent payments (the owner's 2M and the sweep's 4M), held to its share of the ceiling.
+    expect((await feeDb.db.setting.findUnique({ where: { key: SUI_SPONSOR_SPENT_KEY } }))?.value).toBe(JSON.stringify({ day: "2026-11-15", mist: "7000000", others: "6000000" }));
     // A new UTC day starts again, and a late record for the day before never moves it back.
     expect(await sponsorSpentEverywhereToday(A(), { now: NEXT_UTC_DAY })).toBe(0n);
     await recordSponsorSpend(A(), 1_000_000n, { now: NEXT_UTC_DAY });
@@ -1961,14 +1965,58 @@ describe("Bursr's sponsor: one daily ceiling across every business", () => {
   });
 
   it("holds count across businesses: two at once can't both take the last of it", async () => {
-    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "6000000" }, async () => {
-      const results = await Promise.allSettled([sponsorBudgetCheck(A(), 4_000_000n, { now: NOW }), ownerBudgetCheck(B(), 4_000_000n, { now: NOW })]);
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "10000000" }, async () => {
+      const results = await Promise.allSettled([sponsorBudgetCheck(A(), 5_000_000n, { now: NOW }), ownerBudgetCheck(B(), 5_500_000n, { now: NOW })]);
       const passed = results.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof sponsorBudgetCheck>>> => r.status === "fulfilled");
       expect(passed).toHaveLength(1);
       expect(results.filter((r) => r.status === "rejected" && r.reason instanceof SuiSponsorBusy)).toHaveLength(1);
       // Released (a payment that never went out), the room is back.
       passed[0].value.release();
-      (await ownerBudgetCheck(B(), 4_000_000n, { now: NOW })).release();
+      (await ownerBudgetCheck(B(), 5_500_000n, { now: NOW })).release();
+    });
+  });
+
+  it("keeps 40% for agent payments: approvals, sweeps and practice together stop at 60% (SUI_SPONSOR_NON_AGENT_PERCENT)", async () => {
+    expect(SUI_SPONSOR_NON_AGENT_PERCENT).toBe(60);
+    withEnv({ SUI_SPONSOR_NON_AGENT_PERCENT: undefined }, () => expect(sponsorNonAgentPercent()).toBe(60));
+    withEnv({ SUI_SPONSOR_NON_AGENT_PERCENT: "45" }, () => expect(sponsorNonAgentPercent()).toBe(45));
+    for (const bad of ["0", "101", "x", "50.5"]) withEnv({ SUI_SPONSOR_NON_AGENT_PERCENT: bad }, () => expect(sponsorNonAgentPercent()).toBe(60));
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "100000000" }, async () => {
+      expect(sponsorNonAgentShare()).toBe(60_000_000n);
+      // Spent and held both count: 30M of sweeps spent, 25M of an owner approval held, then only 5M more fits.
+      await recordSponsorSpend(A(), 30_000_000n, { pot: "sweep", now: NOW });
+      const approval = await ownerBudgetCheck(B(), 25_000_000n, { now: NOW });
+      const full = await ownerBudgetCheck(A(), 5_000_001n, { now: NOW }).catch((e) => e);
+      expect(full).toBeInstanceOf(SuiSponsorBusy);
+      expect(full.message).toBe(SUI_SPONSOR_BUSY);
+      (await ownerBudgetCheck(A(), 5_000_000n, { now: NOW })).release();
+      // The agent's payments are refused only at the whole ceiling: 45M more fits (30 + 25 + 45 = 100), 1 more doesn't.
+      const agentA = await sponsorBudgetCheck(A(), 45_000_000n, { now: NOW }).catch((e) => e);
+      expect(agentA).not.toBeInstanceOf(Error);
+      await expect(sponsorBudgetCheck(B(), 1n, { now: NOW })).rejects.toBeInstanceOf(SuiSponsorBusy);
+      // The agent's own spend never eats into the approvals' share: once the approval lapses, its 25M is free again.
+      await recordSponsorSpend(A(), 40_000_000n, { hold: agentA, now: NOW });
+      approval.release();
+      (await ownerBudgetCheck(B(), 25_000_000n, { now: NOW })).release();
+      await expect(ownerBudgetCheck(B(), 30_000_001n, { now: NOW })).rejects.toBeInstanceOf(SuiSponsorBusy);
+    });
+    // A different share from .env.
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "100000000", SUI_SPONSOR_NON_AGENT_PERCENT: "35" }, async () => {
+      await expect(ownerBudgetCheck(B(), 5_000_001n, { now: NOW })).rejects.toBeInstanceOf(SuiSponsorBusy);
+      (await ownerBudgetCheck(B(), 5_000_000n, { now: NOW })).release();
+    });
+  });
+
+  it("sweeps (and practice top-ups, in the same pot) are held in the same 60% share", async () => {
+    await withEnvAsync({ SUI_DAILY_SPONSOR_CEILING: "10000000" }, async () => {
+      await recordSponsorSpend(B(), 6_000_000n, { pot: "owner" });
+      const sponsor = Ed25519Keypair.generate();
+      const sign = vi.spyOn(sponsor, "signTransaction");
+      const { client } = fakeClient({ coins: [{ objectId: "0x" + "a1".padStart(64, "0"), version: "5", digest: DIGEST, balance: "1500000" }], vaultObject: usdcVault() });
+      expect(await sweepIntoVault(VAULT_ID, { client, sponsor, db: A() })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedBudget: true });
+      expect(sign).not.toHaveBeenCalled();
+      // The agent still pays.
+      (await buildAgentSponsored(agentTx("pay"), OWNER, A(), { client: fakeClient().client, sponsor })).hold.release();
     });
   });
 

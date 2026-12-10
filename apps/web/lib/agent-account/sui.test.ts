@@ -37,7 +37,7 @@ vi.mock("../oneclick", async (importOriginal) => {
 });
 
 import { resetSuiNetworkCache, suiNetwork, suiUsdcToken, SuiWrongChain } from "../sui-network";
-import { recordSponsorSpend, releaseFeeHoldsForTests, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP, SUI_SPONSOR_BUSY_AGENT } from "../sui";
+import { ownerBudgetCheck, recordSponsorSpend, releaseFeeHoldsForTests, sponsorSpentToday, SUI_FEE_BUDGET_USED_UP, SUI_SPONSOR_BUSY_AGENT, SuiSponsorBusy } from "../sui";
 import { refusalForSuiVaultError, suiPaymentKey, suiPersonKey } from "../sui-vault";
 import { scoped } from "../tenant";
 import { localDay, localHour } from "../schedule";
@@ -481,25 +481,58 @@ describe("SuiVaultAccount.execute: the agent pays from the vault", () => {
     }
   });
 
-  it("past Bursr's ceiling across every business: waits until the next UTC day, its key kept; nothing signed or sent", async () => {
+  it("past Bursr's ceiling across every business: tries again in 15-30 minutes (not tomorrow), its key kept; nothing signed or sent", async () => {
     const keep = process.env.SUI_DAILY_SPONSOR_CEILING;
     process.env.SUI_DAILY_SPONSOR_CEILING = "1000";
     const { client, calls } = fakeClient();
     const sign = vi.spyOn(sponsorKey, "signTransaction");
     try {
+      const before = Date.now();
       const out = await payingAccount({ client }).execute(withdraw(), "item-1:withdraw");
       expect(out.status).toBe("refused");
       if (out.status !== "refused") return;
       expect(out.refusal).toMatchObject({ code: "network_fee_allowance_used_up", layer: "request", message: SUI_SPONSOR_BUSY_AGENT });
+      expect(SUI_SPONSOR_BUSY_AGENT).toBe("Bursr is busy just now. I'll try again in under half an hour.");
       expect(out.refusal.keepKey).toBeUndefined();
-      // retryAt makes it an uncounted try (lib/pay.ts): the same key is replayed tomorrow.
-      const at = out.refusal.retryAt!;
-      expect(at.toISOString().slice(0, 10)).toBe(new Date(Date.now() + 86_400_000).toISOString().slice(0, 10));
-      expect(at.getUTCHours()).toBe(0);
+      // retryAt makes it an uncounted try (lib/pay.ts): the same key is replayed in 15-30 minutes, as unsigned approvals
+      // holding the ceiling lapse within minutes.
+      const wait = out.refusal.retryAt!.getTime() - before;
+      expect(wait).toBeGreaterThanOrEqual(15 * 60_000);
+      expect(wait).toBeLessThanOrEqual(30 * 60_000 + (Date.now() - before));
       expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
       expect(sign).not.toHaveBeenCalled();
     } finally {
       sign.mockRestore();
+      if (keep === undefined) delete process.env.SUI_DAILY_SPONSOR_CEILING;
+      else process.env.SUI_DAILY_SPONSOR_CEILING = keep;
+    }
+  });
+
+  it("10 businesses holding owner approvals they never sign can't block an agent payment: 40% of the ceiling is the agent's", async () => {
+    const keep = process.env.SUI_DAILY_SPONSOR_CEILING;
+    process.env.SUI_DAILY_SPONSOR_CEILING = "100000000"; // 0.1 SUI: 60M for approvals, sweeps and practice
+    try {
+      let held = 0n;
+      let refused = 0;
+      for (let b = 0; b < 10; b++) {
+        const id = `b_signup${b}`;
+        await scoped(payDb.db, id).business.create({ data: { name: `Signup ${b}`, ownerAccountId: `sui:0xsignup${b}`, rules: JSON.stringify(rules({ treasury: USDC(), payoutTokens: [USDC()] })) } });
+        // Each prepares 3 approvals (the most it can have pending) and never signs them.
+        for (let i = 0; i < 3; i++) {
+          const r = await ownerBudgetCheck(scoped(payDb.db, id), 5_000_000n).then(
+            (h) => h,
+            (e: unknown) => e,
+          );
+          if (r instanceof SuiSponsorBusy) refused++;
+          else held += (r as { mist: bigint }).mist;
+        }
+      }
+      expect(held).toBe(60_000_000n);
+      expect(refused).toBe(18);
+      const out = await payingAccount().execute(withdraw(), "item-1:withdraw");
+      expect(out.status).toBe("accepted");
+    } finally {
+      releaseFeeHoldsForTests();
       if (keep === undefined) delete process.env.SUI_DAILY_SPONSOR_CEILING;
       else process.env.SUI_DAILY_SPONSOR_CEILING = keep;
     }
