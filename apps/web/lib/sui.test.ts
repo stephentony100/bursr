@@ -770,8 +770,10 @@ describe("sweepIntoVault", () => {
   it("calls receive_refund once per USDC coin sent to the vault's address, sponsored and sent by Bursr", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ coins, vaultObject: usdcVault() });
-    const out = await sweepIntoVault(VAULT_ID, { client, sponsor });
-    expect(out).toEqual({ swept: 2, amount: 1_750_000n, more: false, fromBalance: 0n });
+    const out = await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor });
+    expect(out).toMatchObject({ swept: 2, amount: 1_750_000n, more: false, fromBalance: 0n });
+    // One entry per coin pulled in, so a refund can be matched to the payment it returns (lib/sui-linq-unclear.ts).
+    expect(out.arrivals).toEqual([1_500_000n, 250_000n]);
 
     const list = calls.find((c) => c.method === "listCoins")!.args as any;
     expect(list.owner).toBe(VAULT_ID);
@@ -801,13 +803,13 @@ describe("sweepIntoVault", () => {
   it("says when more coins are waiting than one sweep takes", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient({ coins, more: true, vaultObject: usdcVault() });
-    expect((await sweepIntoVault(VAULT_ID, { client, sponsor })).more).toBe(true);
+    expect((await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).more).toBe(true);
   });
 
   it("does nothing when no USDC is waiting at the vault's address", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ coins: [], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n });
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
   });
 
@@ -815,20 +817,20 @@ describe("sweepIntoVault", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client } = fakeClient({ coins, vaultObject: fixture }); // a Vault<SUI>
-    await expect(sweepIntoVault(VAULT_ID, { client, sponsor })).rejects.toThrow(/isn't a Bursr wallet/);
+    await expect(sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).rejects.toThrow(/isn't a Bursr wallet/);
     expect(sign).not.toHaveBeenCalled();
   });
 
   it("refuses a coin balance that isn't a whole number", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client } = fakeClient({ coins: [{ ...coins[0], balance: "1.5" }], vaultObject: usdcVault() });
-    await expect(sweepIntoVault(VAULT_ID, { client, sponsor })).rejects.toThrow(/balance/i);
+    await expect(sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).rejects.toThrow(/balance/i);
   });
 
   it("never runs two sweeps of the same vault at once", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ coins, vaultObject: usdcVault() });
-    const [a, b] = await Promise.all([sweepIntoVault(VAULT_ID, { client, sponsor }), sweepIntoVault(VAULT_ID, { client, sponsor })]);
+    const [a, b] = await Promise.all([sweepIntoVault(VAULT_ID, { db: A(), client, sponsor }), sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })]);
     expect(a).toEqual(b);
     expect(calls.filter((c) => c.method === "executeTransaction")).toHaveLength(1);
   });
@@ -1287,21 +1289,21 @@ describe("sweep dust minimum", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client, calls } = fakeClient({ coins: [coin("a1", "5000"), coin("a2", "4999")], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
     expect(sign).not.toHaveBeenCalled();
   });
 
   it("sweeps once the coins add up to $0.01", async () => {
     const { client } = fakeClient({ coins: [coin("a1", "5000"), coin("a2", "5000")], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 2, amount: 10_000n, more: false, fromBalance: 0n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 2, amount: 10_000n, more: false, fromBalance: 0n });
   });
 
   it("dust can't hide a refund: it reads further pages, then sweeps the largest coins (50 at most) and says more are waiting", async () => {
     const refund = coin("ee", "1000000");
     const { client, calls } = fakeClient({ pages: [dust(50), [...dust(10, 50), refund]], vaultObject: usdcVault() });
-    const out = await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() });
-    expect(out).toEqual({ swept: 50, amount: 1_000_049n, more: true, fromBalance: 0n });
+    const out = await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() });
+    expect(out).toMatchObject({ swept: 50, amount: 1_000_049n, more: true, fromBalance: 0n });
     expect(calls.filter((c) => c.method === "listCoins")).toHaveLength(2);
     const exec = calls.find((c) => c.method === "executeTransaction")!.args as any;
     const data = Transaction.from(exec.transaction).getData();
@@ -1313,14 +1315,14 @@ describe("sweep dust minimum", () => {
   it("reads at most SUI_SWEEP_MAX_PAGES pages; if it's all dust and more is waiting, it still pulls in the 50 largest, so each run makes progress", async () => {
     const pages = Array.from({ length: SUI_SWEEP_MAX_PAGES + 1 }, (_, p) => dust(50, p * 50));
     const { client, calls } = fakeClient({ pages, vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 50, amount: 50n, more: true, fromBalance: 0n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 50, amount: 50n, more: true, fromBalance: 0n });
     expect(calls.filter((c) => c.method === "listCoins")).toHaveLength(SUI_SWEEP_MAX_PAGES);
   });
 
   it("counts a coin listed twice only once", async () => {
     // A node that hands back the same page again: the coin is pulled in once, not five times.
     const { client } = fakeClient({ coins: [coin("a1", "6000")], more: true, vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 1, amount: 6000n, more: true, fromBalance: 0n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 1, amount: 6000n, more: true, fromBalance: 0n });
   });
 
   it("has its own daily fee limit, 0.05 SUI unless SUI_DAILY_SWEEP_BUDGET (MIST) says otherwise", () => {
@@ -1402,7 +1404,7 @@ describe("sweep: money in the vault's address balance", () => {
   it("pulls in an address balance of $0.01 or more with one receive_funds call, sponsored and sent by Bursr", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ addressBalance: "2500000", vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 2_500_000n, more: false, fromBalance: 2_500_000n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).toMatchObject({ swept: 0, amount: 2_500_000n, more: false, fromBalance: 2_500_000n, arrivals: [2_500_000n] });
 
     const read = calls.find((c) => c.method === "getBalance")!.args as any;
     expect(read.owner).toBe(VAULT_ID);
@@ -1430,17 +1432,17 @@ describe("sweep: money in the vault's address balance", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client, calls } = fakeClient({ addressBalance: "9999", vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
     expect(sign).not.toHaveBeenCalled();
     // Exactly $0.01 is pulled in.
     const { client: c2 } = fakeClient({ addressBalance: "10000", vaultObject: usdcVault() });
-    expect((await sweepIntoVault(VAULT_ID, { client: c2, sponsor })).fromBalance).toBe(10_000n);
+    expect((await sweepIntoVault(VAULT_ID, { db: A(), client: c2, sponsor })).fromBalance).toBe(10_000n);
   });
 
   it("pulls in coins and the address balance in one transaction: the coins first, then receive_funds", async () => {
     const { client, calls } = fakeClient({ coins, addressBalance: "3000000", vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 2, amount: 4_750_000n, more: false, fromBalance: 3_000_000n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 2, amount: 4_750_000n, more: false, fromBalance: 3_000_000n });
     expect(calls.filter((c) => c.method === "executeTransaction")).toHaveLength(1);
     const data = sent(calls);
     expect(data.commands.map((c: any) => c.MoveCall.function)).toEqual(["receive_refund", "receive_refund", "receive_funds"]);
@@ -1450,7 +1452,7 @@ describe("sweep: money in the vault's address balance", () => {
   it("keeps to 50 receives in one transaction: 49 coins and the address balance; the other coins wait", async () => {
     const many = Array.from({ length: 60 }, (_, i) => coin(`e${i.toString(16)}`, "1000"));
     const { client, calls } = fakeClient({ coins: many, addressBalance: "20000", vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 49, amount: 69_000n, more: true, fromBalance: 20_000n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 49, amount: 69_000n, more: true, fromBalance: 20_000n });
     const data = sent(calls);
     expect(data.commands).toHaveLength(50);
     expect(data.commands[49].MoveCall!.function).toBe("receive_funds");
@@ -1458,7 +1460,7 @@ describe("sweep: money in the vault's address balance", () => {
 
   it("pulls in the address balance alone when the coins waiting are only dust", async () => {
     const { client, calls } = fakeClient({ coins: [coin("a1", "5000")], addressBalance: "20000", vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 0, amount: 20_000n, more: false, fromBalance: 20_000n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, amount: 20_000n, more: false, fromBalance: 20_000n, arrivals: [20_000n] });
     expect(sent(calls).commands.map((c: any) => c.MoveCall.function)).toEqual(["receive_funds"]);
   });
 
@@ -1466,10 +1468,10 @@ describe("sweep: money in the vault's address balance", () => {
     const sponsor = Ed25519Keypair.generate();
     for (const addressBalance of ["1.5", "-1", "18446744073709551616", ""]) {
       const { client } = fakeClient({ addressBalance, vaultObject: usdcVault() });
-      await expect(sweepIntoVault(VAULT_ID, { client, sponsor })).rejects.toThrow("The money sent to your wallet has a balance Bursr can't read.");
+      await expect(sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).rejects.toThrow("The money sent to your wallet has a balance Bursr can't read.");
     }
     const down = new Error("UNAVAILABLE");
-    const err = await sweepIntoVault(VAULT_ID, { client: fakeClient({ getBalanceThrows: down, vaultObject: usdcVault() }).client, sponsor }).catch((e) => e);
+    const err = await sweepIntoVault(VAULT_ID, { db: A(), client: fakeClient({ getBalanceThrows: down, vaultObject: usdcVault() }).client, sponsor }).catch((e) => e);
     expect(err.message).toBe("Bursr couldn't check for money sent to your wallet. Try again in a moment.");
     expect(err.cause).toBe(down);
   });
@@ -1489,7 +1491,7 @@ describe("sweep: money in the vault's address balance", () => {
     const sign = vi.spyOn(sponsor, "signTransaction");
     const mutate = (data: any) => rewrite(data.commands[0].MoveCall);
     const { client, calls } = fakeClient({ addressBalance: "2500000", vaultObject: usdcVault(), mutate });
-    const err = await sweepIntoVault(VAULT_ID, { client, sponsor }).catch((e) => e);
+    const err = await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor }).catch((e) => e);
     expect(err.message).toBe("Bursr can't approve this change.");
     // The sponsor is the sweep's sender, so the signing check's own sweep rule refuses it, whatever the allowlist.
     expect(err.cause.message).toMatch(/Bursr's sponsor only sends sweeps\./);
@@ -1517,7 +1519,7 @@ describe("sweep: money in the vault's address balance", () => {
 
   it("less settled than it read (funds_accumulator code 5 while building): reads again and pulls in what is there now", async () => {
     const { client, calls } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(abort())], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 0, amount: 3_000_000n, more: false, fromBalance: 3_000_000n });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toMatchObject({ swept: 0, amount: 3_000_000n, more: false, fromBalance: 3_000_000n });
     expect(calls.filter((c) => c.method === "getBalance")).toHaveLength(2);
     expect(calls.filter((c) => c.method === "executeTransaction")).toHaveLength(1);
     const data = sent(calls);
@@ -1529,7 +1531,7 @@ describe("sweep: money in the vault's address balance", () => {
     async (message) => {
       const unknown = { $kind: "Unknown", message, Unknown: null };
       const { client } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(unknown)], vaultObject: usdcVault() });
-      expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
+      expect((await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
     },
   );
 
@@ -1544,7 +1546,7 @@ describe("sweep: money in the vault's address balance", () => {
     const sponsor = Ed25519Keypair.generate();
     const sign = vi.spyOn(sponsor, "signTransaction");
     const { client, calls } = fakeClient({ addressBalance: "5000000", resolveSeq: [atBuild(abort()), atBuild(abort())], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, notSettled: true });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, notSettled: true });
     expect(calls.filter((c) => c.method === "getBalance")).toHaveLength(2);
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
     expect(sign).not.toHaveBeenCalled();
@@ -1552,13 +1554,13 @@ describe("sweep: money in the vault's address balance", () => {
 
   it("after code 5, a re-read showing only dust stops quietly", async () => {
     const { client, calls } = fakeClient({ addressBalance: ["5000000", "500"], resolveSeq: [atBuild(abort())], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
+    expect(await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).toEqual({ swept: 0, amount: 0n, more: false, fromBalance: 0n, skippedDust: true });
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
   });
 
   it("code 5 when it ran on the network: retried once, and both fees count in the sweep's own limit", async () => {
     const { client, calls } = fakeClient({ coins, addressBalance: ["5000000", "3000000"], executedSeq: [ranAndFailed(abort())], vaultObject: usdcVault() });
-    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate(), db: A() })).toEqual({ swept: 2, amount: 4_750_000n, more: false, fromBalance: 3_000_000n });
+    expect(await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate(), db: A() })).toMatchObject({ swept: 2, amount: 4_750_000n, more: false, fromBalance: 3_000_000n });
     expect(calls.filter((c) => c.method === "executeTransaction")).toHaveLength(2);
     // The failed run burned 0.001 SUI; the fake network leaves the second one's fee out, so its fee limit (0.0039) counts.
     expect(await sweepSpentToday(A())).toBe(4_900_000n);
@@ -1568,7 +1570,7 @@ describe("sweep: money in the vault's address balance", () => {
   it("the vault's own code 5 (EAlreadyPaid) is never taken for it: refused as the vault's, not retried", async () => {
     const vault5 = abort(suiNetwork().packageId, "vault", "5");
     const { client, calls } = fakeClient({ addressBalance: "5000000", resolveSeq: [atBuild(vault5)], vaultObject: usdcVault() });
-    const err = await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    const err = await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err).toBeInstanceOf(SuiVaultRefusal);
     expect(err.code).toBe(5);
     expect(err).not.toBeInstanceOf(SuiFundsShort);
@@ -1581,7 +1583,7 @@ describe("sweep: money in the vault's address balance", () => {
     ["another funds_accumulator code", abort("0x2", "funds_accumulator", "0")],
   ])("code 5 is only the framework's funds_accumulator: %s is a plain refusal, not retried", async (_name, error) => {
     const { client, calls } = fakeClient({ addressBalance: "5000000", resolveSeq: [atBuild(error)], vaultObject: usdcVault() });
-    const err = await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
+    const err = await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() }).catch((e) => e);
     expect(err.message).toBe("The network wouldn't accept this change. Nothing was sent.");
     expect(err).not.toBeInstanceOf(SuiFundsShort);
     expect(err).not.toBeInstanceOf(SuiVaultRefusal);
@@ -1591,7 +1593,7 @@ describe("sweep: money in the vault's address balance", () => {
   it("the framework's address written short (0x2) or in full is the same package", async () => {
     const full = abort("0x" + "0".repeat(63) + "2");
     const { client } = fakeClient({ addressBalance: ["5000000", "3000000"], resolveSeq: [atBuild(full)], vaultObject: usdcVault() });
-    expect((await sweepIntoVault(VAULT_ID, { client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
+    expect((await sweepIntoVault(VAULT_ID, { db: A(), client, sponsor: Ed25519Keypair.generate() })).fromBalance).toBe(3_000_000n);
   });
 });
 
@@ -1754,7 +1756,7 @@ describe("the chain check before every send (lib/sui-network.ts verifySuiChain)"
   it("refuses a sweep: nothing is sent", async () => {
     const sponsor = Ed25519Keypair.generate();
     const { client, calls } = fakeClient({ chain: MAINNET_NODE, addressBalance: "1000000", vaultObject: usdcVault() });
-    await expect(sweepIntoVault(VAULT_ID, { client, sponsor })).rejects.toBeInstanceOf(SuiWrongChain);
+    await expect(sweepIntoVault(VAULT_ID, { db: A(), client, sponsor })).rejects.toBeInstanceOf(SuiWrongChain);
     expect(calls.some((c) => c.method === "executeTransaction")).toBe(false);
   });
 

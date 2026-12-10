@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { connection } from "next/server";
-import { approveItemAction, approvePlanAction, forceOverCapAction, preparePlanAction, removeItemAction } from "@/app/actions";
+import { approveItemAction, approvePlanAction, forceOverCapAction, paidOutsideAction, preparePlanAction, removeItemAction } from "@/app/actions";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { ActionForm, ForceTester, ItemButton } from "@/components/forms";
 import { Badge, type Tone } from "@/components/ui/badge";
@@ -14,6 +14,7 @@ import { getLatestPlan, type PlanItemView } from "@/lib/plans";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_NOT_YET, SUI_OWNER_OUTSIDE } from "@/lib/sui-route";
 import { suiParkedChoices } from "@/lib/agent/view";
 import { formatNaira, rateWords } from "@/lib/naira-pay";
+import { LINQ_UNCLEAR } from "@/lib/sui-naira";
 import { SuiOwnerPay } from "@/components/sui-owner-pay";
 import { getBusiness } from "@/lib/store";
 import { chainName } from "@/lib/tokens";
@@ -149,7 +150,15 @@ export default async function PlanPage() {
                       <p className="font-medium">{i.payeeName}</p>
                       <p className="text-muted">{i.forWhat}</p>
                       {i.ownTapReason && !i.ownTapAt && <p className="text-hold">{i.ownTapReason}</p>}
-                      {i.payReason && <p className={i.payCode === SUI_OWNER_OUTSIDE ? "text-muted" : "text-refuse"}>{i.payReason}</p>}
+                      {i.payReason && <p className={i.payCode === SUI_OWNER_OUTSIDE ? "text-muted" : i.payCode === LINQ_UNCLEAR ? "text-hold" : "text-refuse"}>{i.payReason}</p>}
+                      {i.payStatus === "sent" && i.payCode === LINQ_UNCLEAR && (
+                        // Only "I paid this another way": nothing here pays it again while the naira service hasn't answered.
+                        <div className="mt-2">
+                          <ActionForm action={paidOutsideAction} submit="I paid this another way" tone="quiet" inline>
+                            <input type="hidden" name="itemId" value={i.id} />
+                          </ActionForm>
+                        </div>
+                      )}
                       {plan.status !== "draft" && i.payStatus === "waiting" && isSuiOwnerCode(i.payCode) && i.retryAt && i.retryAt > now && (
                         <p className="mt-1 text-muted">Skipped for now. It comes back on the next payday.</p>
                       )}
@@ -198,7 +207,9 @@ export default async function PlanPage() {
                                 : "Waiting for your passkey"
                               : i.payStatus === "waiting" && i.payCode === SUI_NOT_YET
                                 ? "Not due yet"
-                                : PAY_STATUS[i.payStatus].label}</Badge>
+                                : i.payStatus === "sent" && i.payCode === LINQ_UNCLEAR
+                                  ? "Checking…"
+                                  : PAY_STATUS[i.payStatus].label}</Badge>
                         )}
                       </div>
                     </td>

@@ -115,6 +115,21 @@ export default async function AdminPage() {
         </section>
       )}
 
+      {s.linqHeld.length > 0 && (
+        <section className={`${card} mt-8 border-hold/40`}>
+          <h2 className="text-base font-bold">Naira payments the naira service hasn&apos;t confirmed</h2>
+          <p className="mt-1 text-sm text-muted">The wallet paid Linq, and Linq said the bank payout failed or timed out, but no refund has come back yet. Bursr asks Linq again every hour. Check each one with Linq.</p>
+          <ul className="mt-3 space-y-2 text-sm">
+            {s.linqHeld.map((h) => (
+              <li key={`${h.kind}:${h.id}`}>
+                <span className="font-semibold">{h.business}</span>: {h.who}, {formatNgn(h.ngnKobo)} ({formatUsd(h.usdMicros)}), since {h.since.toISOString().slice(0, 16).replace("T", " ")} UTC.{" "}
+                <span className="num text-muted">{h.kind === "payout" ? "Payment" : "Cash-out"} {h.id}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {earnings && (
         <section className={`${card} mt-8`}>
           <h2 className="text-base font-bold">Bursr&apos;s earnings</h2>

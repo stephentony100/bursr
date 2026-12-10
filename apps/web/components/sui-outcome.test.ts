@@ -153,7 +153,7 @@ describe("a cash-out to the owner's bank (Sui)", () => {
     // Sent, but not confirmed by the network yet: not "Sent".
     expect(suiCashOutWords(view("paying", false, true))).toEqual({ tone: "waiting", text: "Checking that it went through…" });
     expect(suiCashOutWords(view("done", true))).toEqual({ tone: "ok", text: "₦50,000 reached your GTBank account (ADA OBI). (Practice: no naira moves.)" });
-    expect(suiCashOutWords(view("refunded"))?.text).toBe("Your bank payout failed. The $31.26 is coming back to your Bursr wallet.");
+    expect(suiCashOutWords(view("refunded"))?.text).toBe("Your bank payout failed. The $31.26 came back to your Bursr wallet.");
     expect(suiCashOutWords(view("failed"))?.tone).toBe("refuse");
     expect(suiCashOutWords(view("expired"))?.text).toMatch(/ran out of time, so nothing was sent/);
   });

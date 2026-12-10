@@ -910,7 +910,13 @@ describe("SuiVaultAccount.alreadyPaid: did a payment already use this key?", () 
 });
 
 describe("SuiVaultAccount.shieldArrivals", () => {
-  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 });
+  const account = () => new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1, db: BIZ() });
+
+  it("never sweeps without the business's records (no sweep is sponsored outside its allowances)", async () => {
+    h.sweepIntoVault.mockResolvedValue({ swept: 2, amount: 3_000_000n, more: false, fromBalance: 0n });
+    expect(await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1 }).shieldArrivals()).toEqual([]);
+    expect(h.sweepIntoVault).not.toHaveBeenCalled();
+  });
 
   it("reports what the sweep pulled in", async () => {
     h.sweepIntoVault.mockResolvedValue({ swept: 2, amount: 3_000_000n, more: false, fromBalance: 0n });
@@ -937,6 +943,18 @@ describe("SuiVaultAccount.shieldArrivals", () => {
     h.sweepIntoVault.mockResolvedValue({ swept: 0, amount: 0n, more: false, fromBalance: 0n });
     await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1, db }).shieldArrivals();
     expect(h.sweepIntoVault).toHaveBeenCalledWith(VAULT_ID, { db });
+  });
+
+  it("matches what it pulled in to naira payments the naira service hadn't confirmed: an exact refund marks one refunded", async () => {
+    await seedBusiness();
+    const plan = await BIZ().plan.create({ data: { capLeftUsd: "0", status: "approved" } });
+    const item = await BIZ().planItem.create({
+      data: { planId: plan.id, kind: "wages", payeeId: "p_kemi", payeeName: "Kemi", forWhat: "Weekly pay", amountUsd: "50000000", payout: "null", placement: "in", payStatus: "sent", payCode: "linq_unclear", amountSent: "50010000", amountReceived: "8000000", references: '["D1@812","linq:ord_1"]' },
+    });
+    h.sweepIntoVault.mockResolvedValue({ swept: 1, amount: 50_010_000n, more: false, fromBalance: 0n, arrivals: [50_010_000n] });
+    const out = await new SuiVaultAccount({ vaultId: VAULT_ID, agentSecret: "unused", policy: policy(), policyRevision: 1, db: BIZ() }).shieldArrivals();
+    expect(out).toEqual([{ asset: USDC().assetId, amount: 50_010_000n }]);
+    expect(await BIZ().planItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ payStatus: "refunded", payCode: null });
   });
 
   it("reports nothing swept when the sweep found nothing", async () => {

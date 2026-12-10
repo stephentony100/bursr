@@ -1,9 +1,11 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyLinqOnrampUpdate, applyLinqUpdate, refreshLinqOrders } from "./ramp-orders";
-import { applySuiCashOutUpdate, refreshSuiCashOuts, settleSuiCashOuts, suiCashOutStatus } from "./sui-cash-out";
+import { applySuiCashOutUpdate, refreshSuiCashOuts, settleSuiCashOuts, suiCashOutStatus, suiCashOutView } from "./sui-cash-out";
+import { matchLinqRefunds } from "./sui-linq-unclear";
+import { suiCashOutWords } from "../components/sui-outcome";
 import { adminCsv, adminStats } from "./admin";
 import { earnedOn } from "./earnings";
-import { applySuiLinqUpdate, creditSuiFee, isSuiLinqOrder, SUI_CASH_OUT, suiFeeCredit } from "./sui-naira";
+import { applySuiLinqUpdate, creditSuiFee, isSuiLinqOrder, LINQ_UNCLEAR_WORDS, SUI_CASH_OUT, suiFeeCredit } from "./sui-naira";
 import { createTestDb } from "./test-db";
 
 // The owner's cash-out from the Sui wallet after it was sent: Linq's word on it (webhook and status check), the refund
@@ -63,17 +65,44 @@ describe("Linq's word on a Sui cash-out (webhook)", () => {
     expect((await audits()).map((a) => a.message)).toEqual(["₦50,000 reached your GTBank account (ADA OBI)."]);
   });
 
-  it("the bank payout failed: refunded (the USDC comes back to the vault, where the sweep pulls it in)", async () => {
+  it("the bank payout failed after the wallet paid: held (not refunded until the money is seen back), said once", async () => {
     const o = await cashOut();
-    await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed");
-    expect(await order(o.id)).toMatchObject({ status: "refunded" });
-    expect((await audits()).map((a) => a.message)).toEqual(["Cashing out ₦50,000 didn't reach your bank: the bank payout failed. The money is back in your wallet. Bursr's fee is credited to your next payout."]);
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed", { now: NOW });
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed", { now: NOW });
+    expect(await order(o.id)).toMatchObject({ status: "held" });
+    expect((await audits()).map((a) => a.message)).toEqual([`Cashing out ₦50,000: ${LINQ_UNCLEAR_WORDS}`]);
+    expect(suiCashOutWords(suiCashOutView(await order(o.id)))).toEqual({ tone: "waiting", text: LINQ_UNCLEAR_WORDS });
+    expect(await suiFeeCredit(t.db, "main")).toBe(0n);
   });
 
-  it("Linq never saw the money in time: failed", async () => {
+  it("Linq never saw the money in time, though the wallet paid: held too", async () => {
     const o = await cashOut();
-    await applySuiCashOutUpdate(t.db, "ord_sui_1", "timeout: no deposit received");
-    expect(await order(o.id)).toMatchObject({ status: "failed" });
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "timeout: no deposit received", undefined, { now: NOW });
+    expect(await order(o.id)).toMatchObject({ status: "held" });
+  });
+
+  it("held: a later 'disbursed' makes it done; a refund of exactly what was sent makes it refunded, with the fee credited", async () => {
+    const a = await cashOut();
+    const b = await cashOut({ providerOrderId: "ord_sui_2" });
+    await t.db.setting.create({ data: { key: "sui_naira_setup_fee", value: `ramp:${b.id}` } });
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed", { now: NOW });
+    await applySuiCashOutUpdate(t.db, "ord_sui_2", "failed", "order.failed", { now: NOW });
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "disbursed", "order.completed", { now: NOW });
+    expect(await order(a.id)).toMatchObject({ status: "done" });
+    // The sweep pulls in 31.26 USDC (and something else): the held cash-out of exactly that amount is refunded, once.
+    expect(await matchLinqRefunds(t.db, [5_000_000n, 31_260_000n])).toBe(1);
+    expect(await order(b.id)).toMatchObject({ status: "refunded" });
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
+    expect(await matchLinqRefunds(t.db, [31_260_000n])).toBe(0);
+    expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
+    expect((await adminStats(t.db)).linqHeld).toEqual([]);
+  });
+
+  it("held cash-outs (and naira payouts) are listed on /admin", async () => {
+    const o = await cashOut();
+    await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed", { now: NOW });
+    expect((await adminStats(t.db)).linqHeld).toMatchObject([{ kind: "cash_out", id: o.id, business: "Mama Put", ngnKobo: 5_000_000n, usdMicros: 31_260_000n }]);
   });
 
   it("still on its way: nothing changes; an order not yet sent, or finished, is never moved", async () => {
@@ -120,10 +149,13 @@ describe("Linq's word on a cash-out whose send the network hadn't confirmed: the
     expect(await audits()).toHaveLength(0);
   });
 
-  it("a refund credits Bursr's percentage fee and releases its setup fee claim, once however often Linq says it", async () => {
+  it("a refund credits Bursr's percentage fee and releases its setup fee claim, once however often Linq says it failed", async () => {
     const o = await cashOut();
     await t.db.setting.create({ data: { key: "sui_naira_setup_fee", value: `ramp:${o.id}` } });
     await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed");
+    // Linq's word alone keeps the claim: nothing came back yet.
+    expect((await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } }))?.value).toBe(`ramp:${o.id}`);
+    await matchLinqRefunds(t.db, [31_260_000n]);
     expect(await t.db.setting.findUnique({ where: { key: "sui_naira_setup_fee" } })).toBeNull();
     await t.db.setting.create({ data: { key: "sui_naira_setup_fee", value: "next-payment" } });
     await applySuiCashOutUpdate(t.db, "ord_sui_1", "failed", "order.failed");
@@ -203,7 +235,14 @@ describe("the status check (Linq tries each webhook once)", () => {
     expect(linqStatus).toHaveBeenCalledTimes(3);
     expect((await order(a.id)).status).toBe("paying");
     expect((await order(b.id)).status).toBe("done");
-    expect((await order(c.id)).status).toBe("refunded");
+    expect((await order(c.id)).status).toBe("held");
+    // Held: asked again only after an hour.
+    linqStatus.mockClear();
+    await refreshSuiCashOuts(t.db, { now: new Date(NOW.getTime() + 30 * 60_000), linqStatus });
+    expect(linqStatus.mock.calls.map(([id]) => id)).toEqual(["ord_sui_1"]);
+    linqStatus.mockClear();
+    await refreshSuiCashOuts(t.db, { now: new Date(NOW.getTime() + 61 * 60_000), linqStatus });
+    expect(linqStatus.mock.calls.map(([id]) => id).sort()).toEqual(["ord_sui_1", "ord_sui_3"]);
   });
 
   it("a send the network hadn't confirmed is asked first; a quoted order too old to send expires", async () => {

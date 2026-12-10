@@ -986,8 +986,11 @@ export async function checkOutcome(
 // --- pulling in USDC sent to the vault's address ---------------------------------
 
 interface SweepOption extends SponsorOption {
-  /** The vault's business (a client limited to it): the sweep's fee comes out of its own daily limit (never the agent's allowance). */
-  db?: PrismaClient;
+  /**
+   * The vault's business (a client limited to it): the sweep's fee comes out of its own daily limit (never the agent's
+   * allowance) and Bursr's ceiling. Required: no sweep is sponsored outside the allowances.
+   */
+  db: PrismaClient;
 }
 
 export interface SuiSweep {
@@ -999,6 +1002,11 @@ export interface SuiSweep {
   more: boolean;
   /** Pulled in from the vault's address balance with vault::receive_funds (0 when none was). */
   fromBalance: bigint;
+  /**
+   * What was pulled in, one entry per coin and one for the address balance (6-decimal units), for matching a refund to
+   * the payment it returns (lib/sui-linq-unclear.ts). Present only when something was pulled in.
+   */
+  arrivals?: bigint[];
   /** Less than SUI_SWEEP_MIN_UNITS was waiting, so nothing was pulled in (not worth a network fee). */
   skippedDust?: true;
   /** The sweep's own daily fee limit (SUI_DAILY_SWEEP_BUDGET) is used up: nothing was pulled in today. */
@@ -1019,7 +1027,7 @@ const U64_MAX = 2n ** 64n - 1n;
  * SUI_SWEEP_MAX_COINS receives per run, in one transaction. One sweep per
  * vault at a time in this process: a second call joins the one running.
  */
-export function sweepIntoVault(vaultId: string, options: SweepOption = {}): Promise<SuiSweep> {
+export function sweepIntoVault(vaultId: string, options: SweepOption): Promise<SuiSweep> {
   if (!isValidSuiObjectId(vaultId)) return Promise.reject(new Error("That isn't a Bursr wallet address."));
   const key = normalizeSuiAddress(vaultId);
   const running = sweeps.get(key);
@@ -1137,7 +1145,7 @@ async function sweepTry(vaultId: string, options: SweepOption): Promise<SuiSweep
       client,
       sponsor,
       onlyCalls: SUI_SWEEP_CALLS,
-      feeBudget: options.db ? { db: options.db, pot: "sweep" } : undefined,
+      feeBudget: { db: options.db, pot: "sweep" },
     });
   } catch (err) {
     // Past the sweep's own daily limit: the money waits until tomorrow. The agent's allowance is untouched.
@@ -1153,9 +1161,9 @@ async function sweepTry(vaultId: string, options: SweepOption): Promise<SuiSweep
     throw err;
   } finally {
     // Counts in the sweep's own pot (also a try that ran and failed); a lost count never fails the sweep.
-    if (options.db) await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
+    await countSweepFee(options.db, sponsorChargeOf(sent, bytes), hold);
   }
-  return { swept: coins.length, amount, more, fromBalance };
+  return { swept: coins.length, amount, more, fromBalance, arrivals: [...coins.map((c) => c.balance), ...(fromBalance > 0n ? [fromBalance] : [])] };
 }
 
 // --- practice naira in: the sponsor's test USDC into a vault (Sui testnet only) --------------

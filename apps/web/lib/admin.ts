@@ -7,6 +7,7 @@ import { feeKeypair, xlmBalance } from "./stellar";
 import { cashOutReceipt } from "./sui-cash-out";
 import { SUI_CASH_OUT, suiFeeCreditsOwed } from "./sui-naira";
 import { heldSuiNairaIns, SUI_NAIRA_IN } from "./sui-naira-in";
+import { heldLinqPayments } from "./sui-linq-unclear";
 
 // Bursr's own admin view (/admin): what is happening across every business, for
 // running Bursr and for showing traction. Only owner IDs in BURSR_ADMIN_IDS see
@@ -58,6 +59,8 @@ export interface AdminStats {
   feeCreditsOwedMicros: bigint;
   /** Sui: naira-in Bursr is holding for owners (it couldn't reach their Sui wallet): each needs sorting out with the owner. */
   nairaInHeld: { orderId: string; business: string; ngnKobo: bigint; usdMicros: bigint; since: Date; why: string }[];
+  /** Sui: naira payouts and cash-outs the vault paid to Linq, which said the bank payout failed or timed out, with no refund seen yet. */
+  linqHeld: { kind: "payout" | "cash_out"; id: string; business: string; who: string; ngnKobo: bigint; usdMicros: bigint; since: Date }[];
 }
 
 /** Bursr's fees on an order, once taken. A Sui cash-out's fee stays taken when it's refunded (it becomes the business's credit); the credit it used was never paid. */
@@ -184,6 +187,7 @@ export async function adminStats(db: PrismaClient, now = new Date()): Promise<Ad
     feeAccount,
     feeCreditsOwedMicros: await suiFeeCreditsOwed(db),
     nairaInHeld: (await heldSuiNairaIns(db)).map((h) => ({ ...h, business: name.get(h.businessId) ?? h.businessId })),
+    linqHeld: (await heldLinqPayments(db)).map((h) => ({ ...h, business: name.get(h.businessId) ?? h.businessId })),
   };
 }
 

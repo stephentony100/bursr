@@ -36,6 +36,7 @@ import {
 import { isChainRefusal, suiNetwork, suiUsdcToken, verifySuiChain } from "../sui-network";
 import { linqFromEnv } from "../linq";
 import { LINQ_REF, linqOutcome } from "../sui-naira";
+import { matchLinqRefunds } from "../sui-linq-unclear";
 import { isSuiPracticeOrderId } from "../ramp";
 import { practiceLinqOutcome } from "../sui-practice";
 import { refusalForSuiVaultError, SUI_VAULT_ERRORS, suiPaymentKey, suiPersonKey, suiTzShifted } from "../sui-vault";
@@ -497,9 +498,20 @@ export class SuiVaultAccount implements AgentAccount {
    */
   async shieldArrivals(): Promise<{ asset: string; amount: bigint }[]> {
     const usdc = suiUsdcToken();
+    // Never sponsored outside the business's allowances: without its records there is no sweep.
+    const db = this.cfg.db;
+    if (!db) return [];
     try {
-      const swept = await sweepIntoVault(this.cfg.vaultId, { db: this.cfg.db });
+      const swept = await sweepIntoVault(this.cfg.vaultId, { db });
       if (swept.amount <= 0n) return [];
+      // A refund from Linq for a naira payout or cash-out it hadn't confirmed (held): matched by exact amount.
+      if (swept.arrivals?.length) {
+        try {
+          await matchLinqRefunds(db, swept.arrivals);
+        } catch (e) {
+          console.error("Bursr couldn't check money that came back from the naira service:", e instanceof Error ? e.message : String(e));
+        }
+      }
       return [{ asset: usdc.assetId, amount: swept.amount }];
     } catch (e) {
       // The message only: an error's cause chain could carry request details.

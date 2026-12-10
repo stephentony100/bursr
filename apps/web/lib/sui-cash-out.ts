@@ -8,11 +8,12 @@ import { formatNgn, NIGERIAN_BANKS, ngnFor, PRACTICE_BANK, RampError, type BankA
 import { rampProvider, type RampOrderView } from "./ramp-orders";
 import { readVault, transactionStatus, type SuiTxStatus } from "./sui";
 import {
-  FEE_CREDITED,
+  cashOutSetupClaim,
+  LINQ_RECHECK_MS,
+  LINQ_UNCLEAR_WORDS,
   LINQ_WINDOW_MS,
   linqOrderKey,
   linqOutcome,
-  refundSuiFee,
   releaseSuiSetupFee,
   returnSuiFeeCredit,
   settleSuiFeeCredit,
@@ -38,9 +39,11 @@ import { scoped } from "./tenant";
 //               -> confirmed: its digest (no "@") replaces it; Linq is followed from here
 //               -> the network can't say: stays "paying" with "@"; settleSuiCashOuts asks again
 //               -> refused or never ran: back                      -> "quoted" (or "expired")
-//     -> Linq: the naira reached the bank -> "done"; the payout failed and the USDC comes back to the vault (the
-//        agent's sweep pulls it in) -> "refunded", and Bursr's fee on it becomes credit; Linq never saw the money in
-//        time -> "failed" (applySuiCashOutUpdate; a send not yet confirmed is settled first)
+//     -> Linq: the naira reached the bank -> "done"; the payout failed or timed out after the vault's payment went
+//        out -> "held" (LINQ_UNCLEAR_WORDS: Bursr can't tell yet whether the naira reached the bank or the USDC is
+//        coming back; Linq is asked again hourly) -> a refund seen in the vault (lib/sui-linq-unclear.ts) ->
+//        "refunded", Bursr's fee on it becomes credit; or Linq later says done -> "done"
+//        (applySuiCashOutUpdate; a send not yet confirmed is settled first)
 //     -> too old to send (Linq's 10-minute window less a minute)   -> "expired"
 //
 // One approval sends the cash-out (owner_pay to Linq's deposit address, key "ramp:<order id>") and Bursr's fee
@@ -58,8 +61,7 @@ const MIN_LEFT_MS = 60_000;
 /** The vault keys of a cash-out and of Bursr's fee on it (like the Stellar edition's rampPaymentKey and rampFeeKey). */
 export const cashOutKey = (orderId: string) => `ramp:${orderId}`;
 export const cashOutFeeKey = (orderId: string) => `ramp-fee:${orderId}`;
-/** Who holds Bursr's one-time setup fee claim when a cash-out carries it (a plan item's id when a payout does). */
-export const cashOutSetupClaim = (orderId: string) => `ramp:${orderId}`;
+export { cashOutSetupClaim };
 /** The reference of a cash-out whose key the vault shows used: an earlier approval of it went through. */
 export const CASH_OUT_ALREADY_PAID = "already-paid";
 
@@ -434,17 +436,26 @@ export async function refreshSuiCashOuts(
   { now = new Date(), status = transactionStatus, linqStatus }: { now?: Date; status?: typeof transactionStatus; linqStatus?: (orderId: string) => Promise<{ status: string }> } = {},
 ): Promise<void> {
   await settleSuiCashOuts(db, { now, status });
-  const open = await db.rampOrder.findMany({ where: { kind: SUI_CASH_OUT, provider: "linq", status: "paying", providerOrderId: { not: null } } });
+  const open = await db.rampOrder.findMany({ where: { kind: SUI_CASH_OUT, provider: "linq", status: { in: ["paying", "held"] }, providerOrderId: { not: null } } });
   if (open.length === 0) return;
   const ask = linqStatus ?? ((id: string) => linqFromEnv().status(id));
   for (const o of open) {
+    // Held (Linq hasn't confirmed the bank payment): asked again hourly, not on every check.
+    if (o.status === "held" && heldRecheckAt(o) > now.getTime()) continue;
     try {
       const st = await ask(o.providerOrderId!);
-      await applySuiCashOutUpdate(db, o.providerOrderId!, st.status, undefined, { status });
+      await applySuiCashOutUpdate(db, o.providerOrderId!, st.status, undefined, { status, now });
     } catch (e) {
       console.error("[bursar] Linq cash-out status check", e);
     }
   }
+}
+
+/** A held cash-out's `reference`: when Linq is asked about it again ("recheck:<ms>"). */
+const RECHECK = "recheck:";
+function heldRecheckAt(o: Pick<Order, "reference">): number {
+  const at = o.reference?.startsWith(RECHECK) ? Number(o.reference.slice(RECHECK.length)) : 0;
+  return Number.isFinite(at) ? at : 0;
 }
 
 /** One cash-out for the screens, settled and checked first. Null when it isn't this business's. */
@@ -455,24 +466,39 @@ export async function suiCashOutStatus(db: PrismaClient, orderId: string, opts: 
 }
 
 /**
- * Linq's word on the owner's cash-out (its webhook, `db` unscoped, or the status check), mapped like a payout
- * (linqOutcome): the naira reached their bank (done); the bank payout failed and Linq sends the USDC back to the vault,
- * where the agent's sweep pulls it into the balance (refunded: Bursr's fee on it becomes credit on the next payout); or
- * Linq never saw the money in time (failed). Only an order still "paying" moves, once. A send the network hadn't
- * confirmed is settled first (lib/sui.ts transactionStatus): if it never happened, the order goes back (its setup fee
- * claim and credit freed) and Linq's word isn't applied; while the network can't say, nothing moves.
+ * Linq's word on the owner's cash-out (its webhook, `db` unscoped, or the status check): the naira reached their bank
+ * (done); or the bank payout failed or timed out after the vault's payment went out, with no refund seen (held:
+ * LINQ_UNCLEAR_WORDS, asked again hourly; a refund seen in the vault makes it refunded, lib/sui-linq-unclear.ts). Only
+ * an order "paying" (or "held", which only "done" moves on) changes, once. A send the network hadn't confirmed is
+ * settled first (lib/sui.ts transactionStatus): if it never happened, the order goes back (its setup fee claim and
+ * credit freed) and Linq's word isn't applied; while the network can't say, nothing moves.
  */
 export async function applySuiCashOutUpdate(
   anyDb: PrismaClient,
   linqOrderId: string,
   status: string,
   event?: string,
-  { status: txStatus = transactionStatus }: { status?: typeof transactionStatus } = {},
+  { status: txStatus = transactionStatus, now = new Date() }: { status?: typeof transactionStatus; now?: Date } = {},
 ): Promise<void> {
   const o = linqOutcome(status, event);
   if (o.state === "pending") return;
   const found = await anyDb.rampOrder.findFirst({ where: { providerOrderId: linqOrderId, kind: SUI_CASH_OUT } });
-  if (!found || found.status !== "paying") return;
+  if (!found) return;
+  if (found.status === "held") {
+    const db = scoped(anyDb, found.businessId);
+    if (o.state !== "done") {
+      await db.rampOrder.updateMany({ where: { id: found.id, status: "held" }, data: { reference: `${RECHECK}${now.getTime() + LINQ_RECHECK_MS}` } });
+      return;
+    }
+    const { count } = await db.rampOrder.updateMany({ where: { id: found.id, status: "held" }, data: { status: "done", reference: null } });
+    if (count === 1) {
+      await db.auditEvent.create({
+        data: { businessId: found.businessId, kind: "sui_cash_out_update", actor: "linq", message: `${formatNaira(BigInt(found.ngnKobo))} reached your ${found.bankName ? `${found.bankName} account` : "bank"}.`, data: JSON.stringify({ orderId: found.id, linqOrderId, status }) },
+      });
+    }
+    return;
+  }
+  if (found.status !== "paying") return;
   // The business's own client from here: its settings (the setup fee claim) are kept per business.
   const db = scoped(anyDb, found.businessId);
   let order: Order | null = found;
@@ -481,19 +507,19 @@ export async function applySuiCashOutUpdate(
     order = await db.rampOrder.findFirst({ where: { id: order.id } });
     if (!order || order.status !== "paying" || order.txHash?.includes("@")) return;
   }
-  const next = o.state === "done" ? "done" : o.state === "refunded" ? "refunded" : "failed";
-  const { count } = await db.rampOrder.updateMany({ where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" }, data: { status: next } });
+  // The vault's payment went out (confirmed above): a failure or timeout from Linq, with no refund seen, is unclear.
+  const next = o.state === "done" ? "done" : "held";
+  const { count } = await db.rampOrder.updateMany({
+    where: { id: order.id, kind: SUI_CASH_OUT, status: "paying" },
+    data: { status: next, ...(next === "held" ? { reference: `${RECHECK}${now.getTime() + LINQ_RECHECK_MS}` } : {}) },
+  });
   if (count === 0) return;
-  // Refunded: its percentage fee becomes credit and its setup fee claim is released (charged on the next payment that goes through).
-  const credited = next === "refunded" && (await refundSuiFee(db, order.businessId, cashOutSetupClaim(order.id), BigInt(order.bursrFeeMicros))) && BigInt(order.bursrFeeMicros) > 0n;
   const ngn = formatNaira(BigInt(order.ngnKobo));
   const message =
     next === "done"
       ? `${ngn} reached your ${order.bankName ? `${order.bankName} account` : "bank"}${order.accountName ? ` (${order.accountName})` : ""}.`
-      : next === "refunded"
-        ? `Cashing out ${ngn} didn't reach your bank: the bank payout failed. The money is back in your wallet.${credited ? ` ${FEE_CREDITED}` : ""}`
-        : `Cashing out ${ngn} didn't go through: the naira service didn't see the money in time. Any money it sends back goes into your Bursr wallet.`;
+      : `Cashing out ${ngn}: ${LINQ_UNCLEAR_WORDS}`;
   await db.auditEvent.create({
-    data: { businessId: order.businessId, kind: "sui_cash_out_update", actor: "linq", message, data: JSON.stringify({ orderId: order.id, linqOrderId, status, credited }) },
+    data: { businessId: order.businessId, kind: "sui_cash_out_update", actor: "linq", message, data: JSON.stringify({ orderId: order.id, linqOrderId, status }) },
   });
 }

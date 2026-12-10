@@ -16,6 +16,7 @@ import { CASH_OUT_CLOSED, CASH_OUT_EXPIRED, LINQ_NO_ANSWER, settleSuiCashOuts, s
 import { suiCashOutWords } from "../components/sui-outcome";
 import { makeSuiPracticeRamp } from "./ramp";
 import { applySuiLinqUpdate, creditSuiFee, suiFeeCredit, takeSuiFeeCredit } from "./sui-naira";
+import { matchLinqRefunds } from "./sui-linq-unclear";
 import { ownerAlreadyPaidRef, ownerPayKindFor, settleOwnerPays } from "./sui-owner-pay";
 import { SUI_USDC_ONECLICK } from "./oneclick";
 import { suiParkedChoices } from "./agent/view";
@@ -2004,6 +2005,8 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     h.executeSigned.mockResolvedValueOnce(done(digestOf(pa)));
     await submitSuiOwnerTx(t.db, owner, { correlationId: pa.correlationId, signature: await sign(pa) });
     await applySuiLinqUpdate(t.db, `ord_${a.id}:owner:0:058:0123456789:n5000000`, "failed", "order.failed");
+    // Linq's word alone holds it; the money seen back in the vault makes it refunded.
+    await matchLinqRefunds(t.db, [BigInt((await t.db.planItem.findUniqueOrThrow({ where: { id: a.id } })).amountSent!)]);
     expect(await setupSetting()).toBeNull();
     const b = await oneOff();
     expect((await prepareSuiOwnerTx(t.db, owner, "pay_naira_owner", { itemId: b.id })).summary).toMatch(/one-time \$0\.50 setup, \$0\.15 credit used/);
@@ -2046,6 +2049,8 @@ describe("pay_naira_owner after the security review: a changed bank, the setup f
     expect(await suiFeeCredit(t.db, "main")).toBe(0n);
 
     await applySuiLinqUpdate(t.db, `ord_${item.id}:owner:0:058:0123456789:n5000000`, "failed", "order.failed");
+    expect(await row(item.id)).toMatchObject({ payStatus: "sent", payCode: "linq_unclear" });
+    await matchLinqRefunds(t.db, [BigInt((await row(item.id)).amountSent!)]);
     expect(await row(item.id)).toMatchObject({ payStatus: "refunded", payReason: expect.stringMatching(/Bursr's fee is credited to your next payout\.$/) });
     // The percentage only; the setup fee's claim is released for the next payment that goes through.
     expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
@@ -2410,6 +2415,8 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
       await submitSuiOwnerTx(t.db, owner, { correlationId: p.correlationId, signature: await sign(p) });
       const { applySuiCashOutUpdate } = await import("./sui-cash-out");
       await applySuiCashOutUpdate(t.db, "ord_1", "failed", "order.failed");
+      expect(await order(view.id)).toMatchObject({ status: "held" });
+      await matchLinqRefunds(t.db, [BigInt((await order(view.id)).usdMicros)]);
       expect(await order(view.id)).toMatchObject({ status: "refunded" });
       // The percentage only; the setup fee goes with the next cash-out or payout that goes through, once.
       expect(await suiFeeCredit(t.db, "main")).toBe(150_000n);
@@ -2419,7 +2426,7 @@ describe("cash_out: the owner cashes out from the Sui wallet to their own bank, 
       const p2 = await prepareSuiOwnerTx(t.db, owner, "cash_out", { orderId: next.id });
       expect(p2.summary).toMatch(/Bursr's fee: \$0\.65 \(with the one-time \$0\.50 setup, \$0\.15 credit used\)/);
       expect((await setupSetting())?.value).toBe(`ramp:${next.id}`);
-      expect((await t.db.auditEvent.findFirstOrThrow({ where: { kind: "sui_cash_out_update" } })).message).toMatch(/The money is back in your wallet\. Bursr's fee is credited to your next payout\.$/);
+      expect((await t.db.auditEvent.findMany({ where: { kind: "sui_cash_out_update" }, orderBy: { at: "asc" } })).map((a) => a.message).at(-1)).toMatch(/The money is back in your Bursr wallet\. Bursr's fee is credited to your next payout\.$/);
     });
   });
 

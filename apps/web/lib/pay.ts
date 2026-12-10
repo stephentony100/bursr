@@ -42,6 +42,8 @@ import { isSuiPracticeOrderId, RampError, type OffRampOrder, type RampProvider }
 import { rampProvider } from "./ramp-orders";
 import {
   LINQ_REF,
+  LINQ_UNCLEAR,
+  markLinqUnclear,
   LINQ_WINDOW_MS,
   claimSuiSetupFee,
   creditSuiPayoutFee,
@@ -471,16 +473,17 @@ export async function payNairaFee(db: PrismaClient, account: AgentAccount, item:
       const usdc = suiUsdcToken();
       const amount = rescale(fees.totalMicros - credit, USD_DECIMALS, usdc.decimals);
       const r = await account.execute({ kind: "withdraw", asset: usdc.assetId, amount, chain: "sui", recipient: to, memo: null }, `${item.id}:fee`);
-      if (r.status === "refused") {
-        // Certainly not paid: the setup fee goes with a later payment instead, and the credit is owed again.
-        if (!r.refusal.keepKey) {
-          if (fees.setupMicros > 0n) await releaseSuiSetupFee(db, item.id);
-          await returnSuiFeeCredit(db, businessId, item.id);
-        }
+      // A refusal sent nothing. Only a keepKey refusal (the vault checks a pause, say, before the used key) could be the
+      // replay of an earlier fee that went out with this key: the vault's own record of the key decides.
+      const earlier = r.status === "refused" && r.refusal.keepKey && account.alreadyPaid ? await account.alreadyPaid(`${item.id}:fee`).catch(() => null) : null;
+      if (r.status === "refused" && !earlier) {
+        // Not paid: the setup fee goes with a later payment instead, and the credit is owed again (the fee is tried once).
+        if (fees.setupMicros > 0n) await releaseSuiSetupFee(db, item.id);
+        await returnSuiFeeCredit(db, businessId, item.id);
         console.warn(`[bursar] Bursr's fee on the naira payout ${item.id} wasn't paid: ${r.refusal.message}`);
         return;
       }
-      correlationId = r.correlationId;
+      correlationId = r.status === "refused" ? earlier : r.correlationId;
     }
     await settleSuiFeeCredit(db, businessId, item.id);
     await db.auditEvent.create({
@@ -824,8 +827,14 @@ export async function payItem(
           // says it was never used.
           const paid = await vaultSays();
           if (paid === "unsure") return unsure();
-          // Paid after all (an order saved under this key earlier): recorded with the naira it paid.
-          if (paid) return markPaidEarlier(db, item, [paid], now, null, { id: null, usdcUnits: null, ngnKobo: (ngn ?? 0n).toString() });
+          // Paid after all (an order saved under this key earlier, perhaps by another try meanwhile): recorded with the
+          // order as saved now, so its Linq order is followed and its amounts kept.
+          if (paid) {
+            const savedNow = (await db.planItem.findUnique({ where: { id: item.id }, select: { quote: true } }))?.quote ?? null;
+            const paidOrder = savedLinqOrder(savedNow, "linq", k)?.order ?? null;
+            if (paidOrder) return markPaidEarlier(db, item, paidOrder.id ? [paid, `${LINQ_REF}${paidOrder.id}`] : [paid], now, null, paidOrder, account);
+            return markPaidEarlier(db, item, [paid], now, null, { id: null, usdcUnits: null, ngnKobo: (ngn ?? 0n).toString() });
+          }
           return stop({ kind: "transient", message: NAIRA_EXPIRED, definite: true, soon: true });
         }
         if (e instanceof RampError) return stop({ kind: "final", keepKey: true, message: `${e.message} Nothing was sent.` });
@@ -1150,12 +1159,9 @@ async function alreadyPaidForPeriod(
       );
     }
     if (crossBack || nairaBack) {
-      return waitForOwner(
-        db,
-        item,
-        "past",
-        `The money for this ${period} came back because the exchange service couldn't deliver it. The agent can't pay this ${period} again. Pay it yourself.`,
-      );
+      // Through Linq the money comes back when their bank payout fails; through 1Click, when it couldn't deliver.
+      const why = crossBack ? "the exchange service couldn't deliver it" : "their bank payout failed";
+      return waitForOwner(db, item, "past", `The money for this ${period} came back because ${why}. The agent can't pay this ${period} again. Pay it yourself.`);
     }
     // Which: the wallet's own record of their order says whether exactly this period, or a later one, was paid.
     let last: number | null = null;
@@ -1207,11 +1213,13 @@ export async function payApprovedPlan(db: PrismaClient, account: AgentAccount, p
  * Live mode: asks the account how each sent payment ended and records the
  * delivered amount and the payee-side transaction for the statement.
  */
-export async function refreshLivePayments(db: PrismaClient, account: AgentAccount) {
+export async function refreshLivePayments(db: PrismaClient, account: AgentAccount, now = new Date()) {
   const sent = await db.planItem.findMany({ where: { payStatus: "sent" } });
   for (const i of sent) {
+    // A naira payout Linq hasn't confirmed (LINQ_UNCLEAR) is asked about again hourly, not on every run.
+    if (i.payCode === LINQ_UNCLEAR && i.retryAt && i.retryAt > now) continue;
     try {
-      await refreshOne(db, account, i);
+      await refreshOne(db, account, i, now);
     } catch (e) {
       // One status that can't be read (a 404, a timeout) leaves that payment "sent" for the next check; the rest go on.
       console.error(`[bursar] couldn't check payment ${i.id}:`, e instanceof Error ? e.message : String(e));
@@ -1221,7 +1229,7 @@ export async function refreshLivePayments(db: PrismaClient, account: AgentAccoun
 }
 
 /** Where one sent payment stands now, recorded on it (refreshLivePayments). Throws when the account can't be read. */
-async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<ReturnType<PrismaClient["planItem"]["findMany"]>>[number]) {
+async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<ReturnType<PrismaClient["planItem"]["findMany"]>>[number], now = new Date()) {
   const refs = JSON.parse(i.references) as string[];
   const ids = refs.filter((r) => !r.startsWith("sim_") && !r.startsWith(TX_REF) && !r.startsWith(TX_URL_REF) && !r.startsWith(REFUND_REF));
   const last = ids.at(-1);
@@ -1233,6 +1241,12 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
     const vaultPaid = ids.length > 1 ? await account.outcome(ids[ids.length - 2]) : null;
     if (vaultPaid?.state === "pending") return;
     o = vaultPaid && vaultPaid.state !== "done" ? vaultPaid : await account.outcome(last);
+    // Linq says the bank payout failed or timed out, but the vault's payment to it went out and no refund has been
+    // seen: never "failed" or "refunded" (either would let it be paid again). Held, asked again hourly (LINQ_UNCLEAR).
+    if (last.startsWith(LINQ_REF) && o !== vaultPaid && (o.state === "failed" || o.state === "refunded")) {
+      await markLinqUnclear(db, i, last.slice(LINQ_REF.length), o.reason ?? o.state, now);
+      return;
+    }
     // Spec §5: a delivery that doesn't match the saved details freezes the agent and tells the owner.
     const payout = JSON.parse(i.payout) as Payout;
     if (last.startsWith(ONECLICK_REF) && o.deliveredTo && !(sameAddressOn(payout.token.chain, o.deliveredTo.recipient, payout.address) && o.deliveredTo.asset === payout.token.assetId)) {
@@ -1268,6 +1282,7 @@ async function refreshOne(db: PrismaClient, account: AgentAccount, i: Awaited<Re
     data: {
       payStatus: next,
       payReason,
+      ...(i.payCode === LINQ_UNCLEAR ? { payCode: null, retryAt: null } : {}),
       networkFee,
       amountReceived: o.amountOut !== undefined ? o.amountOut.toString() : i.amountReceived,
       references: JSON.stringify([...withTxRefs(refs, o, chain), ...proof]),

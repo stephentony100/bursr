@@ -463,7 +463,7 @@ function SuiNairaOut({ balance, practice }: { balance: string; practice: boolean
           <p role={words.tone === "refuse" ? "alert" : "status"} className={words.tone === "ok" ? "text-ok" : words.tone === "refuse" ? "text-refuse" : ""}>
             {words.text}
           </p>
-          {order.status !== "paying" && (
+          {order.status !== "paying" && order.status !== "held" && (
             <button className={`${quiet} mt-3`} onClick={startAgain}>
               {order.status === "done" ? "Cash out again" : "Start again"}
             </button>

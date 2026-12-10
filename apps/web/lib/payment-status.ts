@@ -9,6 +9,7 @@ import { getAccountRecord } from "./store";
 import { suiReceipt } from "./sui-receipt";
 import { isSuiEdition, suiNetwork } from "./sui-network";
 import { isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE } from "./sui-route";
+import { LINQ_UNCLEAR, LINQ_UNCLEAR_WORDS } from "./sui-naira";
 
 // The chat card's live line for a payment it started. "Sending…" only when
 // nothing stands in its way: the reasons the agent skips a payment are the
@@ -43,6 +44,8 @@ export async function paymentStatus(db: PrismaClient, itemId: string): Promise<P
   }
   if (i.payStatus === "failed" || i.payStatus === "refunded") return { status: "failed", text: `Didn't go through. ${i.payReason ?? "The money is back in your Bursr wallet."}`, receipt: null };
   if (i.placement === "held") return waiting(`On hold: ${i.reason ?? "it needs a look."}`);
+  // Linq hasn't confirmed the bank payment (lib/sui-naira.ts LINQ_UNCLEAR): never "sending", never "failed".
+  if (i.payStatus === "sent" && i.payCode === LINQ_UNCLEAR) return waiting(LINQ_UNCLEAR_WORDS);
   if (i.payStatus === "sent" || i.payStatus === "paying") return { status: "sending", text: "Sending…", receipt: null };
   // People paid in naira to a bank are paid by the owner, never by the agent.
   if (isNairaPayout(JSON.parse(i.payout) as Payout)) return waiting(NAIRA);

@@ -10,6 +10,7 @@ import { quotePayout } from "../quotes";
 import { isSuiOwnerCode, SUI_NOT_YET } from "../sui-route";
 import { settleOwnerPays } from "../sui-owner-pay";
 import { refreshSuiNairaIns } from "../sui-naira-in";
+import { refreshSuiCashOuts } from "../sui-cash-out";
 import { addDays, localDay, localHour, PAY_FROM_HOUR, paydayOnOrAfter } from "../schedule";
 import { getAccountRecord, getBusiness } from "../store";
 import { chainName } from "../tokens";
@@ -141,6 +142,12 @@ async function agentRun(db: PrismaClient, options: AgentRunOptions): Promise<Age
       await refreshSuiNairaIns(db, { now });
     } catch (e) {
       console.error("[bursar] moving naira in on:", e instanceof Error ? e.message : String(e));
+    }
+    // The owner's cash-outs: Linq's webhook is sent once, so their status is also followed from here.
+    try {
+      await refreshSuiCashOuts(db, { now });
+    } catch (e) {
+      console.error("[bursar] following cash-outs:", e instanceof Error ? e.message : String(e));
     }
   }
 

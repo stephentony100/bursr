@@ -20,7 +20,7 @@ import { isSuiBackend, maybeSignedSuiState, signedSuiState, suiStateChanges, sui
 import { suiTzShifted } from "./sui-vault";
 import { isSuiOwnerCode, isSuiOwnerPayingCode, SUI_OWNER_OUTSIDE, SUI_OWNER_SKIPPED, suiOwnerCode } from "./sui-route";
 import type { AgentAccount } from "./agent-account/types";
-import { keptNairaQuote, withSuiFeeDestination } from "./sui-naira";
+import { keptNairaQuote, LINQ_UNCLEAR, withSuiFeeDestination } from "./sui-naira";
 import { bursrOwnSuiAddressProblem } from "./sui-practice";
 
 // Everything that changes the owner's rules or payees. Each function needs an
@@ -517,6 +517,19 @@ async function parkedForOwner(db: PrismaClient, owner: OwnerSession, itemId: str
 
 /** "I paid this another way": recorded as paid outside Bursr, so neither the agent nor the owner's wallet pays it again. */
 export async function markPaidOutside(db: PrismaClient, owner: OwnerSession, itemId: string, now = new Date()) {
+  // A naira payout Linq hasn't confirmed (lib/sui-naira.ts LINQ_UNCLEAR): the vault's money went to Linq, so it is
+  // never paid again from here; the owner may only say they sorted it out another way. Its references stay.
+  const unclear = await db.planItem.findFirst({ where: { id: itemId, placement: "in", payStatus: "sent", payCode: LINQ_UNCLEAR } });
+  if (unclear) {
+    await assertOwner(db, owner);
+    const { count } = await db.planItem.updateMany({
+      where: { id: itemId, payStatus: "sent", payCode: LINQ_UNCLEAR },
+      data: { payStatus: "delivered", payReason: "Paid outside Bursr", payCode: SUI_OWNER_OUTSIDE, retryAt: null },
+    });
+    if (count === 0) throw new Error(NOT_PARKED);
+    await audit(db, owner, "owner_paid_outside", `You said ${unclear.payeeName} (${unclear.forWhat}) was paid outside Bursr while the naira service hadn't confirmed their bank payment.`, { itemId });
+    return;
+  }
   const { item, still } = await parkedForOwner(db, owner, itemId);
   const { count } = await db.planItem.updateMany({
     where: still,

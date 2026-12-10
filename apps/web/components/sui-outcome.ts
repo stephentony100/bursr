@@ -1,6 +1,6 @@
 import { friendlyError } from "@/lib/errors";
 import type { SuiCashOutView } from "@/lib/sui-cash-out";
-import { SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
+import { LINQ_UNCLEAR_WORDS, SUI_SETUP_STILL_PENDING, SUI_UNCONFIRMED, SUI_UNRECORDED } from "@/lib/sui-words";
 import type { SuiOwnerKind, SuiOwnerResult } from "./wallet";
 
 // Sui edition: what the owner sees after approving with their passkey
@@ -100,7 +100,9 @@ export function suiCashOutWords(o: SuiCashOutView): { tone: "ok" | "waiting" | "
   if (o.status === "paying" && o.checking) return { tone: "waiting", text: "Checking that it went through…" };
   if (o.status === "paying") return { tone: "waiting", text: `Sent. ${o.ngn} is on its way to ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
   if (o.status === "done") return { tone: "ok", text: `${o.ngn} reached ${to}.${o.practice ? " (Practice: no naira moves.)" : ""}` };
-  if (o.status === "refunded") return { tone: "refuse", text: `Your bank payout failed. The ${o.usd} is coming back to your Bursr wallet.` };
+  // The naira service hasn't confirmed the bank payment (lib/sui-cash-out.ts "held"): checked hourly, never "failed".
+  if (o.status === "held") return { tone: "waiting", text: LINQ_UNCLEAR_WORDS };
+  if (o.status === "refunded") return { tone: "refuse", text: `Your bank payout failed. The ${o.usd} came back to your Bursr wallet.` };
   if (o.status === "failed") return { tone: "refuse", text: "This cash-out didn't go through. Any money the naira service sends back goes into your Bursr wallet." };
   if (o.status === "expired") return { tone: "refuse", text: "This quote ran out of time, so nothing was sent. Start again for a fresh one." };
   return null;

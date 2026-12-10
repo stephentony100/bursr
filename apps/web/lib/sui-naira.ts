@@ -10,6 +10,7 @@ import { formatUsd } from "./money";
 import { formatNaira } from "./naira-pay";
 import { isNairaPayout, parseNairaAddress } from "./naira-payee";
 import type { BankAccount, RampProvider } from "./ramp";
+import { LINQ_UNCLEAR_WORDS } from "./sui-words";
 
 // Sui edition: paying people in naira through the naira provider (Linq), from
 // the business's Sui vault. Shared by the agent (lib/pay.ts: regular naira
@@ -123,6 +124,23 @@ export function linqOutcome(status: string, event?: string): Outcome {
   }
   if (s.startsWith("timeout")) return { state: "failed", reason: "The naira service didn't see the money in time, so their bank wasn't paid. Any money it sends back goes into your Bursr wallet." };
   return { state: "pending", reason: s || event || "pending" };
+}
+
+/**
+ * Linq said the bank payout failed (or timed out) after the vault's payment to it went out, and no refund has been seen:
+ * Bursr can't tell whether the naira reached the bank or the USDC is coming back. The payment stays "sent" (so nothing
+ * pays it again) with this payCode; Linq is asked again hourly, and a refund seen in the vault (a swept arrival of
+ * exactly that amount: lib/sui-linq-unclear.ts) or a later Linq status settles it. Cash-outs: RampOrder status "held".
+ */
+export const LINQ_UNCLEAR = "linq_unclear";
+export { LINQ_UNCLEAR_WORDS };
+/** How often Linq is asked again about a payment or cash-out in that state. */
+export const LINQ_RECHECK_MS = 60 * 60_000;
+
+/** True when Linq's word is that the bank payout failed or timed out: after the vault's payment went out, that is unclear, never final. */
+export function linqUnclear(status: string, event?: string): boolean {
+  const o = linqOutcome(status, event);
+  return o.state === "failed" || o.state === "refunded";
 }
 
 /** Bursr's Sui address for its naira fees (BURSR_SUI_EARNINGS_ADDRESS), normalized, or null when not set. */
@@ -314,11 +332,16 @@ export function suiFeeWords(grossMicros: bigint, creditMicros: bigint, setupMicr
  * when a fee was credited now.
  */
 export async function creditSuiPayoutFee(db: PrismaClient, item: { id: string; businessId: string }): Promise<boolean> {
-  const row = await db.auditEvent.findFirst({ where: { kind: "bursr_fee", data: { contains: `"itemId":${JSON.stringify(item.id)}` } } });
+  // The latest fee record on this item is the one paid with the payment that came back (an owner's re-pay after an
+  // agent payout was refunded has its own). Credited once per fee record, so a second refund credits the second fee.
+  const row = await db.auditEvent.findFirst({
+    where: { kind: "bursr_fee", data: { contains: `"itemId":${JSON.stringify(item.id)}` } },
+    orderBy: [{ at: "desc" }, { id: "desc" }],
+  });
   const d = row?.data ? (JSON.parse(row.data) as { feeMicros?: string }) : {};
   const fee = BigInt(d.feeMicros ?? "0");
   // Even with no fee on record, a setup claim this payment held is released.
-  return (await refundSuiFee(db, item.businessId, item.id, fee)) && fee > 0n;
+  return (await refundSuiFee(db, item.businessId, row ? `fee:${row.id}` : item.id, fee, item.id)) && fee > 0n;
 }
 
 /** Bursr's fee credits still owed, across every business (`db` unscoped: the admin view). */
@@ -334,9 +357,10 @@ class LedgerClash extends Error {}
  * becomes credit, and the one-time setup fee is not credited but its claim is released (only if this payment still
  * holds it), so the next payment that goes through carries it, once. Both in one transaction with the ledger's
  * compare-and-set: the payment is marked credited, so of any number of refund handlers exactly one credits and
- * releases. True for that one.
+ * releases. True for that one. `payId` keys the credit; `setupHolder` holds the setup claim (a payout's plan item id,
+ * while its credit is keyed per fee record).
  */
-export async function refundSuiFee(db: PrismaClient, businessId: string, payId: string, feeMicros: bigint): Promise<boolean> {
+export async function refundSuiFee(db: PrismaClient, businessId: string, payId: string, feeMicros: bigint, setupHolder = payId): Promise<boolean> {
   const key = creditKey(businessId);
   const setupKey = businessId === "main" ? SETUP_KEY : `${businessId}:${SETUP_KEY}`;
   for (let i = 0; i < 50; i++) {
@@ -348,7 +372,7 @@ export async function refundSuiFee(db: PrismaClient, businessId: string, payId: 
         const value = JSON.stringify({ ...l, credit: (BigInt(l.credit) + (feeMicros > 0n ? feeMicros : 0n)).toString(), credited: [...l.credited, payId] });
         if (!row) await tx.setting.create({ data: { key, value } });
         else if ((await tx.setting.updateMany({ where: { key, value: row.value }, data: { value } })).count !== 1) throw new LedgerClash();
-        await tx.setting.deleteMany({ where: { key: setupKey, value: payId } });
+        await tx.setting.deleteMany({ where: { key: setupKey, value: setupHolder } });
         return true;
       });
     } catch (e) {
@@ -408,6 +432,8 @@ export function keptNairaQuote(quoteJson: string | null | undefined, { keepOrder
  * (lib/ramp-orders.ts) only ever takes kind "on" or "off", so it never touches one of these, nor returns its refund.
  */
 export const SUI_CASH_OUT = "sui_off";
+/** Who holds Bursr's one-time setup fee claim when a cash-out carries it (a plan item's id when a payout does). */
+export const cashOutSetupClaim = (orderId: string) => `ramp:${orderId}`;
 
 /**
  * RampOrder.kind of naira in for a Sui wallet (lib/sui-naira-in.ts): Linq's Stellar onramp to Bursr's fee account,
@@ -427,28 +453,50 @@ export async function isSuiLinqOrder(db: PrismaClient, linqOrderId: string): Pro
  * fee becomes credit on the next payout. Never touches the Stellar edition's orders or refunds: on Sui a refund lands
  * on the vault itself. (The owner's cash-outs: lib/sui-cash-out.ts applySuiCashOutUpdate.)
  */
-export async function applySuiLinqUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string): Promise<void> {
+export async function applySuiLinqUpdate(db: PrismaClient, linqOrderId: string, status: string, event?: string, now = new Date()): Promise<void> {
   const o = linqOutcome(status, event);
   if (o.state === "pending") return;
   const items = await db.planItem.findMany({ where: { payStatus: "sent", references: { contains: JSON.stringify(`${LINQ_REF}${linqOrderId}`) } } });
   for (const i of items) {
-    const next = o.state === "done" ? "delivered" : o.state;
-    const { count } = await db.planItem.updateMany({ where: { id: i.id, payStatus: "sent" }, data: { payStatus: next, payReason: o.state === "done" ? null : (o.reason ?? null) } });
-    if (count === 0) continue;
-    let reason = o.reason;
-    if (next === "refunded" && (await creditSuiPayoutFee(db, i))) {
-      reason = `${o.reason} ${FEE_CREDITED}`;
-      await db.planItem.updateMany({ where: { id: i.id, payStatus: "refunded" }, data: { payReason: reason } });
+    if (o.state !== "done") {
+      // Failed or timed out, with no refund seen: never final (the naira may have reached the bank, or the money may be
+      // coming back). Held and followed hourly until a refund or a later status settles it.
+      await markLinqUnclear(db, i, linqOrderId, status, now);
+      continue;
     }
+    const { count } = await db.planItem.updateMany({ where: { id: i.id, payStatus: "sent" }, data: { payStatus: "delivered", payReason: null, payCode: null, retryAt: null } });
+    if (count === 0) continue;
     const ngn = i.amountReceived ? formatNaira(BigInt(i.amountReceived)) : "Their naira";
     await db.auditEvent.create({
-      data: {
-        businessId: i.businessId,
-        kind: o.state === "done" ? "payment_delivered" : "payment_failed",
-        actor: "linq",
-        message: o.state === "done" ? `${ngn} reached ${i.payeeName}'s bank (${i.forWhat}).` : `Paying ${i.payeeName} in naira (${i.forWhat}) didn't go through. ${reason}`,
-        data: JSON.stringify({ itemId: i.id, linqOrderId, status }),
-      },
+      data: { businessId: i.businessId, kind: "payment_delivered", actor: "linq", message: `${ngn} reached ${i.payeeName}'s bank (${i.forWhat}).`, data: JSON.stringify({ itemId: i.id, linqOrderId, status }) },
     });
   }
+}
+
+/**
+ * A sent naira payout Linq says failed or timed out, with no refund seen: held (LINQ_UNCLEAR, LINQ_UNCLEAR_WORDS) and
+ * asked again in an hour. The owner is told once, when it first turns unclear. Only a payment still "sent" moves.
+ */
+export async function markLinqUnclear(
+  db: PrismaClient,
+  i: { id: string; businessId: string; payeeName: string; forWhat: string; payCode: string | null },
+  linqOrderId: string,
+  status: string,
+  now = new Date(),
+): Promise<void> {
+  const first = i.payCode !== LINQ_UNCLEAR;
+  const { count } = await db.planItem.updateMany({
+    where: { id: i.id, payStatus: "sent" },
+    data: { payCode: LINQ_UNCLEAR, payReason: LINQ_UNCLEAR_WORDS, retryAt: new Date(now.getTime() + LINQ_RECHECK_MS) },
+  });
+  if (count === 0 || !first) return;
+  await db.auditEvent.create({
+    data: {
+      businessId: i.businessId,
+      kind: "payment_unclear",
+      actor: "linq",
+      message: `Paying ${i.payeeName} in naira (${i.forWhat}): ${LINQ_UNCLEAR_WORDS}`,
+      data: JSON.stringify({ itemId: i.id, linqOrderId, status }),
+    },
+  });
 }
