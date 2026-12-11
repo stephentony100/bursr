@@ -14,13 +14,19 @@ const linq = () => ({ name: "linq" as const, chain: "sui" as const });
 
 describe("payout choices on the person forms", () => {
   it("the Sui edition offers naira to a bank, with a naira pay box for a new person and no memo", () => {
-    const c = payoutChoices([USDC], undefined, { stellar: false, sui: true, provider: practice });
+    const c = payoutChoices([USDC, NAIRA_BANK], undefined, { stellar: false, sui: true, provider: practice });
     expect(c.options.map((o) => o.label)).toEqual(["USDC on Sui", "Naira to a bank"]);
     expect(c.options.at(-1)).toMatchObject({ value: NAIRA_BANK.assetId, naira: true });
     expect(c).toMatchObject({ memo: false, nairaPay: true });
     // Practice adds its practice bank; Linq doesn't.
     expect(c.banks[0].name).toMatch(/Practice/);
-    expect(payoutChoices([USDC], undefined, { stellar: false, sui: true, provider: linq }).banks.some((b) => /Practice/.test(b.name))).toBe(false);
+    expect(payoutChoices([USDC, NAIRA_BANK], undefined, { stellar: false, sui: true, provider: linq }).banks.some((b) => /Practice/.test(b.name))).toBe(false);
+  });
+
+  it("Sui: naira unticked in the spending rules isn't offered, even with a provider (someone already paid in naira keeps it)", () => {
+    expect(payoutChoices([USDC], undefined, { stellar: false, sui: true, provider: linq })).toMatchObject({ nairaPay: false, options: [{ naira: false }] });
+    const payee = { payout: { token: NAIRA_BANK, address: "058:0123456789", memo: "ADA OBI" } };
+    expect(payoutChoices([USDC], payee, { stellar: false, sui: true, provider: linq }).options.map((o) => o.naira)).toEqual([false, true]);
   });
 
   it("editing someone keeps their details, and the naira pay box stays on the edit page's own fields", () => {

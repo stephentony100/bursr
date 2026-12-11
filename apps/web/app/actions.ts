@@ -48,7 +48,7 @@ import { requireOwner, appDb } from "@/lib/session";
 import { db as rawDb } from "@/lib/db";
 import { getBusiness, getPayee, listPayees } from "@/lib/store";
 import { payoutTokens } from "@/lib/tokens";
-import { NAIRA_BANK, nairaAddress } from "@/lib/naira-payee";
+import { NAIRA_BANK, nairaAddress, nairaTicked } from "@/lib/naira-payee";
 import { rampProvider } from "@/lib/ramp-orders";
 import { friendlyError } from "@/lib/errors";
 import { payKindFrom } from "@/lib/pay-kind";
@@ -165,6 +165,9 @@ async function payoutFrom(f: FormData): Promise<Payout> {
     if (!/^\d{10}$/.test(accountNumber)) throw new Error("A Nigerian account number has 10 digits.");
     const provider = rampProvider();
     if (!provider) throw new Error("Paying people in naira isn't available here yet.");
+    if (business.rules.treasury.chain === "sui" && !nairaTicked(business.rules.payoutTokens)) {
+      throw new Error("Paying people in naira is switched off. Tick \"Naira to a Nigerian bank\" in your spending rules first.");
+    }
     const accountName = await provider.accountName(bankCode, accountNumber);
     return { token: NAIRA_BANK, address: nairaAddress(bankCode, accountNumber), memo: accountName };
   }
@@ -612,6 +615,8 @@ export async function onboardBusinessAction(_prev: FormResult, f: FormData): Pro
     const tokens = await payoutTokens();
     const base = starterRules(tokens);
     const networks = WANTED_NETWORKS.map(([sym, chain]) => tokens.find((t) => t.symbol === sym && t.chain === chain)).filter((t): t is NonNullable<typeof t> => Boolean(t));
+    // Naira to a bank, when offered here, starts ticked too.
+    if (networks.length && nairaTicked(tokens)) networks.push(NAIRA_BANK);
     const existing = await getBusiness((await appDb()));
     const monthlyPayday = monthlyPaydayFrom(f, existing?.rules.monthlyPayday);
     const rules = existing

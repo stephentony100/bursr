@@ -53,10 +53,10 @@ describe("payout tokens per edition", () => {
     expect(await payoutTokens()).toEqual([STELLAR_USDC, NAIRA_BANK]);
   });
 
-  it("Sui (live): only USDC on Sui, by its coin type, not 1Click's id", async () => {
+  it("Sui (live, testnet): USDC on Sui, by its coin type, not 1Click's id, then practice naira to a bank", async () => {
     set({ BURSAR_MODE: "live", BURSR_CHAIN: "sui", SUI_NETWORK: "testnet" });
     const tokens = await payoutTokens();
-    expect(tokens).toEqual([suiUsdcToken()]);
+    expect(tokens).toEqual([suiUsdcToken(), NAIRA_BANK]);
     expect(tokens[0].assetId.startsWith("nep141:")).toBe(false);
   });
 });

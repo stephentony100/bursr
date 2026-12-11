@@ -12,6 +12,7 @@ vi.mock("./sui-network", async (importOriginal) => {
 });
 
 import { resetSuiNetworkCache, setMainnetDeployForTests, suiUsdcToken } from "./sui-network";
+import { NAIRA_BANK } from "./naira-payee";
 import { payoutTokens } from "./tokens";
 
 // Mainnet tests (the switch on) stand in for a locked mainnet.json naming 0xabab…: settings may only repeat its ids.
@@ -29,13 +30,16 @@ afterEach(() => {
 });
 
 describe("payout tokens in the Sui edition", () => {
-  it("testnet: USDC on Sui only (other chains start with mainnet)", async () => {
+  it("testnet: USDC on Sui only (other chains start with mainnet), plus naira to a bank in practice", async () => {
     h.network = "testnet";
+    expect(await payoutTokens()).toEqual([suiUsdcToken(), NAIRA_BANK]);
+    Object.assign(process.env, { LINQ_MODE: "live" }); // Linq is mainnet only: no naira on testnet then.
     expect(await payoutTokens()).toEqual([suiUsdcToken()]);
   });
 
   it("mainnet: USDC on Sui first, then the other chains' stablecoins from 1Click's list", async () => {
     h.network = "mainnet";
+    Object.assign(process.env, { LINQ_MODE: "live" }); // no practice naira (testnet only), and Linq not set up here
     const tokens = await payoutTokens();
     expect(tokens[0]).toEqual(suiUsdcToken());
     const names = tokens.map((t) => `${t.symbol}@${t.chain}`);
@@ -61,5 +65,9 @@ describe("payout tokens with a real mainnet value (the mainnet switch)", () => {
     const tokens = await payoutTokens();
     expect(tokens[0].assetId).toBe("0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC");
     expect(tokens.length).toBeGreaterThan(1);
+    // Naira to a bank only once Linq is set up live here.
+    expect(tokens.some((t) => t.assetId === NAIRA_BANK.assetId)).toBe(false);
+    Object.assign(process.env, { LINQ_MODE: "live", LINQ_BASE_URL: "https://linq.example", LINQ_API_KEY: "k" });
+    expect((await payoutTokens()).at(-1)).toEqual(NAIRA_BANK);
   });
 });

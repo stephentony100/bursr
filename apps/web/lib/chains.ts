@@ -58,3 +58,8 @@ export function explorerLink(url: string | null | undefined, chain?: string): st
   const hosts = chain ? (CHAIN_EXPLORERS[chain] ?? []) : Object.values(CHAIN_EXPLORERS).flat();
   return onList(host, hosts) ? u.href : null;
 }
+
+/** How a payout choice reads on screen: "USDC on Base", or "Naira to a Nigerian bank". */
+export function payoutTokenLabel(t: { symbol: string; chain: string }): string {
+  return t.chain === "ngn-bank" ? "Naira to a Nigerian bank" : `${t.symbol} on ${chainName(t.chain)}`;
+}

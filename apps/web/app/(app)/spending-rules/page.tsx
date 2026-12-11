@@ -15,7 +15,8 @@ import { getOwnerPasskey } from "@/lib/passkey";
 import { policyNeedsSigning } from "@/lib/owner-actions";
 import { getOwner, guardPage, appDb } from "@/lib/session";
 import { getAccountRecord, getBusiness } from "@/lib/store";
-import { chainName, payoutTokens } from "@/lib/tokens";
+import { payoutTokenLabel } from "@/lib/chains";
+import { payoutTokens } from "@/lib/tokens";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -134,7 +135,7 @@ export default async function SetupPage() {
                 {tokens.map((t) => (
                   <label key={t.assetId} className="flex items-center gap-2 rounded-xl border border-line px-3 py-1.5 text-sm has-[:checked]:border-ledger has-[:checked]:bg-ledger-soft">
                     <input type="checkbox" name="payoutToken" value={t.assetId} defaultChecked={r.payoutTokens.some((p) => p.assetId === t.assetId)} />
-                    {t.symbol} on {chainName(t.chain)}
+                    {payoutTokenLabel(t)}
                   </label>
                 ))}
               </div>

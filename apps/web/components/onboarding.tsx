@@ -8,7 +8,7 @@ import { ActionForm } from "@/components/forms";
 import type { PayoutToken, Rules } from "@/lib/domain";
 import { suggestedDollars } from "@/lib/money";
 import { WEEKDAYS } from "@/lib/schedule";
-import { chainName } from "@/lib/chains";
+import { payoutTokenLabel } from "@/lib/chains";
 import { SUI_EDITION } from "@/lib/edition";
 import { signOut } from "./wallet";
 
@@ -128,7 +128,9 @@ export function LimitsForm({ rules, tokens }: { rules: Rules; tokens: PayoutToke
       </label>
       <fieldset>
         <legend className="text-sm font-medium">Ways people can ask to be paid</legend>
-        <p className="text-sm text-muted">Digital dollars on these networks. You can change this later.</p>
+        <p className="text-sm text-muted">
+          {tokens.some((t) => t.chain === "ngn-bank") ? "Digital dollars on these networks, or naira to their bank." : "Digital dollars on these networks."} You can change this later.
+        </p>
         <div className="mt-2 grid gap-2 sm:grid-cols-3">
           {tokens.filter((t) => chosen.has(t.assetId)).map((t) => (
             <NetworkBox key={t.assetId} t={t} checked />
@@ -151,7 +153,7 @@ function NetworkBox({ t, checked }: { t: PayoutToken; checked: boolean }) {
   return (
     <label className="flex items-center gap-2 text-sm">
       <input type="checkbox" name="payoutToken" value={t.assetId} defaultChecked={checked} />
-      {t.symbol} on {chainName(t.chain)}
+      {payoutTokenLabel(t)}
     </label>
   );
 }

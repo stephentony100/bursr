@@ -1,6 +1,6 @@
 import { NIGERIAN_BANKS, PRACTICE_BANK } from "./banks";
 import type { Payee, PayoutToken } from "./domain";
-import { isNairaPayout, NAIRA_BANK, parseNairaAddress } from "./naira-payee";
+import { isNairaPayout, NAIRA_BANK, nairaTicked, parseNairaAddress } from "./naira-payee";
 import type { RampProvider } from "./ramp";
 import { chainName } from "./tokens";
 
@@ -25,7 +25,10 @@ export function payoutChoices(
 ): PayoutChoices {
   // Only a provider for this edition's own chain (a Stellar provider can't pay from a Sui wallet, nor the reverse).
   const offered = edition.stellar || edition.sui ? edition.provider() : null;
-  const provider = offered && offered.chain === (edition.sui ? "sui" : "stellar") ? offered : null;
+  const ownChain = offered && offered.chain === (edition.sui ? "sui" : "stellar") ? offered : null;
+  // Sui: only while the owner keeps naira ticked in their spending rules (someone already paid in naira keeps it).
+  const ticked = !edition.sui || nairaTicked(tokens) || isNairaPayout(payee?.payout);
+  const provider = ticked ? ownChain : null;
   const options = tokens.filter((t) => !isNairaPayout({ token: t })).map((t) => ({ value: t.assetId, label: `${t.symbol} on ${chainName(t.chain)}`, naira: false }));
   if (provider) options.push({ value: NAIRA_BANK.assetId, label: "Naira to a bank", naira: true });
   const bank = payee && isNairaPayout(payee.payout) ? parseNairaAddress(payee.payout.address) : null;

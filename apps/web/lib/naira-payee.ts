@@ -14,6 +14,11 @@ export function isNairaPayout(p: Pick<Payout, "token"> | null | undefined): bool
   return p?.token.chain === NAIRA_BANK.chain;
 }
 
+/** The owner kept "Naira to a Nigerian bank" ticked in "Ways people can ask to be paid" (the Sui edition's switch for naira). */
+export function nairaTicked(tokens: PayoutToken[]): boolean {
+  return tokens.some((t) => isNairaPayout({ token: t }));
+}
+
 export function nairaAddress(bankCode: string, accountNumber: string): string {
   return `${bankCode}:${accountNumber}`;
 }

@@ -33,11 +33,15 @@ export async function payoutTokens(): Promise<PayoutToken[]> {
   // The Sui edition pays in Circle's USDC on Sui, named by its coin type (not
   // 1Click's id). On mainnet it also pays the other chains' stablecoins through
   // NEAR Intents 1Click (lib/pay.ts), which has no testnet, so on testnet it is
-  // USDC on Sui only. No naira: the naira provider is Stellar-only.
+  // USDC on Sui only. Naira to a Nigerian bank is listed last when a Sui naira
+  // provider is set up here (Linq live on mainnet, practice on testnet), so the
+  // owner can tick it in "Ways people can ask to be paid".
   if (isSuiEdition()) {
     const usdc = suiUsdcToken();
-    if (suiNetwork().network !== "mainnet") return [usdc];
-    return [usdc, ...(await oneClickStablecoins()).filter((t) => t.chain !== "sui")];
+    const tokens = suiNetwork().network !== "mainnet" ? [usdc] : [usdc, ...(await oneClickStablecoins()).filter((t) => t.chain !== "sui")];
+    // Loaded when called: ramp-orders reaches much of lib/, which tokens.ts shouldn't import at load.
+    const { rampProvider } = await import("./ramp-orders");
+    return rampProvider()?.chain === "sui" ? [...tokens, NAIRA_BANK] : tokens;
   }
   return oneClickStablecoins();
 }

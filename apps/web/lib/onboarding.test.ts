@@ -6,6 +6,7 @@ import { demoOwner, issueSessionCookie, sessionFromCookie, type OwnerSession } f
 import { addPayee, setupBusiness } from "./owner-actions";
 import { listPayees } from "./store";
 import { createTestDb } from "./test-db";
+import { NAIRA_BANK as NAIRA } from "./naira-payee";
 import { rules, USDT_TRON } from "./test-fixtures";
 
 const t = createTestDb();
@@ -76,7 +77,7 @@ describe("memos in the Sui edition (the vault, and 1Click from it, can't send on
   const owner = demoOwner();
   const suiRules = () => {
     const usdc = { assetId: "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC", symbol: "USDC" as const, chain: "sui", decimals: 6 };
-    return rules({ treasury: usdc, payoutTokens: [usdc, USDT_TRON] });
+    return rules({ treasury: usdc, payoutTokens: [usdc, USDT_TRON, NAIRA] });
   };
 
   it("the join page offers no memo, and a memo sent anyway is refused", async () => {
@@ -111,6 +112,13 @@ describe("memos in the Sui edition (the vault, and 1Click from it, can't send on
       expect((await publicInvite(t.db, inDollars.token, new Date(), suiRamp))!.naira).toBeNull();
       // No naira provider for Sui here: not offered.
       expect((await publicInvite(t.db, free.token, new Date(), () => null))!.naira).toBeNull();
+    });
+
+    it("isn't offered when the owner unticked naira in their spending rules, and a bank sent anyway is refused", async () => {
+      await setupBusiness(t.db, owner, { name: "Stak", rules: rules({ ...suiRules(), payoutTokens: suiRules().payoutTokens.filter((x) => x.assetId !== NAIRA.assetId) }) });
+      const free = await createInvite(t.db, owner, { name: "Ada", category: "staff", recurring: null });
+      expect((await publicInvite(t.db, free.token, new Date(), suiRamp))!.naira).toBeNull();
+      await expect(submitInvite(t.db, free.token, { assetId: "ngn:bank", address: "", memo: "", bankCode: "058", accountNumber: "0123456789" }, new Date(), suiRamp)).rejects.toThrow(/Pick how you want to be paid/);
     });
 
     it("takes their bank and account number, with the name the bank confirms; refuses a wallet when their pay is in naira", async () => {

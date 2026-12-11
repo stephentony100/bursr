@@ -1,14 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { addressProblem } from "./address";
-import { memoAllowed, NO_MEMO_ON_SUI, normaliseAddress, PayeeCategory, PayeeSchema, type Payout, type PayoutToken } from "./domain";
+import { memoAllowed, NO_MEMO_ON_SUI, normaliseAddress, PayeeCategory, PayeeSchema, type Payout, type PayoutToken, type Rules } from "./domain";
 import type { PrismaClient } from "./generated/prisma/client";
 import { addPayee, NotOwnerError, requestOneOffPayment } from "./owner-actions";
 import type { OwnerSession } from "./owner";
 import { getBusiness } from "./store";
 import { scoped } from "./tenant";
 import { NIGERIAN_BANKS, PRACTICE_BANK } from "./banks";
-import { isNairaPayout, NAIRA_BANK, nairaAddress } from "./naira-payee";
+import { isNairaPayout, NAIRA_BANK, nairaAddress, nairaTicked } from "./naira-payee";
 import type { RampProvider } from "./ramp";
 import { rampProvider } from "./ramp-orders";
 
@@ -136,11 +136,13 @@ export interface PublicInvite {
  * - Sui: with a Sui provider, for pay that can go to a bank (none, or set in naira; pay set in dollars stays with
  *   wallets, as a Sui naira payee's pay must be set in naira).
  */
-function nairaChoice(treasuryChain: string, recurring: { amountNgn?: string } | null, provider: RampProvider | null): PublicInvite["naira"] {
+function nairaChoice(rules: Rules, recurring: { amountNgn?: string } | null, provider: RampProvider | null): PublicInvite["naira"] {
+  const treasuryChain = rules.treasury.chain;
   if (!provider || provider.chain !== treasuryChain) return null;
   const banks = [...(provider.name === "practice" ? [PRACTICE_BANK] : []), ...NIGERIAN_BANKS];
   if (treasuryChain === "stellar") return { banks, only: false };
-  if (treasuryChain !== "sui" || (recurring && !recurring.amountNgn)) return null;
+  // Sui: only while the owner keeps naira ticked in their spending rules.
+  if (treasuryChain !== "sui" || !nairaTicked(rules.payoutTokens) || (recurring && !recurring.amountNgn)) return null;
   return { banks, only: Boolean(recurring?.amountNgn) };
 }
 
@@ -150,7 +152,7 @@ export async function publicInvite(db: PrismaClient, token: string, now = new Da
   const business = row ? await getBusiness(scoped(db, row.businessId)) : null;
   if (!row || !business) return null;
   const state = row.status === "open" && row.expiresAt > now ? "open" : row.status === "submitted" ? "sent" : "closed";
-  const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
+  const naira = nairaChoice(business.rules, Recurring.parse(JSON.parse(row.recurring)), provider());
   // Naira to a bank, when offered, is its own choice with bank fields (never a "wallet address" for the naira token).
   const tokens = naira?.only ? [] : naira ? business.rules.payoutTokens.filter((t) => !isNairaPayout({ token: t })) : business.rules.payoutTokens;
   return { businessName: business.name, name: row.name, group: row.group, state, tokens, memo: memoAllowed(business.rules.treasury), naira };
@@ -170,7 +172,7 @@ export async function submitInvite(
   if (!row || !business || row.status !== "open" || row.expiresAt <= now) throw new Error("This link has expired or was already used. Ask for a new one.");
   let payout: Payout;
   let tokenChoice: PayoutToken;
-  const naira = nairaChoice(business.rules.treasury.chain, Recurring.parse(JSON.parse(row.recurring)), provider());
+  const naira = nairaChoice(business.rules, Recurring.parse(JSON.parse(row.recurring)), provider());
   const ramp = naira ? provider() : null;
   if (input.assetId === NAIRA_BANK.assetId && naira && ramp) {
     // Naira to a bank (Stellar or Sui, with that edition's provider): the bank confirms the account's name, which the
