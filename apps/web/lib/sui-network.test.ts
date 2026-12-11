@@ -188,8 +188,8 @@ describe("the mainnet switch (SUI_ALLOW_MAINNET)", () => {
     });
   });
 
-  it("mainnet with the switch but no locked mainnet.json is refused, even with SUI_VAULT_PACKAGE_ID (the repo has none yet)", () => {
-    expect(mainnetDeployFile()).toBeNull();
+  it("mainnet with the switch but no locked mainnet.json is refused, even with SUI_VAULT_PACKAGE_ID", () => {
+    setMainnetDeployForTests(null);
     for (const pkg of [undefined, PKG]) {
       withEnv({ SUI_NETWORK: "mainnet", SUI_ALLOW_MAINNET: "1", SUI_VAULT_PACKAGE_ID: pkg }, () => {
         expect(() => suiNetwork()).toThrow(/no locked mainnet vault package yet/);
@@ -269,6 +269,8 @@ describe("mainnet.json (written by the publish script)", () => {
     expect(mainnetDeployFile(root)).toBeNull();
     mkdirSync(path.join(root, "contracts", "bursr-sui-vault"), { recursive: true });
     mkdirSync(path.join(root, "apps", "web"), { recursive: true });
+    // apps/web has its own AGENTS.md (the Next.js one), as in the real repo: the lookup must look past it.
+    writeFileSync(path.join(root, "apps", "web", "AGENTS.md"), "");
     const file = path.join(root, "contracts", "bursr-sui-vault", "mainnet.json");
     writeFileSync(file, JSON.stringify(good));
     expect(mainnetDeployFile(root)).toBe(file);

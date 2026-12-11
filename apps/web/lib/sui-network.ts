@@ -92,12 +92,15 @@ export function readMainnetDeploy(file: string): SuiMainnetDeploy {
   return { packageId: r.packageId, originalPackageId: r.originalPackageId };
 }
 
-/** contracts/bursr-sui-vault/mainnet.json in the repo (found from the working directory, the way lib/env.ts finds .env), or null. */
+/**
+ * contracts/bursr-sui-vault/mainnet.json in the repo (found from the working directory, the way lib/env.ts finds .env),
+ * or null. apps/web has its own AGENTS.md, so a folder with AGENTS.md but no contracts/ is not the root: keep looking up.
+ */
 export function mainnetDeployFile(cwd = process.cwd()): string | null {
   for (const dir of [cwd, path.resolve(cwd, ".."), path.resolve(cwd, "../..")]) {
     if (!existsSync(path.join(dir, "AGENTS.md"))) continue;
     const file = path.join(dir, "contracts", "bursr-sui-vault", "mainnet.json");
-    return existsSync(file) ? file : null;
+    if (existsSync(file)) return file;
   }
   return null;
 }
