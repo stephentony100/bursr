@@ -68,6 +68,22 @@ npm run stellar:fee-e2e                             # testnet: Bursr's fee accou
 
 `npm run stellar:e2e` prints each step with a stellar.expert link. It ends with "All checks passed on Stellar testnet." `npm run stellar:fee-e2e` ends with "All fee-paid checks passed." (A throwaway key stands in for the passkey there, since a passkey needs a person at a device.)
 
+## Bursr on Sui mainnet (live)
+
+**Use it live: https://sui.bursr.xyz** (Sui mainnet, real money). It is the Sui edition described in the next section, running with `SUI_NETWORK=mainnet`, `SUI_ALLOW_MAINNET=1`, Circle's mainnet USDC on Sui and `LINQ_MODE=live`. Owners sign up with a passkey and never need SUI: Bursr's mainnet sponsor ([`0x3855eb39…11836433`](https://suiscan.xyz/mainnet/account/0x3855eb39a49000062c5e652577679b9d1701cec540890f0cc244fc0511836433)) pays every network fee, the owner's and the agent's.
+
+On chain:
+- The vault package (`contracts/bursr-sui-vault`) was published to Sui mainnet on 10 Dec 2026 and locked in the same transaction: its UpgradeCap was destroyed with `0x2::package::make_immutable`, so the rules in the contract can never be changed, by Bursr or anyone. Package [`0x35f1557a…7387a990`](https://suiscan.xyz/mainnet/object/0x35f1557a7c3a41452ff12d0ca0e6ffd72eb98a52e91d1051d40b8d497387a990), [transaction](https://suiscan.xyz/mainnet/tx/45prHfpXmKXgC4iKPPoATLLJLZJuL9SQQ3j2LhCHmnfw) (commands `Publish` then `make_immutable`). The app reads it from `contracts/bursr-sui-vault/mainnet.json` and refuses any package that record doesn't mark as locked.
+- Every business gets its own shared `Vault` object from that package, owned by the owner's passkey address. The agent's key can only call `pay`; the vault refuses anything over the per-payment or 7-day limit, to someone not on the list, or while paused. Until the contract is reviewed, a one-tap deposit can take a vault to at most $500 (its `max_balance`).
+
+Steps on mainnet (real money):
+1. Open https://sui.bursr.xyz → **Get started** → **Create your Bursr wallet with a passkey** → confirm with Face ID, fingerprint or PIN → your passkey becomes your Sui address.
+2. Name your business, set your limits, add the people you pay (a Sui `0x` address, or "Naira to a Nigerian bank") → **Create my Bursr wallet…** → **Approve with my passkey** → one sponsored transaction creates your vault on Sui mainnet with those rules; the Wallet page shows its address and a QR code.
+3. **Wallet** → send USDC on Sui to that address, or **From my Sui wallet** in one tap → it lands in the vault.
+4. The agent pays each person on their schedule from the vault; Records links every payment on suiscan.xyz. People paid "Naira to a Nigerian bank" are paid through Linq's business API: the vault pays Linq's one-time address on Sui and Linq pays their bank. **Cash out to my bank** on Wallet works the same way, with one passkey approval.
+
+Not switched on at sui.bursr.xyz yet: **Add money from naira** (Linq delivers that USDC on Stellar, and this site has no Stellar fee account to bring it across with NEAR Intents). Each step above follows the testnet steps below, which were checked end to end there (`npm run sui:app:e2e`, 21/21 on 9 Dec 2026); the deployment is configured in `.railway/railway.ts` (branch `sui`, its own database, secrets on Railway only).
+
 ## Sui edition (testnet)
 
 **Sui vault (testnet).** The Sui edition's Move contract, `contracts/bursr-sui-vault`, is a separate vault for the Sui-native build (see `contracts/bursr-sui-vault/README.md`). Needs the [Sui CLI](https://docs.sui.io/guides/developer/getting-started/sui-install) on PATH, or named in `SUI_BIN`; building works on 1.70+, the tests and publishing need 1.85+ (for example `SUI_BIN=/path/to/sui-1.85.2/sui npm run vault:sui:test`; older CLIs are refused with "The vault tests need Sui CLI 1.85 or newer (set SUI_BIN)."):
@@ -76,12 +92,12 @@ npm run stellar:fee-e2e                             # testnet: Bursr's fee accou
 npm run vault:sui:build     # Sui vault (Move)
 npm run vault:sui:test      # "Test result: OK. Total tests: 107; passed: 107; failed: 0"
 npm run vault:sui:e2e       # publish to Sui testnet and check the rules live (testnet only)
-npm run vault:sui:publish:mainnet:dry   # mainnet publish, dry run only: builds, simulates, shows the cost; signs nothing
+npm run vault:sui:publish:mainnet:dry   # mainnet publish, dry run only: builds, simulates, shows the cost; signs nothing (refuses now: the publisher has already published)
 ```
 
-The last line is for Sui mainnet, which is not live yet (see "Sui mainnet: ready, not published" below). It needs the Sui CLI's active env set to `mainnet` and refuses otherwise. Only the owner runs the real publish (`npm run vault:sui:publish:mainnet -- --confirm "publish to mainnet"`).
+The last line is for Sui mainnet, where the vault is already published and locked (see "Bursr on Sui mainnet (live)" above). It needs the Sui CLI's active env set to `mainnet` and refuses otherwise. Only the owner runs the real publish (`npm run vault:sui:publish:mainnet -- --confirm "publish to mainnet"`); it refuses to publish twice.
 
-The Sui edition is a separate build of the app (`BURSR_CHAIN=sui`): instead of a NEAR wallet or a Stellar passkey, each business's Bursr wallet is a Move vault (`contracts/bursr-sui-vault`) on the Sui test network, holding Circle's testnet USDC. Milestone 3 covers signing up, creating the wallet, confirming rule changes and adding money, all with Bursr paying every network fee from one sponsor account. Milestone 4 adds the agent paying bills from the vault, and the owner paying what the agent may not (steps 7-8). Milestone 5 adds naira: paying people in naira to their bank, cashing out to the owner's bank, and adding money from naira. On testnet all three run in practice (steps 9-12). It also adds the code for Sui mainnet, which is not switched on.
+The Sui edition is a separate build of the app (`BURSR_CHAIN=sui`): instead of a NEAR wallet or a Stellar passkey, each business's Bursr wallet is a Move vault (`contracts/bursr-sui-vault`) on the Sui test network, holding Circle's testnet USDC. Milestone 3 covers signing up, creating the wallet, confirming rule changes and adding money, all with Bursr paying every network fee from one sponsor account. Milestone 4 adds the agent paying bills from the vault, and the owner paying what the agent may not (steps 7-8). Milestone 5 adds naira: paying people in naira to their bank, cashing out to the owner's bank, and adding money from naira. On testnet all three run in practice (steps 9-12). It also adds the code for Sui mainnet, which runs at https://sui.bursr.xyz (see above).
 
 Settings (`.env`):
 - `BURSAR_MODE=live` and `BURSR_CHAIN=sui`, with `DATABASE_URL=file:./live.db` (or any database file of its own).
@@ -131,14 +147,14 @@ Settings for the network fees Bursr pays (`.env`, all optional, see `.env.exampl
 
 Other-chain payments (stablecoins on a chain other than Sui, through a 1Click quote) are built and tested on testnet, but run live on mainnet only, with the owner's OK, per AGENTS.md rule 2: on testnet, people paid on another chain can't be added at all, and a cross-chain payout already planned waits for you to mark it paid another way (**I paid this another way**) or skip it (**Not this time**); it is never sent.
 
-**Sui mainnet: ready, not published.** The code to run the Sui edition on mainnet is built and tested, but nothing has been published, signed or sent on Sui mainnet. Each mainnet step needs the owner's OK at the time (AGENTS.md rule 2); the full checklist is in `docs/DECISIONS.md` (9 Dec 2026). What is in place:
+**Sui mainnet: how it is switched on.** The vault was published and locked on Sui mainnet on 10 Dec 2026, with the owner's OK (AGENTS.md rule 2), and https://sui.bursr.xyz runs on it (see "Bursr on Sui mainnet (live)" above). The checklist and each step's record are in `docs/DECISIONS.md` (9–11 Dec 2026). How it works:
 - The switch. `SUI_NETWORK=mainnet` runs only with `SUI_ALLOW_MAINNET=1`. Before anything is built, signed or sent, Bursr checks that the node's chain id is that network's. On a wrong chain it sends nothing: "Bursr is connected to the wrong Sui network, so it won't send anything. Nothing was sent."
-- One locked package. On mainnet the app uses only the package in `contracts/bursr-sui-vault/mainnet.json`, and only if that record says it is locked. `SUI_VAULT_PACKAGE_ID` can't point it anywhere else. That file doesn't exist yet, so today the app stops with "There's no locked mainnet vault package yet…".
-- The publish script. `npm run vault:sui:publish:mainnet` publishes the vault and destroys its UpgradeCap (`sui::package::make_immutable`) in one transaction, so the contract can never be changed. It refuses to publish twice. If its answer can't be read, `--record` followed by the publish's transaction digest records a publish already on chain, after checking it there. The dry run above cost 1.11 SUI on 9 Dec 2026. Details: `contracts/bursr-sui-vault/README.md`.
+- One locked package. On mainnet the app uses only the package in `contracts/bursr-sui-vault/mainnet.json`, and only if that record says it is locked. `SUI_VAULT_PACKAGE_ID` can't point it anywhere else. Without that file the app stops with "There's no locked mainnet vault package yet…"; it now holds the package published on 10 Dec 2026 (`immutable: true`, no UpgradeCap).
+- The publish script. `npm run vault:sui:publish:mainnet` publishes the vault and destroys its UpgradeCap (`sui::package::make_immutable`) in one transaction, so the contract can never be changed. It refuses to publish twice. If its answer can't be read, `--record` followed by the publish's transaction digest records a publish already on chain, after checking it there. The dry run cost 1.11 SUI on 9 Dec 2026; the real publish on 10 Dec cost 1.1098 SUI. Details: `contracts/bursr-sui-vault/README.md`.
 - Naira on mainnet goes through Linq (`LINQ_MODE=live`; there is no Linq testnet):
   - Payouts and cash-outs: the vault pays Linq's one-time address on Sui.
   - Naira in: Linq delivers USDC to Bursr's Stellar account, and a NEAR Intents 1Click swap brings it to the vault on Sui.
-  - Naira in is blocked until Bursr has a 1Click API key (`ONECLICK_API_KEY`): on 8 Dec 2026, dry quotes from Stellar answered "Quoting for this pair is not available" without one.
+  - On 10 Dec 2026, dry 1Click quotes from Stellar USDC to Sui USDC succeeded ($20 → 19.973962). Naira in also needs a Stellar mainnet fee account on the same site, so it is off at sui.bursr.xyz for now.
 - Paying a refunded cross-chain week again. On mainnet, **Pay it yourself** (the card "Pay it yourself, on their chain") pays a week that NEAR Intents refunded, at a fresh, checked price. It needs 1Click's proof that the money came back, and a price more than 10% over the pay is refused.
 
 ## Try it (practice mode: no keys, no funds)
